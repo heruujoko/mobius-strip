@@ -1,0 +1,68 @@
+# Example Mobius Strip v1 configuration.
+# Copy to mobius.toml and adjust paths, policy thresholds, and arsenal pools.
+
+[daemon]
+socket_path = "~/.mobius/mobius.sock"
+http_addr = "127.0.0.1:7744"
+db_path = "~/.mobius/mobius.db"
+hook_timeout_ms = 50
+debounce_seconds = 15
+max_wakes_per_hour = 30
+
+[plate]
+max_concurrent_tasks = 3
+low_mag_steer_pct = 15
+
+[plate.size_min_magazine_pct]
+S = 10
+M = 25
+L = 45
+XL = 65
+
+[policy]
+# Candidate kinds that bypass human approval automatically (empty = require gate).
+auto_promote_kinds = []
+# Candidate severities that bypass human approval automatically.
+auto_promote_severities = ["critical"]
+# Never auto-merge PRs in v1 unless explicitly enabled.
+auto_merge_pr = false
+
+[arsenal.claude_worker]
+harness = "claude"
+model = "sonnet"
+max_slots = 2
+reserve_floor_pct = 10
+count_interactive_sessions = true
+tags = ["backend", "review", "worker"]
+quota_probe = "builtin:claude"
+soft_budget_turns = 120
+
+[arsenal.agy_worker]
+harness = "agy"
+model = "gemini-2.5-pro"
+max_slots = 2
+reserve_floor_pct = 10
+count_interactive_sessions = true
+tags = ["frontend", "refactor", "worker"]
+quota_probe = "builtin:agy"
+soft_budget_turns = 150
+
+[arsenal.outer_triage]
+harness = "claude"
+model = "sonnet"
+max_slots = 1
+reserve_floor_pct = 10
+count_interactive_sessions = false
+tags = ["outer", "triage"]
+quota_probe = "builtin:claude"
+soft_budget_turns = 80
+
+[arsenal.inner_lead]
+harness = "agy"
+model = "gemini-2.5-pro"
+max_slots = 1
+reserve_floor_pct = 10
+count_interactive_sessions = false
+tags = ["inner", "orchestrator"]
+quota_probe = "builtin:agy"
+soft_budget_turns = 100

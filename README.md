@@ -1,0 +1,101 @@
+# mobius-strip
+
+`mobius-strip` is a single-binary Go orchestration daemon, hook shim, and stdio MCP server that connects **Claude Code** and **Antigravity (`agy`)** agents in a continuous Möbius feedback loop: external signals flow into an Outer Loop, pass through a Policy Gate into an Inner Loop with quota-magazine-aware routing, execute across live coding harnesses, and close the loop back to origin channels with `DeliveryOut`.
+
+## Architecture
+
+```text
+External Signals (Slack / Jira / GitHub / PagerDuty / Mock Adapter)
+        │  POST /v1/signals
+        ▼
+┌─────────────────────────────────────────────────────────────┐
+│ mobiusd (Go + SQLite WAL + Bus Broker + Deterministic Core) │
+│                                                             │
+│  Outer Loop Manager ──▶ Policy Gate ──▶ Inner Loop Manager  │
+│  (cluster/triage)       (human/auto)    (decompose/route)   │
+│                                              │              │
+│  Arsenal Registry (slots + quota magazines + reserve floor) │
+│  Seam A: mobius hook (PreToolUse / PostToolUse, <50ms)      │
+│  Seam B: mobius mcp  (stdio JSON-RPC 2.0 mailbox & locks)   │
+│  Seam C: HarnessDriver (Claude Code / agy headless runners) │
+└─────────────────────────────────────────────────────────────┘
+        │  WS /v1/stream (bus.delivery / delivery.out)
+        ▼
+Outer Adapters deliver PR URLs & summaries back to origin ReplyTargets
+```
+
+Key guarantees:
+- **Zero-token deterministic core:** State transitions, idempotency keys, file/branch advisory locks, WIP caps, and magazine routing live in Go + SQLite — never in an LLM prompt.
+- **One-shot cross-harness steering:** Workers receive `STEER` and `PREEMPT` mailbox messages over native harness hooks (`PostToolUse` `additionalContext` on Claude Code, `PreToolUse` one-shot `deny` on `agy`) and fail open for interactive terminals.
+- **Quota-magazine-aware routing:** Each arsenal pool tracks live slot concurrency, measured/estimated remaining quota %, and a reserve floor so large tasks route to fuller harnesses and low-magazine workers get an automatic checkpoint `STEER`.
+
+## Quickstart
+
+Build the single static `mobius` binary:
+
+```bash
+go build -o ./bin/mobius ./cmd/mobius
+```
+
+Create a local config from the validated template and start `mobiusd`:
+
+```bash
+cp mobius.example.toml mobius.toml
+./bin/mobius daemon --config mobius.toml
+```
+
+In a second terminal, push a synthetic multi-source scenario and inspect the plate:
+
+```bash
+./bin/mobius mock scenario --name feature-flow
+./bin/mobius status
+./bin/mobius arsenal
+./bin/mobius watch --since 0
+```
+
+Approve or defer candidates awaiting the human Policy Gate:
+
+```bash
+./bin/mobius gate list
+./bin/mobius gate approve <candidate_id> --note "Approved for sprint"
+```
+
+## CLI Subcommands
+
+| Command | Purpose |
+|---|---|
+| `mobius daemon` | Start local Unix socket + HTTP/WS server (`--enable-managers` wires Outer & Inner Loop Managers) |
+| `mobius hook` | Fast `PreToolUse`/`PostToolUse` shim (`--harness claude\|agy --event pre\|post`) |
+| `mobius mcp` | Stdio JSON-RPC 2.0 MCP server for worker & manager tools |
+| `mobius status` | Print daemon health, awaiting gates, work items, tasks, and deliveries |
+| `mobius arsenal` | Print global WIP caps and per-arsenal slots, health, and quota magazines |
+| `mobius watch` | Tail live `WS /v1/stream` events as NDJSON |
+| `mobius gate` | List, `approve`, `defer`, or `reject` Policy Gate candidates |
+| `mobius signal push` | Ingest a JSON `SignalIn` payload (`--file <path\|->`) |
+| `mobius mock scenario` | Run built-in mock scenarios (`feature-flow`, `p0-preempt`, `low-mag-handoff`) |
+
+## Outer Adapter Contract
+
+External bridges talk to `mobiusd` over local HTTP + WebSocket (default `127.0.0.1:7744`):
+- **Ingest:** `POST /v1/signals` with a unified `domain.SignalIn` JSON body (idempotent via `idempotency_key`).
+- **Stream deliveries:** `WS /v1/stream?since=<seq>` emits `domain.Event` JSON frames; filter `topic == "bus.delivery"` and `type == "delivery.out"` to consume `domain.DeliveryOut` with original `reply_targets`.
+- **Reference implementation:** See `internal/mockkit/adapter.go` for a minimal Go adapter ready to copy for Slack, Jira, GitHub, or PagerDuty.
+
+## Harness Plugin Bundle (`plugins/harness`)
+
+`plugins/harness` ships a dual-manifest lifecycle hook bundle compatible with both Claude Code and Antigravity (`agy`). Ensure `mobius` is installed in your `PATH`, then validate or install:
+
+```bash
+claude plugin validate ./plugins/harness
+agy plugin validate ./plugins/harness
+```
+
+- **Claude Code:** Uses `plugins/harness/.claude-plugin/plugin.json` and `plugins/harness/hooks/hooks.json` (`mobius hook --harness claude --event pre|post`).
+- **Antigravity (`agy`):** Uses `plugins/harness/plugin.json` and `plugins/harness/hooks.json` (`mobius hook --harness agy --event pre|post`).
+- **MCP Registration:** Register `mobius mcp` as a stdio MCP server in your harness configuration to expose `mobius_send`, `mobius_inbox`, `mobius_lock`, `mobius_report_delivery`, and manager intent tools.
+
+## Further Reading
+
+- Architecture design: `docs/plans/2026-12-27-mobius-strip-architecture-design.md`
+- Implementation plan: `docs/plans/2026-12-27-mobius-strip-v1-implementation-plan.md`
+- Local E2E sandbox runbook: `docs/runbooks/local-e2e-sandbox.md`
