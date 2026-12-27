@@ -586,7 +586,7 @@ func isAllowedIntentForLoop(loop domain.LoopKind, kind string) bool {
 	switch loop {
 	case domain.LoopOuter:
 		switch kind {
-		case "cluster_signals", "propose_candidate", "dismiss_signal", "draft_delivery_notice":
+		case "cluster_signals", "propose_candidate", "attach_signal_to_candidate", "request_clarification", "dismiss_signal", "draft_delivery_notice":
 			return true
 		}
 	case domain.LoopInner:
@@ -732,13 +732,13 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "mobius_outer_intent",
-			Description: "Emit a typed Outer Loop Manager intent (cluster_signals, propose_candidate, dismiss_signal).",
+			Description: "Emit a typed Outer Loop Manager intent (cluster_signals, propose_candidate, attach_signal_to_candidate, request_clarification, dismiss_signal, draft_delivery_notice).",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"kind", "payload"},
 				"properties": map[string]any{
 					"idempotency_key": map[string]any{"type": "string"},
-					"kind":            map[string]any{"type": "string", "enum": []string{"cluster_signals", "propose_candidate", "dismiss_signal", "draft_delivery_notice"}},
+					"kind":            map[string]any{"type": "string", "enum": []string{"cluster_signals", "propose_candidate", "attach_signal_to_candidate", "request_clarification", "dismiss_signal", "draft_delivery_notice"}},
 					"actor_id":        map[string]any{"type": "string"},
 					"payload":         map[string]any{"type": "object"},
 				},

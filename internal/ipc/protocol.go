@@ -142,3 +142,18 @@ type GateDecideResponse struct {
 	Decision    string           `json:"decision"`
 	WorkItem    *domain.WorkItem `json:"work_item,omitempty"`
 }
+
+type ApprovalRespondRequest struct {
+	Decision         string   `json:"decision"`
+	ActorID          string   `json:"actor_id,omitempty"`
+	Note             string   `json:"note,omitempty"`
+	Question         string   `json:"question,omitempty"`
+	Constraints      []string `json:"constraints,omitempty"`
+	PriorityOverride *int     `json:"priority_override,omitempty"`
+}
+
+type ApprovalRespondResponse struct {
+	Approval  domain.ApprovalRequest `json:"approval"`
+	Candidate domain.Candidate       `json:"candidate"`
+	WorkItem  *domain.WorkItem       `json:"work_item,omitempty"`
+}

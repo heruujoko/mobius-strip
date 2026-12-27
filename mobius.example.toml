@@ -21,13 +21,35 @@ M = 25
 L = 45
 XL = 65
 
+[triage]
+# Sources whose signals are treated as trusted for policy-gate evaluation.
+# All other sources default to untrusted and fail closed at the human gate.
+trusted_sources = ["pagerduty", "monitoring", "oncall"]
+# Sources and authors silently suppressed before waking the Outer Manager.
+ignore_sources = []
+ignore_authors = []
+# Minimum trimmed summary length (in characters) before suppression.
+min_summary_len = 5
+# Normalized token Jaccard threshold [0,1] for auto-attaching to open Candidates.
+dedupe_similarity_threshold = 0.60
+# Optional per-source shared secrets required via X-Mobius-Source-Token header on POST /v1/signals.
+# When non-empty, any trusted_sources entry without a valid matching token is downgraded to untrusted.
+# [triage.source_tokens]
+# pagerduty = "replace-with-random-secret"
+
 [policy]
+# Require all linked signals to come from triage.trusted_sources before auto-promoting.
+require_trusted_source_for_auto_promote = true
 # Candidate kinds that bypass human approval automatically (empty = require gate).
 auto_promote_kinds = []
 # Candidate severities that bypass human approval automatically.
 auto_promote_severities = ["critical"]
 # Never auto-merge PRs in v1 unless explicitly enabled.
 auto_merge_pr = false
+# Human permission gate SLA settings (expired approvals fail closed and defer).
+approval_ttl_hours = 24
+approval_reminder_hours = 4
+approval_max_reminders = 3
 
 # Quota probes:
 # - "builtin:<harness>" uses the local rolling turn-burn ledger ("estimated" tier,

@@ -35,9 +35,10 @@ const (
 // Adopters building Slack, Jira, GitHub, or PagerDuty bridges can copy this
 // pattern directly.
 type Adapter struct {
-	BaseURL    string
-	APIToken   string
-	HTTPClient *http.Client
+	BaseURL     string
+	APIToken    string
+	SourceToken string
+	HTTPClient  *http.Client
 }
 
 // NewAdapter creates an Adapter targeting baseURL with a 10s HTTP timeout.
@@ -54,6 +55,11 @@ func (a *Adapter) SetAPIToken(token string) {
 	a.APIToken = strings.TrimSpace(token)
 }
 
+// SetSourceToken sets the optional per-source token sent via X-Mobius-Source-Token on PushSignal.
+func (a *Adapter) SetSourceToken(token string) {
+	a.SourceToken = strings.TrimSpace(token)
+}
+
 // PushSignal posts a unified SignalIn to POST /v1/signals on mobiusd.
 func (a *Adapter) PushSignal(ctx context.Context, sig domain.SignalIn) (ipc.SignalIngestResponse, error) {
 	body, err := json.Marshal(sig)
@@ -68,6 +74,9 @@ func (a *Adapter) PushSignal(ctx context.Context, sig domain.SignalIn) (ipc.Sign
 	req.Header.Set("Content-Type", "application/json")
 	if token := strings.TrimSpace(a.APIToken); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if srcToken := strings.TrimSpace(a.SourceToken); srcToken != "" {
+		req.Header.Set(ipc.HeaderMobiusSourceToken, srcToken)
 	}
 
 	resp, err := a.client().Do(req)
@@ -171,6 +180,126 @@ func (a *Adapter) SubscribeDeliveries(ctx context.Context, sinceSeq int64) (<-ch
 	}()
 
 	return deliveriesCh, errCh
+}
+
+// SubscribeGatePrompts connects to WS /v1/stream?since=<sinceSeq> and streams
+// raw domain.Event frames on topic "bus.gate" (gate.prompt_requested,
+// gate.prompt_updated, gate.reminder, gate.expired, gate.info_requested) until
+// ctx is cancelled or the connection closes.
+func (a *Adapter) SubscribeGatePrompts(ctx context.Context, sinceSeq int64) (<-chan domain.Event, <-chan error) {
+	eventsCh := make(chan domain.Event, 16)
+	errCh := make(chan error, 1)
+
+	wsURL, err := buildStreamURL(a.baseURL(), sinceSeq)
+	if err != nil {
+		errCh <- err
+		close(eventsCh)
+		close(errCh)
+		return eventsCh, errCh
+	}
+
+	var dialOpts *websocket.DialOptions
+	if token := strings.TrimSpace(a.APIToken); token != "" {
+		dialOpts = &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+		}
+	}
+	dialCtx, cancelDial := context.WithTimeout(ctx, DefaultTimeout)
+	conn, _, err := websocket.Dial(dialCtx, wsURL, dialOpts)
+	cancelDial()
+	if err != nil {
+		errCh <- fmt.Errorf("dial gate prompt stream: %w", err)
+		close(eventsCh)
+		close(errCh)
+		return eventsCh, errCh
+	}
+
+	go func() {
+		defer close(eventsCh)
+		defer close(errCh)
+		defer conn.CloseNow()
+
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					_ = conn.Close(websocket.StatusNormalClosure, "client closed")
+					return
+				}
+				if websocket.CloseStatus(err) == websocket.StatusNormalClosure {
+					return
+				}
+				errCh <- fmt.Errorf("read gate prompt stream: %w", err)
+				return
+			}
+
+			var ev domain.Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				continue
+			}
+			if ev.Topic != "bus.gate" {
+				continue
+			}
+
+			select {
+			case eventsCh <- ev:
+			case <-ctx.Done():
+				_ = conn.Close(websocket.StatusNormalClosure, "client closed")
+				return
+			}
+		}
+	}()
+
+	return eventsCh, errCh
+}
+
+// RespondApproval posts a human gate decision to POST /v1/approvals/{id}/respond
+// using the Adapter's configured BaseURL, HTTPClient, and optional Bearer token.
+func (a *Adapter) RespondApproval(ctx context.Context, approvalID string, reqBody ipc.ApprovalRespondRequest) (ipc.ApprovalRespondResponse, error) {
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return ipc.ApprovalRespondResponse{}, fmt.Errorf("marshal approval response: %w", err)
+	}
+
+	endpoint := a.baseURL() + "/v1/approvals/" + url.PathEscape(strings.TrimSpace(approvalID)) + "/respond"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return ipc.ApprovalRespondResponse{}, fmt.Errorf("build approval respond request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token := strings.TrimSpace(a.APIToken); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if srcToken := strings.TrimSpace(a.SourceToken); srcToken != "" {
+		req.Header.Set(ipc.HeaderMobiusSourceToken, srcToken)
+	}
+
+	resp, err := a.client().Do(req)
+	if err != nil {
+		return ipc.ApprovalRespondResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return ipc.ApprovalRespondResponse{}, fmt.Errorf("read approval response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errResp ipc.ErrorResponse
+		if json.Unmarshal(raw, &errResp) == nil && errResp.Error != "" {
+			return ipc.ApprovalRespondResponse{}, &ipc.APIError{StatusCode: resp.StatusCode, Message: errResp.Error}
+		}
+		return ipc.ApprovalRespondResponse{}, &ipc.APIError{
+			StatusCode: resp.StatusCode,
+			Message:    strings.TrimSpace(string(raw)),
+		}
+	}
+
+	var out ipc.ApprovalRespondResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return ipc.ApprovalRespondResponse{}, fmt.Errorf("decode approval response: %w", err)
+	}
+	return out, nil
 }
 
 // FeatureFlowSignals returns 2 related multi-source feature signals (Slack +

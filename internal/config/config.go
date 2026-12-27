@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 
@@ -13,8 +14,18 @@ import (
 type Config struct {
 	Daemon  DaemonConfig             `toml:"daemon"`
 	Plate   PlateConfig              `toml:"plate"`
+	Triage  TriageConfig             `toml:"triage"`
 	Policy  PolicyConfig             `toml:"policy"`
 	Arsenal map[string]ArsenalConfig `toml:"arsenal"`
+}
+
+type TriageConfig struct {
+	TrustedSources            []string          `toml:"trusted_sources"`
+	SourceTokens              map[string]string `toml:"source_tokens"`
+	IgnoreSources             []string          `toml:"ignore_sources"`
+	IgnoreAuthors             []string          `toml:"ignore_authors"`
+	MinSummaryLen             int               `toml:"min_summary_len"`
+	DedupeSimilarityThreshold float64           `toml:"dedupe_similarity_threshold"`
 }
 
 type DaemonConfig struct {
@@ -34,9 +45,13 @@ type PlateConfig struct {
 }
 
 type PolicyConfig struct {
-	AutoPromoteKinds      []string `toml:"auto_promote_kinds"`
-	AutoPromoteSeverities []string `toml:"auto_promote_severities"`
-	AutoMergePR           bool     `toml:"auto_merge_pr"`
+	RequireTrustedSourceForAutoPromote bool     `toml:"require_trusted_source_for_auto_promote"`
+	AutoPromoteKinds                   []string `toml:"auto_promote_kinds"`
+	AutoPromoteSeverities              []string `toml:"auto_promote_severities"`
+	AutoMergePR                        bool     `toml:"auto_merge_pr"`
+	ApprovalTTLHours                   int      `toml:"approval_ttl_hours"`
+	ApprovalReminderHours              int      `toml:"approval_reminder_hours"`
+	ApprovalMaxReminders               int      `toml:"approval_max_reminders"`
 }
 
 type ArsenalConfig struct {
@@ -67,10 +82,22 @@ func Default() Config {
 			LowMagSteerPct:     15,
 			SizeMinMagazinePct: map[string]int{"S": 10, "M": 25, "L": 45, "XL": 65},
 		},
+		Triage: TriageConfig{
+			TrustedSources:            []string{"pagerduty", "monitoring", "oncall"},
+			SourceTokens:              map[string]string{},
+			IgnoreSources:             []string{},
+			IgnoreAuthors:             []string{},
+			MinSummaryLen:             5,
+			DedupeSimilarityThreshold: 0.60,
+		},
 		Policy: PolicyConfig{
-			AutoPromoteKinds:      []string{},
-			AutoPromoteSeverities: []string{"critical"},
-			AutoMergePR:           false,
+			RequireTrustedSourceForAutoPromote: true,
+			AutoPromoteKinds:                   []string{},
+			AutoPromoteSeverities:              []string{"critical"},
+			AutoMergePR:                        false,
+			ApprovalTTLHours:                   24,
+			ApprovalReminderHours:              4,
+			ApprovalMaxReminders:               3,
 		},
 		Arsenal: map[string]ArsenalConfig{},
 	}
@@ -107,6 +134,21 @@ func (c Config) Validate() error {
 	}
 	if c.Plate.LowMagSteerPct < 0 || c.Plate.LowMagSteerPct >= 100 {
 		return errors.New("plate.low_mag_steer_pct must be in [0,99]")
+	}
+	if c.Triage.MinSummaryLen < 0 {
+		return errors.New("triage.min_summary_len must be >= 0")
+	}
+	if math.IsNaN(c.Triage.DedupeSimilarityThreshold) || c.Triage.DedupeSimilarityThreshold < 0 || c.Triage.DedupeSimilarityThreshold > 1 {
+		return errors.New("triage.dedupe_similarity_threshold must be in [0,1]")
+	}
+	if c.Policy.ApprovalTTLHours <= 0 {
+		return errors.New("policy.approval_ttl_hours must be > 0")
+	}
+	if c.Policy.ApprovalReminderHours < 0 {
+		return errors.New("policy.approval_reminder_hours must be >= 0")
+	}
+	if c.Policy.ApprovalMaxReminders < 0 {
+		return errors.New("policy.approval_max_reminders must be >= 0")
 	}
 	for name, a := range c.Arsenal {
 		switch a.Harness {

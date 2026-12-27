@@ -101,6 +101,16 @@ var deliveryTransitions = map[DeliveryStatus]map[DeliveryStatus]bool{
 	},
 }
 
+var approvalTransitions = map[ApprovalStatus]map[ApprovalStatus]bool{
+	ApprovalPending: {
+		ApprovalApproved:      true,
+		ApprovalDeferred:      true,
+		ApprovalRejected:      true,
+		ApprovalInfoRequested: true,
+		ApprovalExpired:       true,
+	},
+}
+
 func ValidateSignalTransition(from, to SignalStatus) error {
 	if allowed := signalTransitions[from]; allowed != nil && allowed[to] {
 		return nil
@@ -134,4 +144,11 @@ func ValidateDeliveryTransition(from, to DeliveryStatus) error {
 		return nil
 	}
 	return fmt.Errorf("%w: delivery %s -> %s", ErrInvalidTransition, from, to)
+}
+
+func ValidateApprovalTransition(from, to ApprovalStatus) error {
+	if allowed := approvalTransitions[from]; allowed != nil && allowed[to] {
+		return nil
+	}
+	return fmt.Errorf("%w: approval %s -> %s", ErrInvalidTransition, from, to)
 }

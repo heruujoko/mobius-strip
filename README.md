@@ -55,12 +55,24 @@ In a second terminal, push a synthetic multi-source scenario and inspect the pla
 ./bin/mobius watch --since 0
 ```
 
-Approve or defer candidates awaiting the human Policy Gate:
+Inspect and respond to pending approvals in the human Permission Gate:
 
 ```bash
+./bin/mobius gate inbox
+./bin/mobius gate watch --since 0
+./bin/mobius gate respond <approval_id> --decision approve --priority 5 --constraint "no breaking schema changes"
+./bin/mobius gate respond <approval_id> --decision request_info --question "Is this reproducible in staging?"
 ./bin/mobius gate list
 ./bin/mobius gate approve <candidate_id> --note "Approved for sprint"
 ```
+
+## Outer Signal Triage Pipeline & Human Permission Gate
+
+Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-triage classifier (`internal/triage`) before waking the Outer Loop Manager:
+- **Source trust & injection defense:** Signals from sources outside `[triage].trusted_sources` are tagged `untrusted`, scanned for prompt-injection patterns (`suspected_injection`), and forced to fail closed at the Policy Gate (`await_human` with `risk_flags`) even if they claim `severity_hint: "critical"`.
+- **Noise suppression:** Signals matching ignored sources/authors, shorter than `min_summary_len`, or matching trivial ack/ping text are stored as `dismissed` and emit `outer.signal` / `signal.noise_suppressed` with zero LLM wakes.
+- **Auto-attachment:** Duplicates matching an open candidate's `source_ref` or normalized title similarity attach automatically (`signal` -> `clustered`), update the pending `ApprovalRequest` evidence, and emit `bus.gate` / `gate.prompt_updated` with zero LLM wakes.
+- **Active approval lifecycle:** Pending approvals emit unified `GatePromptOut` events on `bus.gate` (`gate.prompt_requested`, `gate.prompt_updated`, `gate.reminder`, `gate.expired`, `gate.info_requested`), support 4-way human responses via `POST /v1/approvals/{id}/respond` (`approve` with optional `constraints`/`priority_override`, `request_info`, `defer`, `reject`), and are swept every minute by `ApprovalWatchdog` (expired approvals fail closed to `deferred`).
 
 ## CLI Subcommands
 
@@ -72,7 +84,7 @@ Approve or defer candidates awaiting the human Policy Gate:
 | `mobius status` | Print daemon health, awaiting gates, work items, tasks, and deliveries |
 | `mobius arsenal` | Print global WIP caps and per-arsenal slots, health, and quota magazines |
 | `mobius watch` | Tail live `WS /v1/stream` events as NDJSON |
-| `mobius gate` | List, `approve`, `defer`, or `reject` Policy Gate candidates |
+| `mobius gate` | Manage Policy Gate (`inbox`, `respond`, `watch`, `list`, `approve`, `defer`, `reject`) |
 | `mobius signal push` | Ingest a JSON `SignalIn` payload (`--file <path\|->`) |
 | `mobius mock scenario` | Run built-in mock scenarios (`feature-flow`, `p0-preempt`, `low-mag-handoff`) |
 
@@ -80,7 +92,8 @@ Approve or defer candidates awaiting the human Policy Gate:
 
 External bridges talk to `mobiusd` over local HTTP + WebSocket (default `127.0.0.1:7744`):
 - **Ingest:** `POST /v1/signals` with a unified `domain.SignalIn` JSON body (idempotent via `idempotency_key`).
-- **Stream deliveries:** `WS /v1/stream?since=<seq>` emits `domain.Event` JSON frames; filter `topic == "bus.delivery"` and `type == "delivery.out"` to consume `domain.DeliveryOut` with original `reply_targets`.
+- **Stream deliveries & gate prompts:** `WS /v1/stream?since=<seq>` emits `domain.Event` JSON frames; filter `topic == "bus.delivery"` (`delivery.out`) for completed deliveries and `topic == "bus.gate"` (`gate.prompt_requested`, `gate.prompt_updated`, `gate.reminder`, `gate.expired`, `gate.info_requested`) for human permission gate prompts.
+- **Respond to approvals:** `GET /v1/approvals?status=pending`, `GET /v1/approvals/{id}`, and `POST /v1/approvals/{id}/respond` (`approve`, `defer`, `reject`, `request_info`).
 - **Reference implementation:** See `internal/mockkit/adapter.go` for a minimal Go adapter ready to copy for Slack, Jira, GitHub, or PagerDuty.
 
 ## Harness Plugin Bundle (`plugins/harness`)

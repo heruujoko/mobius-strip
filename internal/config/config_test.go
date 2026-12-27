@@ -54,6 +54,81 @@ quota_probe = "builtin:claude"
 	if cfg.Policy.AutoMergePR {
 		t.Fatal("expected default auto_merge_pr false")
 	}
+	if !cfg.Policy.RequireTrustedSourceForAutoPromote {
+		t.Fatal("expected default require_trusted_source_for_auto_promote true")
+	}
+	if cfg.Policy.ApprovalTTLHours != 24 {
+		t.Fatalf("expected default approval_ttl_hours 24, got %d", cfg.Policy.ApprovalTTLHours)
+	}
+	if cfg.Policy.ApprovalReminderHours != 4 {
+		t.Fatalf("expected default approval_reminder_hours 4, got %d", cfg.Policy.ApprovalReminderHours)
+	}
+	if cfg.Policy.ApprovalMaxReminders != 3 {
+		t.Fatalf("expected default approval_max_reminders 3, got %d", cfg.Policy.ApprovalMaxReminders)
+	}
+	wantTrusted := []string{"pagerduty", "monitoring", "oncall"}
+	if len(cfg.Triage.TrustedSources) != len(wantTrusted) {
+		t.Fatalf("expected default trusted_sources %v, got %v", wantTrusted, cfg.Triage.TrustedSources)
+	}
+	for i, src := range wantTrusted {
+		if cfg.Triage.TrustedSources[i] != src {
+			t.Fatalf("expected trusted_sources[%d]=%q, got %q", i, src, cfg.Triage.TrustedSources[i])
+		}
+	}
+	if cfg.Triage.MinSummaryLen != 5 {
+		t.Fatalf("expected default min_summary_len 5, got %d", cfg.Triage.MinSummaryLen)
+	}
+	if cfg.Triage.DedupeSimilarityThreshold != 0.60 {
+		t.Fatalf("expected default dedupe_similarity_threshold 0.60, got %v", cfg.Triage.DedupeSimilarityThreshold)
+	}
+}
+
+func TestParseConfig_TriageAndApprovalOverrides(t *testing.T) {
+	raw := `
+[triage]
+trusted_sources = ["pagerduty", "datadog"]
+ignore_sources = ["noise-bot"]
+ignore_authors = ["dependabot"]
+min_summary_len = 10
+dedupe_similarity_threshold = 0.75
+
+[triage.source_tokens]
+pagerduty = "pd-secret-token"
+
+[policy]
+require_trusted_source_for_auto_promote = false
+approval_ttl_hours = 12
+approval_reminder_hours = 2
+approval_max_reminders = 5
+`
+	cfg, err := Parse(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("expected valid config, got err: %v", err)
+	}
+	if len(cfg.Triage.TrustedSources) != 2 || cfg.Triage.TrustedSources[1] != "datadog" {
+		t.Fatalf("unexpected trusted_sources: %v", cfg.Triage.TrustedSources)
+	}
+	if len(cfg.Triage.IgnoreSources) != 1 || cfg.Triage.IgnoreSources[0] != "noise-bot" {
+		t.Fatalf("unexpected ignore_sources: %v", cfg.Triage.IgnoreSources)
+	}
+	if len(cfg.Triage.IgnoreAuthors) != 1 || cfg.Triage.IgnoreAuthors[0] != "dependabot" {
+		t.Fatalf("unexpected ignore_authors: %v", cfg.Triage.IgnoreAuthors)
+	}
+	if cfg.Triage.MinSummaryLen != 10 {
+		t.Fatalf("expected min_summary_len 10, got %d", cfg.Triage.MinSummaryLen)
+	}
+	if cfg.Triage.DedupeSimilarityThreshold != 0.75 {
+		t.Fatalf("expected dedupe_similarity_threshold 0.75, got %v", cfg.Triage.DedupeSimilarityThreshold)
+	}
+	if cfg.Triage.SourceTokens["pagerduty"] != "pd-secret-token" {
+		t.Fatalf("expected source_tokens[pagerduty] loaded, got %q", cfg.Triage.SourceTokens["pagerduty"])
+	}
+	if cfg.Policy.RequireTrustedSourceForAutoPromote {
+		t.Fatal("expected require_trusted_source_for_auto_promote false")
+	}
+	if cfg.Policy.ApprovalTTLHours != 12 || cfg.Policy.ApprovalReminderHours != 2 || cfg.Policy.ApprovalMaxReminders != 5 {
+		t.Fatalf("unexpected approval policy settings: %+v", cfg.Policy)
+	}
 }
 
 func TestParseConfig_RejectsUnknownField(t *testing.T) {
@@ -140,6 +215,30 @@ func TestParseConfig_ValidationBounds(t *testing.T) {
 		{
 			name: "low_mag_steer_pct 100",
 			raw:  "[plate]\nlow_mag_steer_pct = 100\n",
+		},
+		{
+			name: "negative min_summary_len",
+			raw:  "[triage]\nmin_summary_len = -1\n",
+		},
+		{
+			name: "dedupe threshold below 0",
+			raw:  "[triage]\ndedupe_similarity_threshold = -0.1\n",
+		},
+		{
+			name: "dedupe threshold above 1",
+			raw:  "[triage]\ndedupe_similarity_threshold = 1.1\n",
+		},
+		{
+			name: "approval_ttl_hours zero",
+			raw:  "[policy]\napproval_ttl_hours = 0\n",
+		},
+		{
+			name: "approval_reminder_hours negative",
+			raw:  "[policy]\napproval_reminder_hours = -1\n",
+		},
+		{
+			name: "approval_max_reminders negative",
+			raw:  "[policy]\napproval_max_reminders = -1\n",
 		},
 	}
 

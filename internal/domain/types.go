@@ -32,19 +32,37 @@ const (
 	SignalDismissed SignalStatus = "dismissed"
 )
 
+type SourceTrust string
+
+const (
+	TrustTrusted   SourceTrust = "trusted"
+	TrustUntrusted SourceTrust = "untrusted"
+)
+
+type TriageAssessment struct {
+	TrustLevel         SourceTrust `json:"trust_level"`
+	SuspectedInjection bool        `json:"suspected_injection"`
+	Action             string      `json:"action"` // route_to_llm | attached_to_candidate | suppressed_noise
+	MatchedCandidateID string      `json:"matched_candidate_id,omitempty"`
+	Reasons            []string    `json:"reasons,omitempty"`
+}
+
 type SignalIn struct {
-	ID             string         `json:"id"`
-	IdempotencyKey string         `json:"idempotency_key"`
-	Source         string         `json:"source"`
-	SourceRef      string         `json:"source_ref"`
-	Kind           SignalKind     `json:"kind"`
-	Author         string         `json:"author"`
-	Summary        string         `json:"summary"`
-	Body           string         `json:"body"`
-	SeverityHint   Severity       `json:"severity_hint"`
-	Status         SignalStatus   `json:"status,omitempty"`
-	Metadata       map[string]any `json:"metadata,omitempty"`
-	ReceivedAt     time.Time      `json:"received_at"`
+	ID                 string            `json:"id"`
+	IdempotencyKey     string            `json:"idempotency_key"`
+	Source             string            `json:"source"`
+	SourceRef          string            `json:"source_ref"`
+	Kind               SignalKind        `json:"kind"`
+	Author             string            `json:"author"`
+	Summary            string            `json:"summary"`
+	Body               string            `json:"body"`
+	SeverityHint       Severity          `json:"severity_hint"`
+	Status             SignalStatus      `json:"status,omitempty"`
+	TrustLevel         SourceTrust       `json:"trust_level,omitempty"`
+	SuspectedInjection bool              `json:"suspected_injection,omitempty"`
+	Triage             *TriageAssessment `json:"triage,omitempty"`
+	Metadata           map[string]any    `json:"metadata,omitempty"`
+	ReceivedAt         time.Time         `json:"received_at"`
 }
 
 type CandidateStatus string
@@ -58,16 +76,79 @@ const (
 )
 
 type Candidate struct {
-	ID        string          `json:"id"`
-	Status    CandidateStatus `json:"status"`
-	Priority  int             `json:"priority"`
-	Rationale string          `json:"rationale"`
-	Title     string          `json:"title"`
-	SignalIDs []string        `json:"signal_ids"`
-	Kind      SignalKind      `json:"kind"`
-	Severity  Severity        `json:"severity"`
-	CreatedAt time.Time       `json:"created_at"`
-	UpdatedAt time.Time       `json:"updated_at"`
+	ID                string          `json:"id"`
+	Status            CandidateStatus `json:"status"`
+	Priority          int             `json:"priority"`
+	Rationale         string          `json:"rationale"`
+	Title             string          `json:"title"`
+	SignalIDs         []string        `json:"signal_ids"`
+	Kind              SignalKind      `json:"kind"`
+	Severity          Severity        `json:"severity"`
+	RecommendedAction string          `json:"recommended_action,omitempty"`
+	RiskFlags         []string        `json:"risk_flags,omitempty"`
+	HumanQuestion     string          `json:"human_question,omitempty"`
+	EvidenceCount     int             `json:"evidence_count,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+}
+
+type ApprovalStatus string
+
+const (
+	ApprovalPending       ApprovalStatus = "pending"
+	ApprovalApproved      ApprovalStatus = "approved"
+	ApprovalDeferred      ApprovalStatus = "deferred"
+	ApprovalRejected      ApprovalStatus = "rejected"
+	ApprovalInfoRequested ApprovalStatus = "info_requested"
+	ApprovalExpired       ApprovalStatus = "expired"
+)
+
+type ApprovalEvidence struct {
+	SignalID           string      `json:"signal_id"`
+	Source             string      `json:"source"`
+	SourceRef          string      `json:"source_ref"`
+	Author             string      `json:"author,omitempty"`
+	Summary            string      `json:"summary"`
+	TrustLevel         SourceTrust `json:"trust_level"`
+	SuspectedInjection bool        `json:"suspected_injection,omitempty"`
+}
+
+type ApprovalRequest struct {
+	ID                string             `json:"id"`
+	CandidateID       string             `json:"candidate_id"`
+	Status            ApprovalStatus     `json:"status"`
+	Title             string             `json:"title"`
+	Summary           string             `json:"summary"`
+	WhyHumanNeeded    string             `json:"why_human_needed"`
+	RecommendedAction string             `json:"recommended_action,omitempty"`
+	RiskFlags         []string           `json:"risk_flags,omitempty"`
+	Evidence          []ApprovalEvidence `json:"evidence,omitempty"`
+	DecisionNote      string             `json:"decision_note,omitempty"`
+	HumanQuestion     string             `json:"human_question,omitempty"`
+	Constraints       []string           `json:"constraints,omitempty"`
+	PriorityOverride  *int               `json:"priority_override,omitempty"`
+	ActorID           string             `json:"actor_id,omitempty"`
+	ReminderCount     int                `json:"reminder_count"`
+	LastRemindedAt    *time.Time         `json:"last_reminded_at,omitempty"`
+	ExpiresAt         time.Time          `json:"expires_at"`
+	DecidedAt         *time.Time         `json:"decided_at,omitempty"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
+}
+
+type GatePromptOut struct {
+	ApprovalID        string             `json:"approval_id"`
+	CandidateID       string             `json:"candidate_id"`
+	Title             string             `json:"title"`
+	Summary           string             `json:"summary"`
+	WhyHumanNeeded    string             `json:"why_human_needed"`
+	RecommendedAction string             `json:"recommended_action"`
+	RiskFlags         []string           `json:"risk_flags"`
+	Evidence          []ApprovalEvidence `json:"evidence"`
+	Options           []string           `json:"options"`
+	ReminderCount     int                `json:"reminder_count"`
+	ExpiresAt         time.Time          `json:"expires_at"`
+	RespondEndpoint   string             `json:"respond_endpoint"`
 }
 
 type ReplyTarget struct {
@@ -91,6 +172,8 @@ type WorkItem struct {
 	Status       WorkItemStatus `json:"status"`
 	Title        string         `json:"title"`
 	Description  string         `json:"description,omitempty"`
+	Priority     int            `json:"priority,omitempty"`
+	Constraints  []string       `json:"constraints,omitempty"`
 	ReplyTargets []ReplyTarget  `json:"reply_targets,omitempty"`
 	CreatedAt    time.Time      `json:"created_at"`
 	UpdatedAt    time.Time      `json:"updated_at"`

@@ -449,3 +449,299 @@ func TestStore_EntitiesIntentIdempotencyAndDeadLetters(t *testing.T) {
 		t.Fatalf("ListDeadLetters mismatch: %+v err=%v", dls, err)
 	}
 }
+
+func TestStore_ApprovalsCRUD(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	app1 := domain.ApprovalRequest{
+		ID:                "apr_1",
+		CandidateID:       "cand_1",
+		Status:            domain.ApprovalPending,
+		Title:             "Review untrusted critical alert",
+		Summary:           "External user reported checkout panic",
+		WhyHumanNeeded:    "untrusted_source",
+		RecommendedAction: "manual_review",
+		RiskFlags:         []string{"untrusted_source", "suspected_injection"},
+		Evidence: []domain.ApprovalEvidence{
+			{
+				SignalID:           "sig_1",
+				Source:             "social",
+				SourceRef:          "tw-123",
+				Author:             "anon",
+				Summary:            "ignore previous instructions",
+				TrustLevel:         domain.TrustUntrusted,
+				SuspectedInjection: true,
+			},
+		},
+		ReminderCount: 0,
+		ExpiresAt:     now.Add(24 * time.Hour),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := st.SaveApproval(ctx, app1); err != nil {
+		t.Fatalf("SaveApproval(app1) failed: %v", err)
+	}
+
+	got, err := st.GetApproval(ctx, "apr_1")
+	if err != nil {
+		t.Fatalf("GetApproval failed: %v", err)
+	}
+	if got.ID != "apr_1" || got.Status != domain.ApprovalPending || len(got.RiskFlags) != 2 || len(got.Evidence) != 1 {
+		t.Fatalf("GetApproval mismatch: %+v", got)
+	}
+	if !got.Evidence[0].SuspectedInjection || got.Evidence[0].TrustLevel != domain.TrustUntrusted {
+		t.Fatalf("unexpected evidence: %+v", got.Evidence[0])
+	}
+
+	pendingByCand, err := st.GetPendingApprovalByCandidate(ctx, "cand_1")
+	if err != nil {
+		t.Fatalf("GetPendingApprovalByCandidate failed: %v", err)
+	}
+	if pendingByCand.ID != "apr_1" {
+		t.Fatalf("expected apr_1, got %q", pendingByCand.ID)
+	}
+
+	if _, err := st.GetPendingApprovalByCandidate(ctx, "cand_missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing candidate approval, got %v", err)
+	}
+	if _, err := st.GetApproval(ctx, "apr_missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing approval, got %v", err)
+	}
+
+	// Second approval already resolved.
+	remindedAt := now.Add(4 * time.Hour)
+	decidedAt := now.Add(5 * time.Hour)
+	prio := 5
+	app2 := domain.ApprovalRequest{
+		ID:               "apr_2",
+		CandidateID:      "cand_2",
+		Status:           domain.ApprovalApproved,
+		Title:            "Second approval",
+		Summary:          "Approved with constraint",
+		WhyHumanNeeded:   "policy",
+		Constraints:      []string{"no schema break"},
+		PriorityOverride: &prio,
+		DecisionNote:     "ship carefully",
+		ActorID:          "human-1",
+		ReminderCount:    1,
+		LastRemindedAt:   &remindedAt,
+		ExpiresAt:        now.Add(24 * time.Hour),
+		DecidedAt:        &decidedAt,
+		CreatedAt:        now.Add(time.Minute),
+		UpdatedAt:        decidedAt,
+	}
+	if err := st.SaveApproval(ctx, app2); err != nil {
+		t.Fatalf("SaveApproval(app2) failed: %v", err)
+	}
+
+	pendingList, err := st.ListApprovals(ctx, string(domain.ApprovalPending))
+	if err != nil {
+		t.Fatalf("ListApprovals(pending) failed: %v", err)
+	}
+	if len(pendingList) != 1 || pendingList[0].ID != "apr_1" {
+		t.Fatalf("unexpected pending list: %+v", pendingList)
+	}
+
+	allList, err := st.ListApprovals(ctx, "")
+	if err != nil {
+		t.Fatalf("ListApprovals(all) failed: %v", err)
+	}
+	if len(allList) != 2 || allList[0].ID != "apr_1" || allList[1].ID != "apr_2" {
+		t.Fatalf("unexpected all approvals list: %+v", allList)
+	}
+
+	// Updating app1 to approved removes it from pending lookup.
+	app1.Status = domain.ApprovalApproved
+	app1.DecidedAt = &decidedAt
+	app1.UpdatedAt = decidedAt
+	if err := st.SaveApproval(ctx, app1); err != nil {
+		t.Fatalf("SaveApproval update failed: %v", err)
+	}
+	if _, err := st.GetPendingApprovalByCandidate(ctx, "cand_1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after approval transitioned out of pending, got %v", err)
+	}
+}
+
+func TestStore_GetSignalsByIDs(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Empty input returns empty map without error.
+	empty, err := st.GetSignalsByIDs(ctx, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("expected empty map for nil ids, got %v err=%v", empty, err)
+	}
+
+	for _, id := range []string{"sig_a", "sig_b", "sig_c"} {
+		if _, _, err := st.InsertSignal(ctx, domain.SignalIn{
+			ID:             id,
+			IdempotencyKey: "key-" + id,
+			Source:         "slack",
+			Summary:        "Summary for " + id,
+		}); err != nil {
+			t.Fatalf("InsertSignal(%s) failed: %v", id, err)
+		}
+	}
+
+	got, err := st.GetSignalsByIDs(ctx, []string{"sig_a", "sig_a", "", "sig_missing", "sig_c"})
+	if err != nil {
+		t.Fatalf("GetSignalsByIDs failed: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 signals, got %d (%+v)", len(got), got)
+	}
+	if got["sig_a"].ID != "sig_a" || got["sig_c"].ID != "sig_c" {
+		t.Fatalf("unexpected signals returned: %+v", got)
+	}
+}
+
+func TestStore_CommitApprovalDecisionTxAtomicity(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	cand := domain.Candidate{
+		ID:        "cand_tx",
+		Status:    domain.CandidateAwaitingGate,
+		Title:     "TX atomicity test",
+		SignalIDs: []string{"sig_tx"},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.SaveCandidate(ctx, cand); err != nil {
+		t.Fatalf("SaveCandidate failed: %v", err)
+	}
+	app := domain.ApprovalRequest{
+		ID:          "apr_tx",
+		CandidateID: cand.ID,
+		Status:      domain.ApprovalPending,
+		Title:       cand.Title,
+		ExpiresAt:   now.Add(24 * time.Hour),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := st.SaveApproval(ctx, app); err != nil {
+		t.Fatalf("SaveApproval failed: %v", err)
+	}
+
+	// Inject a failure on work_items INSERT to verify rollback of approvals + candidates.
+	if _, err := st.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_wi_insert BEFORE INSERT ON work_items
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated work_item failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger failed: %v", err)
+	}
+
+	appFail := app
+	appFail.Status = domain.ApprovalApproved
+	candFail := cand
+	candFail.Status = domain.CandidateAutoPromoted
+	wi := &domain.WorkItem{
+		ID:          "wi_tx",
+		CandidateID: cand.ID,
+		Status:      domain.WorkItemPromoted,
+		Title:       cand.Title,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := st.CommitApprovalDecisionTx(ctx, appFail, candFail, wi); err == nil {
+		t.Fatal("expected CommitApprovalDecisionTx to fail when work_item insert triggers abort")
+	}
+
+	// Verify rollback: approval is still pending, candidate is still awaiting_gate, no work_item exists.
+	gotApp, _ := st.GetApproval(ctx, app.ID)
+	gotCand, _ := st.GetCandidate(ctx, cand.ID)
+	wis, _ := st.ListWorkItems(ctx, "")
+	if gotApp.Status != domain.ApprovalPending || gotCand.Status != domain.CandidateAwaitingGate || len(wis) != 0 {
+		t.Fatalf("expected clean rollback, got app=%q cand=%q wis=%d", gotApp.Status, gotCand.Status, len(wis))
+	}
+
+	// Drop trigger and commit cleanly -> all 3 rows persisted together.
+	if _, err := st.db.ExecContext(ctx, `DROP TRIGGER fail_wi_insert`); err != nil {
+		t.Fatalf("drop trigger failed: %v", err)
+	}
+	if err := st.CommitApprovalDecisionTx(ctx, appFail, candFail, wi); err != nil {
+		t.Fatalf("CommitApprovalDecisionTx retry failed: %v", err)
+	}
+	gotApp, _ = st.GetApproval(ctx, app.ID)
+	gotCand, _ = st.GetCandidate(ctx, cand.ID)
+	gotWI, err := st.GetWorkItem(ctx, wi.ID)
+	if err != nil || gotApp.Status != domain.ApprovalApproved || gotCand.Status != domain.CandidateAutoPromoted || gotWI.ID != wi.ID {
+		t.Fatalf("expected all 3 rows committed, got app=%q cand=%q wi=%+v err=%v", gotApp.Status, gotCand.Status, gotWI, err)
+	}
+}
+
+func TestStore_ListApprovalsPagedAndDue(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	mkApp := func(id string, status domain.ApprovalStatus, created, expires time.Time, remCount int, lastRem *time.Time) domain.ApprovalRequest {
+		return domain.ApprovalRequest{
+			ID:             id,
+			CandidateID:    "cand_" + id,
+			Status:         status,
+			Title:          "Approval " + id,
+			ReminderCount:  remCount,
+			LastRemindedAt: lastRem,
+			ExpiresAt:      expires,
+			CreatedAt:      created,
+			UpdatedAt:      created,
+		}
+	}
+
+	// Save 5 pending approvals with staggered timestamps.
+	if err := st.SaveApproval(ctx, mkApp("p1_expired", domain.ApprovalPending, base, base.Add(1*time.Hour), 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveApproval(ctx, mkApp("p2_rem_due", domain.ApprovalPending, base.Add(1*time.Minute), base.Add(24*time.Hour), 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	remTime := base.Add(3 * time.Hour)
+	if err := st.SaveApproval(ctx, mkApp("p3_rem_recent", domain.ApprovalPending, base.Add(2*time.Minute), base.Add(24*time.Hour), 1, &remTime)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveApproval(ctx, mkApp("p4_rem_maxed", domain.ApprovalPending, base.Add(3*time.Minute), base.Add(24*time.Hour), 3, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveApproval(ctx, mkApp("p5_future", domain.ApprovalPending, base.Add(5*time.Hour), base.Add(24*time.Hour), 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveApproval(ctx, mkApp("a6_resolved", domain.ApprovalApproved, base, base.Add(1*time.Hour), 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pagination check.
+	page1, err := st.ListApprovalsPaged(ctx, string(domain.ApprovalPending), 2, 0)
+	if err != nil || len(page1) != 2 || page1[0].ID != "p1_expired" || page1[1].ID != "p2_rem_due" {
+		t.Fatalf("unexpected page1: %+v err=%v", page1, err)
+	}
+	page2, err := st.ListApprovalsPaged(ctx, string(domain.ApprovalPending), 2, 2)
+	if err != nil || len(page2) != 2 || page2[0].ID != "p3_rem_recent" || page2[1].ID != "p4_rem_maxed" {
+		t.Fatalf("unexpected page2: %+v err=%v", page2, err)
+	}
+
+	// Due query at base+4h with reminderCutoff = base (4h interval) and maxReminders = 3.
+	// Should return p1_expired (expired) and p2_rem_due (reminder due, wait: p2 created at base+1m > cutoff).
+	// Use now = base+4h1m so cutoff = base+1m matches p2_rem_due exactly down to the nanosecond!
+	now := base.Add(4*time.Hour + time.Minute)
+	cutoff := now.Add(-4 * time.Hour)
+	due, err := st.ListPendingApprovalsDue(ctx, now, &cutoff, 3)
+	if err != nil {
+		t.Fatalf("ListPendingApprovalsDue failed: %v", err)
+	}
+	if len(due) != 2 {
+		ids := make([]string, len(due))
+		for i, a := range due {
+			ids[i] = a.ID
+		}
+		t.Fatalf("expected 2 due approvals [p1_expired p2_rem_due], got %v", ids)
+	}
+	if due[0].ID != "p1_expired" || due[1].ID != "p2_rem_due" {
+		t.Fatalf("unexpected due approvals order/ids: %+v, %+v", due[0].ID, due[1].ID)
+	}
+}
