@@ -677,3 +677,309 @@ func TestEngine_PreemptAndDismissAndGateDecisions(t *testing.T) {
 		t.Fatalf("expected PREEMPT urgent message, got %+v err=%v", act.UrgentMessage, err)
 	}
 }
+
+func TestEngine_IntentIdempotencyNotBurnedOnError(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _, _ := setupTestEngine(t)
+
+	// First attempt with invalid payload (missing title) must fail and NOT burn idempotency key "k1".
+	_, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "k1",
+		Loop:           domain.LoopOuter,
+		Kind:           "propose_candidate",
+		ActorID:        "outer_mgr",
+		Payload:        mustJSON(t, ProposeCandidatePayload{Title: ""}),
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on invalid payload, got %v", err)
+	}
+
+	// Retry with valid payload and SAME idempotency key "k1" must succeed.
+	res, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "k1",
+		Loop:           domain.LoopOuter,
+		Kind:           "propose_candidate",
+		ActorID:        "outer_mgr",
+		Payload: mustJSON(t, ProposeCandidatePayload{
+			Title:     "Valid candidate",
+			Rationale: "Retry after validation failure",
+			Kind:      domain.SignalKindFeature,
+			Severity:  domain.SeverityMedium,
+		}),
+	})
+	if err != nil {
+		t.Fatalf("expected retry with same idempotency key to succeed, got %v", err)
+	}
+	propRes, ok := res.(ProposeCandidateResult)
+	if !ok || propRes.Candidate.Title != "Valid candidate" {
+		t.Fatalf("unexpected retry result: %#v", res)
+	}
+
+	// Third call with same idempotency key "k1" must be deduplicated as (nil, nil).
+	dupRes, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "k1",
+		Loop:           domain.LoopOuter,
+		Kind:           "propose_candidate",
+		ActorID:        "outer_mgr",
+		Payload: mustJSON(t, ProposeCandidatePayload{
+			Title: "Valid candidate",
+		}),
+	})
+	if err != nil || dupRes != nil {
+		t.Fatalf("expected deduplicated (nil, nil) on 3rd call, got (%v, %v)", dupRes, err)
+	}
+}
+
+func TestEngine_PreemptReleasesLocksForRedispatch(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _, _ := setupTestEngine(t)
+
+	sig, _, err := eng.IngestSignal(ctx, domain.SignalIn{
+		IdempotencyKey: "preempt-lock-1",
+		Source:         "pagerduty",
+		SourceRef:      "INC-55",
+		Kind:           domain.SignalKindBug,
+		Summary:        "Fix cache invalidation",
+		SeverityHint:   domain.SeverityCritical,
+	})
+	if err != nil {
+		t.Fatalf("IngestSignal failed: %v", err)
+	}
+	rawProp, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "prop-preempt-lock",
+		Loop:           domain.LoopOuter,
+		Kind:           "propose_candidate",
+		ActorID:        "outer_mgr",
+		Payload: mustJSON(t, ProposeCandidatePayload{
+			Title:     "Fix cache invalidation",
+			SignalIDs: []string{sig.ID},
+			Kind:      domain.SignalKindBug,
+			Severity:  domain.SeverityCritical,
+		}),
+	})
+	if err != nil {
+		t.Fatalf("propose_candidate failed: %v", err)
+	}
+	wi := rawProp.(ProposeCandidateResult).WorkItem
+	if _, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "decomp-preempt-lock",
+		Loop:           domain.LoopInner,
+		Kind:           "decompose_work_item",
+		ActorID:        "inner_mgr",
+		Payload: mustJSON(t, DecomposeWorkItemPayload{
+			WorkItemID: wi.ID,
+			Tasks:      []TaskSpec{{ID: "t_pre_lock", Title: "Cache fix", Size: domain.SizeS}},
+		}),
+	}); err != nil {
+		t.Fatalf("decompose failed: %v", err)
+	}
+
+	// Dispatch onto (repo, branch) with sess_1.
+	if _, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "disp-preempt-lock-1",
+		Loop:           domain.LoopInner,
+		Kind:           "dispatch",
+		ActorID:        "inner_mgr",
+		Payload: mustJSON(t, DispatchPayload{
+			TaskID:    "t_pre_lock",
+			SessionID: "sess_1",
+			RepoRoot:  "/repo/cache",
+			Branch:    "fix/cache",
+		}),
+	}); err != nil {
+		t.Fatalf("initial dispatch failed: %v", err)
+	}
+
+	// Preempt the task.
+	if _, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "preempt-lock-cmd",
+		Loop:           domain.LoopInner,
+		Kind:           "preempt",
+		ActorID:        "inner_mgr",
+		Payload:        mustJSON(t, PreemptPayload{TaskID: "t_pre_lock", Reason: "yield for P0"}),
+	}); err != nil {
+		t.Fatalf("preempt failed: %v", err)
+	}
+
+	preTask, err := st.GetTask(ctx, "t_pre_lock")
+	if err != nil {
+		t.Fatalf("GetTask failed: %v", err)
+	}
+	if preTask.SessionID != "" {
+		t.Fatalf("expected cleared SessionID after preempt, got %q", preTask.SessionID)
+	}
+
+	// Immediately re-dispatch the preempted task onto the SAME (repo, branch) with sess_2 -> must succeed.
+	rawRedisp, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "disp-preempt-lock-2",
+		Loop:           domain.LoopInner,
+		Kind:           "dispatch",
+		ActorID:        "inner_mgr",
+		Payload: mustJSON(t, DispatchPayload{
+			TaskID:    "t_pre_lock",
+			SessionID: "sess_2",
+			RepoRoot:  "/repo/cache",
+			Branch:    "fix/cache",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("re-dispatch after preempt failed: %v", err)
+	}
+	redisp := rawRedisp.(domain.Task)
+	if redisp.Status != domain.TaskAssigned || redisp.SessionID != "sess_2" {
+		t.Fatalf("expected task assigned to sess_2, got status=%q session=%q", redisp.Status, redisp.SessionID)
+	}
+}
+
+func TestEngine_ConcurrentDispatchEnforcesWIPAndSlots(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "concurrent.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := config.Default()
+	cfg.Plate.MaxConcurrentTasks = 2
+	cfg.Arsenal = map[string]config.ArsenalConfig{
+		"claude_worker": {
+			Harness:                  "claude",
+			Model:                    "sonnet",
+			MaxSlots:                 2,
+			ReserveFloorPct:          10,
+			CountInteractiveSessions: true,
+			SoftBudgetTurns:          100,
+		},
+	}
+
+	broker := bus.NewBroker(st)
+	reg := arsenal.NewRegistry(cfg.Plate, cfg.Arsenal, st)
+	reg.SetProbe("claude_worker", &arsenal.StaticProbe{
+		Status: domain.MagazineStatus{RemainingPct: 90, Confidence: domain.ConfidenceMeasured, Source: "test"},
+	})
+	eng := New(cfg, st, broker, reg, NewPolicyEvaluator(cfg.Policy), NoopV1DeploySlot{})
+
+	sig, _, err := eng.IngestSignal(ctx, domain.SignalIn{
+		IdempotencyKey: "conc-sig-1",
+		Source:         "pagerduty",
+		SourceRef:      "INC-99",
+		Kind:           domain.SignalKindBug,
+		Summary:        "Parallel batch",
+		SeverityHint:   domain.SeverityCritical,
+	})
+	if err != nil {
+		t.Fatalf("IngestSignal failed: %v", err)
+	}
+	rawProp, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "prop-conc",
+		Loop:           domain.LoopOuter,
+		Kind:           "propose_candidate",
+		ActorID:        "outer_mgr",
+		Payload: mustJSON(t, ProposeCandidatePayload{
+			Title:     "Parallel batch",
+			SignalIDs: []string{sig.ID},
+			Kind:      domain.SignalKindBug,
+			Severity:  domain.SeverityCritical,
+		}),
+	})
+	if err != nil {
+		t.Fatalf("propose_candidate failed: %v", err)
+	}
+	wi := rawProp.(ProposeCandidateResult).WorkItem
+
+	specs := make([]TaskSpec, 6)
+	for i := range specs {
+		specs[i] = TaskSpec{
+			ID:       "t_conc_" + string(rune('1'+i)),
+			Title:    "Task",
+			Size:     domain.SizeS,
+			Priority: 10,
+		}
+	}
+	if _, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "decomp-conc",
+		Loop:           domain.LoopInner,
+		Kind:           "decompose_work_item",
+		ActorID:        "inner_mgr",
+		Payload: mustJSON(t, DecomposeWorkItemPayload{
+			WorkItemID: wi.ID,
+			Tasks:      specs,
+		}),
+	}); err != nil {
+		t.Fatalf("decompose failed: %v", err)
+	}
+
+	type outcome struct {
+		err error
+	}
+	start := make(chan struct{})
+	results := make(chan outcome, len(specs))
+	for i, spec := range specs {
+		go func(idx int, taskID string) {
+			<-start
+			_, err := eng.ApplyIntent(ctx, domain.Intent{
+				IdempotencyKey: "disp-conc-" + taskID,
+				Loop:           domain.LoopInner,
+				Kind:           "dispatch",
+				ActorID:        "inner_mgr",
+				Payload: mustJSON(t, DispatchPayload{
+					TaskID:    taskID,
+					SessionID: "sess_conc_" + taskID,
+				}),
+			})
+			results <- outcome{err: err}
+		}(i, spec.ID)
+	}
+	close(start)
+
+	succeeded := 0
+	for range specs {
+		out := <-results
+		if out.err == nil {
+			succeeded++
+			continue
+		}
+		if !errors.Is(out.err, ErrWIPCapReached) && !errors.Is(out.err, arsenal.ErrNoEligibleArsenal) {
+			t.Fatalf("expected ErrWIPCapReached or ErrNoEligibleArsenal for excess dispatch, got %v", out.err)
+		}
+	}
+	if succeeded != 2 {
+		t.Fatalf("expected exactly 2 dispatches to succeed under cap=2, got %d", succeeded)
+	}
+}
+
+func TestEngine_IngestSignalDeterministicFallbackIdempotencyKey(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _, _ := setupTestEngine(t)
+
+	sig := domain.SignalIn{
+		Source:    "github",
+		SourceRef: "org/repo#42",
+		Kind:      domain.SignalKindBug,
+		Author:    "octocat",
+		Summary:   "Crash on startup",
+		Body:      "nil pointer dereference in init",
+	}
+
+	first, created1, err := eng.IngestSignal(ctx, sig)
+	if err != nil {
+		t.Fatalf("first IngestSignal failed: %v", err)
+	}
+	if !created1 {
+		t.Fatal("expected first ingest created=true")
+	}
+	if !strings.HasPrefix(first.IdempotencyKey, "auto:") {
+		t.Fatalf("expected auto: prefix on fallback key, got %q", first.IdempotencyKey)
+	}
+
+	second, created2, err := eng.IngestSignal(ctx, sig)
+	if err != nil {
+		t.Fatalf("second IngestSignal failed: %v", err)
+	}
+	if created2 {
+		t.Fatal("expected second identical ingest without idempotency_key to return created=false")
+	}
+	if second.ID != first.ID {
+		t.Fatalf("expected same Signal.ID on deduped retry, got %q vs %q", second.ID, first.ID)
+	}
+}

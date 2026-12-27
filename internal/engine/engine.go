@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -139,6 +140,7 @@ type Engine struct {
 	deploySlot DeploySlot
 
 	mu            sync.Mutex
+	intentMu      sync.Mutex
 	nowFn         func() time.Time
 	lowMagSteered map[string]bool
 }
@@ -204,7 +206,7 @@ func (e *Engine) IngestSignal(ctx context.Context, sig domain.SignalIn) (domain.
 		sig.ID = newID("sig")
 	}
 	if sig.IdempotencyKey == "" {
-		sig.IdempotencyKey = fmt.Sprintf("%s:%s:%s", sig.Source, sig.SourceRef, sig.ID)
+		sig.IdempotencyKey = autoSignalIdempotencyKey(sig)
 	}
 	if sig.Status == "" {
 		sig.Status = domain.SignalIngested
@@ -240,36 +242,53 @@ func (e *Engine) ApplyIntent(ctx context.Context, intent domain.Intent) (any, er
 		}
 	}
 
+	e.intentMu.Lock()
+	defer e.intentMu.Unlock()
+
 	if intent.IdempotencyKey != "" {
-		isNew, err := e.store.RecordIntentIdempotency(ctx, intent.IdempotencyKey)
+		exists, err := e.store.HasIntentIdempotency(ctx, intent.IdempotencyKey)
 		if err != nil {
 			return nil, err
 		}
-		if !isNew {
+		if exists {
 			return nil, nil
 		}
 	}
 
+	var (
+		res any
+		err error
+	)
 	switch kind {
 	case "cluster_signals", "propose_candidate":
-		return e.applyProposeCandidate(ctx, intent)
+		res, err = e.applyProposeCandidate(ctx, intent)
 	case "dismiss_signal":
-		return e.applyDismissSignal(ctx, intent)
+		res, err = e.applyDismissSignal(ctx, intent)
 	case "draft_delivery_notice":
-		return e.applyDraftDeliveryNotice(ctx, intent)
+		res, err = e.applyDraftDeliveryNotice(ctx, intent)
 	case "decompose_work_item":
-		return e.applyDecomposeWorkItem(ctx, intent)
+		res, err = e.applyDecomposeWorkItem(ctx, intent)
 	case "reprioritize":
-		return e.applyReprioritize(ctx, intent)
+		res, err = e.applyReprioritize(ctx, intent)
 	case "dispatch":
-		return e.applyDispatch(ctx, intent)
+		res, err = e.applyDispatch(ctx, intent)
 	case "steer":
-		return e.applySteer(ctx, intent)
+		res, err = e.applySteer(ctx, intent)
 	case "preempt":
-		return e.applyPreempt(ctx, intent)
+		res, err = e.applyPreempt(ctx, intent)
 	default:
 		return nil, fmt.Errorf("%w: unsupported intent kind %q", ErrInvalidIntent, kind)
 	}
+	if err != nil {
+		return nil, err
+	}
+
+	if intent.IdempotencyKey != "" {
+		if _, recErr := e.store.RecordIntentIdempotency(ctx, intent.IdempotencyKey); recErr != nil {
+			return nil, recErr
+		}
+	}
+	return res, nil
 }
 
 func (e *Engine) applyProposeCandidate(ctx context.Context, intent domain.Intent) (ProposeCandidateResult, error) {
@@ -679,7 +698,7 @@ func (e *Engine) applyDispatch(ctx context.Context, intent domain.Intent) (domai
 				ErrArsenalIneligible, chosen.ID, chosen.Health, chosen.SlotsAvailable, chosen.UsableMagazinePct, minMag)
 		}
 	} else {
-		selected, _, err := e.registry.SelectForTask(ctx, task.Size, task.Tags)
+		selected, _, err := e.registry.SelectFromSnapshot(snap, task.Size, task.Tags)
 		if err != nil {
 			return domain.Task{}, err
 		}
@@ -773,20 +792,31 @@ func (e *Engine) applyPreempt(ctx context.Context, intent domain.Intent) (domain
 		return domain.Task{}, err
 	}
 
-	task.Status = domain.TaskPreempted
-	task.UpdatedAt = e.now()
-	if err := e.store.SaveTask(ctx, task); err != nil {
-		return domain.Task{}, err
-	}
-
-	if task.SessionID != "" {
+	oldSession := task.SessionID
+	if oldSession != "" {
 		reason := strings.TrimSpace(p.Reason)
 		if reason == "" {
 			reason = "Higher priority work preempted this task — checkpoint WIP and yield."
 		}
-		if _, err := e.SendMessage(ctx, task.SessionID, intent.ActorID, domain.UrgencyPreempt, reason); err != nil {
+		if _, err := e.SendMessage(ctx, oldSession, intent.ActorID, domain.UrgencyPreempt, reason); err != nil {
 			return domain.Task{}, err
 		}
+	}
+
+	if err := e.store.ReleaseLocks(ctx, "task:"+task.ID, nil); err != nil {
+		return domain.Task{}, err
+	}
+	if oldSession != "" {
+		if err := e.store.ReleaseLocks(ctx, oldSession, nil); err != nil {
+			return domain.Task{}, err
+		}
+	}
+
+	task.Status = domain.TaskPreempted
+	task.SessionID = ""
+	task.UpdatedAt = e.now()
+	if err := e.store.SaveTask(ctx, task); err != nil {
+		return domain.Task{}, err
 	}
 
 	if err := e.publish(ctx, "inner.task", "task.preempted", intent.ActorID, task.ID, task); err != nil {
@@ -1278,6 +1308,22 @@ func (e *Engine) recordDeadLetter(ctx context.Context, kind string, payload any,
 		Attempts:  1,
 		CreatedAt: e.now(),
 	})
+}
+
+func autoSignalIdempotencyKey(sig domain.SignalIn) string {
+	h := sha256.New()
+	for _, field := range []string{
+		sig.Source,
+		sig.SourceRef,
+		string(sig.Kind),
+		sig.Author,
+		sig.Summary,
+		sig.Body,
+	} {
+		_, _ = fmt.Fprintf(h, "%d:%s\x00", len(field), field)
+	}
+	sum := h.Sum(nil)
+	return "auto:" + hex.EncodeToString(sum[:16])
 }
 
 func newID(prefix string) string {

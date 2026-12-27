@@ -361,6 +361,14 @@ func (r *Registry) SelectForTask(ctx context.Context, size domain.TaskSize, pref
 		return nil, nil, err
 	}
 
+	return r.SelectFromSnapshot(snap, size, preferTags)
+}
+
+func (r *Registry) SelectFromSnapshot(snap PlateSnapshot, size domain.TaskSize, preferTags []string) (*ArsenalSnapshot, []ArsenalSnapshot, error) {
+	if !size.Valid() {
+		return nil, nil, fmt.Errorf("invalid task size %q", size)
+	}
+
 	minMag := r.MinMagazineForSize(size)
 	eligible := make([]ArsenalSnapshot, 0, len(snap.Arsenals))
 	for _, a := range snap.Arsenals {

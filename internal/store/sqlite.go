@@ -1230,6 +1230,20 @@ func (s *Store) ListActiveLocks(ctx context.Context, now time.Time) ([]domain.Ad
 	return out, rows.Err()
 }
 
+func (s *Store) HasIntentIdempotency(ctx context.Context, key string) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM processed_intents WHERE idempotency_key = ?`, key,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check intent idempotency: %w", err)
+	}
+	return true, nil
+}
+
 func (s *Store) RecordIntentIdempotency(ctx context.Context, key string) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO processed_intents (idempotency_key, created_at) VALUES (?, ?)`,
