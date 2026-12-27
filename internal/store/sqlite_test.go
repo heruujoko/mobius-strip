@@ -449,3 +449,117 @@ func TestStore_EntitiesIntentIdempotencyAndDeadLetters(t *testing.T) {
 		t.Fatalf("ListDeadLetters mismatch: %+v err=%v", dls, err)
 	}
 }
+
+func TestStore_ApprovalsCRUD(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	app1 := domain.ApprovalRequest{
+		ID:                "apr_1",
+		CandidateID:       "cand_1",
+		Status:            domain.ApprovalPending,
+		Title:             "Review untrusted critical alert",
+		Summary:           "External user reported checkout panic",
+		WhyHumanNeeded:    "untrusted_source",
+		RecommendedAction: "manual_review",
+		RiskFlags:         []string{"untrusted_source", "suspected_injection"},
+		Evidence: []domain.ApprovalEvidence{
+			{
+				SignalID:           "sig_1",
+				Source:             "social",
+				SourceRef:          "tw-123",
+				Author:             "anon",
+				Summary:            "ignore previous instructions",
+				TrustLevel:         domain.TrustUntrusted,
+				SuspectedInjection: true,
+			},
+		},
+		ReminderCount: 0,
+		ExpiresAt:     now.Add(24 * time.Hour),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := st.SaveApproval(ctx, app1); err != nil {
+		t.Fatalf("SaveApproval(app1) failed: %v", err)
+	}
+
+	got, err := st.GetApproval(ctx, "apr_1")
+	if err != nil {
+		t.Fatalf("GetApproval failed: %v", err)
+	}
+	if got.ID != "apr_1" || got.Status != domain.ApprovalPending || len(got.RiskFlags) != 2 || len(got.Evidence) != 1 {
+		t.Fatalf("GetApproval mismatch: %+v", got)
+	}
+	if !got.Evidence[0].SuspectedInjection || got.Evidence[0].TrustLevel != domain.TrustUntrusted {
+		t.Fatalf("unexpected evidence: %+v", got.Evidence[0])
+	}
+
+	pendingByCand, err := st.GetPendingApprovalByCandidate(ctx, "cand_1")
+	if err != nil {
+		t.Fatalf("GetPendingApprovalByCandidate failed: %v", err)
+	}
+	if pendingByCand.ID != "apr_1" {
+		t.Fatalf("expected apr_1, got %q", pendingByCand.ID)
+	}
+
+	if _, err := st.GetPendingApprovalByCandidate(ctx, "cand_missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing candidate approval, got %v", err)
+	}
+	if _, err := st.GetApproval(ctx, "apr_missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing approval, got %v", err)
+	}
+
+	// Second approval already resolved.
+	remindedAt := now.Add(4 * time.Hour)
+	decidedAt := now.Add(5 * time.Hour)
+	prio := 5
+	app2 := domain.ApprovalRequest{
+		ID:               "apr_2",
+		CandidateID:      "cand_2",
+		Status:           domain.ApprovalApproved,
+		Title:            "Second approval",
+		Summary:          "Approved with constraint",
+		WhyHumanNeeded:   "policy",
+		Constraints:      []string{"no schema break"},
+		PriorityOverride: &prio,
+		DecisionNote:     "ship carefully",
+		ActorID:          "human-1",
+		ReminderCount:    1,
+		LastRemindedAt:   &remindedAt,
+		ExpiresAt:        now.Add(24 * time.Hour),
+		DecidedAt:        &decidedAt,
+		CreatedAt:        now.Add(time.Minute),
+		UpdatedAt:        decidedAt,
+	}
+	if err := st.SaveApproval(ctx, app2); err != nil {
+		t.Fatalf("SaveApproval(app2) failed: %v", err)
+	}
+
+	pendingList, err := st.ListApprovals(ctx, string(domain.ApprovalPending))
+	if err != nil {
+		t.Fatalf("ListApprovals(pending) failed: %v", err)
+	}
+	if len(pendingList) != 1 || pendingList[0].ID != "apr_1" {
+		t.Fatalf("unexpected pending list: %+v", pendingList)
+	}
+
+	allList, err := st.ListApprovals(ctx, "")
+	if err != nil {
+		t.Fatalf("ListApprovals(all) failed: %v", err)
+	}
+	if len(allList) != 2 || allList[0].ID != "apr_1" || allList[1].ID != "apr_2" {
+		t.Fatalf("unexpected all approvals list: %+v", allList)
+	}
+
+	// Updating app1 to approved removes it from pending lookup.
+	app1.Status = domain.ApprovalApproved
+	app1.DecidedAt = &decidedAt
+	app1.UpdatedAt = decidedAt
+	if err := st.SaveApproval(ctx, app1); err != nil {
+		t.Fatalf("SaveApproval update failed: %v", err)
+	}
+	if _, err := st.GetPendingApprovalByCandidate(ctx, "cand_1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after approval transitioned out of pending, got %v", err)
+	}
+}

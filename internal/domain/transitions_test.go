@@ -120,3 +120,44 @@ func TestTaskSizeValidation(t *testing.T) {
 		t.Fatal("expected empty size invalid")
 	}
 }
+
+func TestApprovalTransitions(t *testing.T) {
+	valid := [][2]ApprovalStatus{
+		{ApprovalPending, ApprovalApproved},
+		{ApprovalPending, ApprovalDeferred},
+		{ApprovalPending, ApprovalRejected},
+		{ApprovalPending, ApprovalInfoRequested},
+		{ApprovalPending, ApprovalExpired},
+	}
+	for _, pair := range valid {
+		if err := ValidateApprovalTransition(pair[0], pair[1]); err != nil {
+			t.Errorf("expected %s -> %s valid, got %v", pair[0], pair[1], err)
+		}
+	}
+
+	terminals := []ApprovalStatus{
+		ApprovalApproved,
+		ApprovalDeferred,
+		ApprovalRejected,
+		ApprovalInfoRequested,
+		ApprovalExpired,
+	}
+	targets := []ApprovalStatus{
+		ApprovalPending,
+		ApprovalApproved,
+		ApprovalDeferred,
+		ApprovalRejected,
+		ApprovalInfoRequested,
+		ApprovalExpired,
+	}
+	for _, from := range terminals {
+		for _, to := range targets {
+			if err := ValidateApprovalTransition(from, to); err == nil {
+				t.Errorf("expected %s -> %s rejected, got nil", from, to)
+			}
+		}
+	}
+	if err := ValidateApprovalTransition(ApprovalPending, ApprovalPending); err == nil {
+		t.Error("expected pending -> pending rejected, got nil")
+	}
+}

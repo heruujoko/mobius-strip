@@ -75,6 +75,19 @@ CREATE TABLE IF NOT EXISTS candidates (
 );
 CREATE INDEX IF NOT EXISTS idx_candidates_status ON candidates(status);
 
+CREATE TABLE IF NOT EXISTS approvals (
+	id TEXT PRIMARY KEY,
+	candidate_id TEXT NOT NULL,
+	status TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
+CREATE INDEX IF NOT EXISTS idx_approvals_candidate ON approvals(candidate_id, status);
+CREATE INDEX IF NOT EXISTS idx_approvals_expires ON approvals(status, expires_at);
+
 CREATE TABLE IF NOT EXISTS work_items (
 	id TEXT PRIMARY KEY,
 	candidate_id TEXT NOT NULL,
@@ -545,6 +558,110 @@ func (s *Store) ListCandidates(ctx context.Context, statusFilter string) ([]doma
 			return nil, fmt.Errorf("unmarshal candidate: %w", err)
 		}
 		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveApproval(ctx context.Context, a domain.ApprovalRequest) error {
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.UpdatedAt.IsZero() {
+		a.UpdatedAt = now
+	}
+	if a.ExpiresAt.IsZero() {
+		a.ExpiresAt = now
+	}
+	payloadBytes, err := json.Marshal(a)
+	if err != nil {
+		return fmt.Errorf("marshal approval: %w", err)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO approvals (id, candidate_id, status, expires_at, payload_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   candidate_id = excluded.candidate_id,
+		   status = excluded.status,
+		   expires_at = excluded.expires_at,
+		   payload_json = excluded.payload_json,
+		   updated_at = excluded.updated_at`,
+		a.ID, a.CandidateID, string(a.Status), formatTime(a.ExpiresAt),
+		string(payloadBytes), formatTime(a.CreatedAt), formatTime(a.UpdatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("save approval: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetApproval(ctx context.Context, id string) (domain.ApprovalRequest, error) {
+	var payloadStr string
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM approvals WHERE id = ?`, id).Scan(&payloadStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ApprovalRequest{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.ApprovalRequest{}, fmt.Errorf("get approval: %w", err)
+	}
+	var a domain.ApprovalRequest
+	if err := json.Unmarshal([]byte(payloadStr), &a); err != nil {
+		return domain.ApprovalRequest{}, fmt.Errorf("unmarshal approval: %w", err)
+	}
+	return a, nil
+}
+
+func (s *Store) GetPendingApprovalByCandidate(ctx context.Context, candidateID string) (domain.ApprovalRequest, error) {
+	var payloadStr string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT payload_json FROM approvals WHERE candidate_id = ? AND status = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
+		candidateID, string(domain.ApprovalPending),
+	).Scan(&payloadStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ApprovalRequest{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.ApprovalRequest{}, fmt.Errorf("get pending approval by candidate: %w", err)
+	}
+	var a domain.ApprovalRequest
+	if err := json.Unmarshal([]byte(payloadStr), &a); err != nil {
+		return domain.ApprovalRequest{}, fmt.Errorf("unmarshal approval: %w", err)
+	}
+	return a, nil
+}
+
+func (s *Store) ListApprovals(ctx context.Context, statusFilter string) ([]domain.ApprovalRequest, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if statusFilter != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT payload_json FROM approvals WHERE status = ? ORDER BY created_at ASC, id ASC`,
+			statusFilter,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT payload_json FROM approvals ORDER BY created_at ASC, id ASC`,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list approvals: %w", err)
+	}
+	defer rows.Close()
+
+	var out []domain.ApprovalRequest
+	for rows.Next() {
+		var payloadStr string
+		if err := rows.Scan(&payloadStr); err != nil {
+			return nil, fmt.Errorf("scan approval: %w", err)
+		}
+		var a domain.ApprovalRequest
+		if err := json.Unmarshal([]byte(payloadStr), &a); err != nil {
+			return nil, fmt.Errorf("unmarshal approval: %w", err)
+		}
+		out = append(out, a)
 	}
 	return out, rows.Err()
 }
