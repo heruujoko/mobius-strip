@@ -172,8 +172,7 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 	}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		}
 		return nil
 	}
