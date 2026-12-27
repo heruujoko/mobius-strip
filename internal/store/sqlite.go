@@ -955,8 +955,39 @@ func (s *Store) EnqueueMessage(ctx context.Context, msg domain.MailboxMessage) e
 }
 
 func (s *Store) PopNextUrgent(ctx context.Context, sessionID string, now time.Time) (*domain.MailboxMessage, error) {
+	return s.PopNextUrgentByUrgencies(ctx, sessionID, []domain.Urgency{domain.UrgencyPreempt, domain.UrgencySteer}, now)
+}
+
+func (s *Store) PopNextUrgentByUrgencies(ctx context.Context, sessionID string, urgencies []domain.Urgency, now time.Time) (*domain.MailboxMessage, error) {
+	if len(urgencies) == 0 {
+		return nil, nil
+	}
+
 	nowUTC := now.UTC()
 	nowStr := formatTime(nowUTC)
+
+	placeholders := make([]string, len(urgencies))
+	args := make([]any, 0, len(urgencies)+2)
+	args = append(args, sessionID)
+	for i, u := range urgencies {
+		placeholders[i] = "?"
+		args = append(args, string(u))
+	}
+	args = append(args, nowStr)
+
+	query := fmt.Sprintf(
+		`SELECT id, to_session, from_actor, urgency, body, delivered_at, acked_at, expires_at, created_at
+		 FROM mailbox_messages
+		 WHERE to_session = ?
+		   AND urgency IN (%s)
+		   AND delivered_at IS NULL
+		   AND acked_at IS NULL
+		   AND (expires_at IS NULL OR expires_at > ?)
+		 ORDER BY CASE urgency WHEN 'preempt' THEN 1 WHEN 'steer' THEN 2 ELSE 99 END ASC,
+		          created_at ASC, id ASC
+		 LIMIT 1`,
+		strings.Join(placeholders, ","),
+	)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -964,19 +995,7 @@ func (s *Store) PopNextUrgent(ctx context.Context, sessionID string, now time.Ti
 	}
 	defer tx.Rollback()
 
-	row := tx.QueryRowContext(ctx,
-		`SELECT id, to_session, from_actor, urgency, body, delivered_at, acked_at, expires_at, created_at
-		 FROM mailbox_messages
-		 WHERE to_session = ?
-		   AND urgency IN ('preempt', 'steer')
-		   AND delivered_at IS NULL
-		   AND acked_at IS NULL
-		   AND (expires_at IS NULL OR expires_at > ?)
-		 ORDER BY CASE urgency WHEN 'preempt' THEN 1 WHEN 'steer' THEN 2 ELSE 99 END ASC,
-		          created_at ASC, id ASC
-		 LIMIT 1`,
-		sessionID, nowStr,
-	)
+	row := tx.QueryRowContext(ctx, query, args...)
 
 	msg, err := scanMailboxRow(row)
 	if errors.Is(err, sql.ErrNoRows) {

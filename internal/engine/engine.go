@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -94,6 +95,13 @@ type PreemptPayload struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+const (
+	PopModeAll         = "all"
+	PopModePreemptOnly = "preempt_only"
+	PopModeSteerOnly   = "steer_only"
+	PopModeNone        = "none"
+)
+
 type ToolActivityInput struct {
 	SessionID   string             `json:"session_id"`
 	Harness     string             `json:"harness"`
@@ -107,6 +115,7 @@ type ToolActivityInput struct {
 	ToolName    string             `json:"tool_name,omitempty"`
 	WritePaths  []string           `json:"write_paths,omitempty"`
 	ActiveFiles []string           `json:"active_files,omitempty"`
+	PopMode     string             `json:"pop_mode,omitempty"`
 }
 
 type ToolActivityResult struct {
@@ -1053,31 +1062,44 @@ func (e *Engine) HandleToolActivity(ctx context.Context, req ToolActivityInput) 
 		return ToolActivityResult{}, err
 	}
 
-	if sess.ArsenalID != "" && e.registry != nil {
+	if sess.ArsenalID != "" && e.registry != nil && req.Event != "post" {
 		e.registry.RecordTurnBurn(sess.ArsenalID, 1)
 	}
 
 	var res ToolActivityResult
 
-	for _, wp := range req.WritePaths {
-		wp = strings.TrimSpace(wp)
-		if wp == "" {
-			continue
-		}
-		resKey := fmt.Sprintf("file:%s:%s", sess.RepoRoot, wp)
-		conflict, err := e.store.CheckLockConflict(ctx, resKey, sess.SessionID, now)
-		if err != nil {
-			return ToolActivityResult{}, err
-		}
-		if conflict != nil {
-			res.LockConflict = conflict
-			_ = e.publish(ctx, "bus.conflict", "conflict.file_lock", sess.SessionID, sess.TaskID, map[string]any{
-				"resource_key":   resKey,
-				"session_id":     sess.SessionID,
-				"holder_session": conflict.OwnerSession,
-				"holder_task":    conflict.TaskID,
-			})
-			break
+	if req.Event != "post" {
+		for _, wp := range req.WritePaths {
+			wp = strings.TrimSpace(wp)
+			if wp == "" {
+				continue
+			}
+			normWP := normalizeLockPath(sess.RepoRoot, wp)
+			resKey := fmt.Sprintf("file:%s:%s", sess.RepoRoot, normWP)
+			conflict, err := e.store.CheckLockConflict(ctx, resKey, sess.SessionID, now)
+			if err != nil {
+				return ToolActivityResult{}, err
+			}
+			if conflict == nil && normWP != wp {
+				altKey := fmt.Sprintf("file:%s:%s", sess.RepoRoot, wp)
+				conflict, err = e.store.CheckLockConflict(ctx, altKey, sess.SessionID, now)
+				if err != nil {
+					return ToolActivityResult{}, err
+				}
+				if conflict != nil {
+					resKey = altKey
+				}
+			}
+			if conflict != nil {
+				res.LockConflict = conflict
+				_ = e.publish(ctx, "bus.conflict", "conflict.file_lock", sess.SessionID, sess.TaskID, map[string]any{
+					"resource_key":   resKey,
+					"session_id":     sess.SessionID,
+					"holder_session": conflict.OwnerSession,
+					"holder_task":    conflict.TaskID,
+				})
+				break
+			}
 		}
 	}
 
@@ -1106,11 +1128,17 @@ func (e *Engine) HandleToolActivity(ctx context.Context, req ToolActivityInput) 
 		}
 	}
 
-	urgent, err := e.store.PopNextUrgent(ctx, sess.SessionID, now)
+	urgencies, err := urgenciesForPopMode(req.PopMode)
 	if err != nil {
 		return ToolActivityResult{}, err
 	}
-	res.UrgentMessage = urgent
+	if len(urgencies) > 0 {
+		urgent, err := e.store.PopNextUrgentByUrgencies(ctx, sess.SessionID, urgencies, now)
+		if err != nil {
+			return ToolActivityResult{}, err
+		}
+		res.UrgentMessage = urgent
+	}
 
 	_ = e.publish(ctx, "inner.agent."+sess.SessionID, "agent.tool_activity", sess.SessionID, sess.TaskID, map[string]any{
 		"session_id":       sess.SessionID,
@@ -1325,4 +1353,29 @@ func nonNilReplyTargets(in []domain.ReplyTarget) []domain.ReplyTarget {
 		return []domain.ReplyTarget{}
 	}
 	return in
+}
+
+func urgenciesForPopMode(mode string) ([]domain.Urgency, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", PopModeAll:
+		return []domain.Urgency{domain.UrgencyPreempt, domain.UrgencySteer}, nil
+	case PopModePreemptOnly:
+		return []domain.Urgency{domain.UrgencyPreempt}, nil
+	case PopModeSteerOnly:
+		return []domain.Urgency{domain.UrgencySteer}, nil
+	case PopModeNone:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("%w: invalid pop_mode %q", ErrInvalidInput, mode)
+	}
+}
+
+func normalizeLockPath(repoRoot, p string) string {
+	cleaned := filepath.Clean(p)
+	if repoRoot != "" && filepath.IsAbs(cleaned) {
+		if rel, err := filepath.Rel(repoRoot, cleaned); err == nil && !strings.HasPrefix(rel, "..") && rel != "." {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(cleaned)
 }

@@ -1,6 +1,11 @@
 package domain
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+var ErrInvalidTransition = errors.New("invalid state transition")
 
 var signalTransitions = map[SignalStatus]map[SignalStatus]bool{
 	SignalIngested: {
@@ -100,33 +105,33 @@ func ValidateSignalTransition(from, to SignalStatus) error {
 	if allowed := signalTransitions[from]; allowed != nil && allowed[to] {
 		return nil
 	}
-	return fmt.Errorf("invalid signal transition: %s -> %s", from, to)
+	return fmt.Errorf("%w: signal %s -> %s", ErrInvalidTransition, from, to)
 }
 
 func ValidateCandidateTransition(from, to CandidateStatus) error {
 	if allowed := candidateTransitions[from]; allowed != nil && allowed[to] {
 		return nil
 	}
-	return fmt.Errorf("invalid candidate transition: %s -> %s", from, to)
+	return fmt.Errorf("%w: candidate %s -> %s", ErrInvalidTransition, from, to)
 }
 
 func ValidateWorkItemTransition(from, to WorkItemStatus) error {
 	if allowed := workItemTransitions[from]; allowed != nil && allowed[to] {
 		return nil
 	}
-	return fmt.Errorf("invalid work item transition: %s -> %s", from, to)
+	return fmt.Errorf("%w: work item %s -> %s", ErrInvalidTransition, from, to)
 }
 
 func ValidateTaskTransition(from, to TaskStatus) error {
 	if allowed := taskTransitions[from]; allowed != nil && allowed[to] {
 		return nil
 	}
-	return fmt.Errorf("invalid task transition: %s -> %s", from, to)
+	return fmt.Errorf("%w: task %s -> %s", ErrInvalidTransition, from, to)
 }
 
 func ValidateDeliveryTransition(from, to DeliveryStatus) error {
 	if allowed := deliveryTransitions[from]; allowed != nil && allowed[to] {
 		return nil
 	}
-	return fmt.Errorf("invalid delivery transition: %s -> %s", from, to)
+	return fmt.Errorf("%w: delivery %s -> %s", ErrInvalidTransition, from, to)
 }
