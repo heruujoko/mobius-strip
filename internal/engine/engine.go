@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/heruujoko/mobius-strip/internal/arsenal"
 	"github.com/heruujoko/mobius-strip/internal/bus"
@@ -22,7 +25,13 @@ import (
 )
 
 const (
-	defaultBranchLockTTL = 30 * time.Minute
+	defaultBranchLockTTL       = 30 * time.Minute
+	maxOpenCandidatesForTriage = 100
+	maxApprovalConstraints     = 20
+	maxConstraintRunes         = 280
+	maxActorIDRunes            = 128
+	maxApprovalTextRunes       = 2000
+	maxWatchdogErrorRunes      = 512
 )
 
 var (
@@ -262,6 +271,10 @@ func (e *Engine) IngestSignal(ctx context.Context, sig domain.SignalIn) (domain.
 		return domain.SignalIn{}, false, err
 	}
 	assessment := classifier.Classify(sig, openCands, openSignals)
+	if sig.TrustLevel == domain.TrustUntrusted && assessment.TrustLevel == domain.TrustTrusted {
+		assessment.TrustLevel = domain.TrustUntrusted
+		assessment.Reasons = append(assessment.Reasons, "untrusted_downgraded")
+	}
 	sig.TrustLevel = assessment.TrustLevel
 	sig.SuspectedInjection = assessment.SuspectedInjection
 	sig.Triage = &assessment
@@ -269,9 +282,8 @@ func (e *Engine) IngestSignal(ctx context.Context, sig domain.SignalIn) (domain.
 	switch assessment.Action {
 	case triage.ActionSuppressedNoise:
 		sig.Status = domain.SignalDismissed
-	case triage.ActionAttachedToCandidate:
-		sig.Status = domain.SignalClustered
 	default:
+		// Keep auto-attach signals as SignalIngested until attachSignalToCandidateLocked succeeds.
 		sig.Status = domain.SignalIngested
 	}
 
@@ -280,6 +292,16 @@ func (e *Engine) IngestSignal(ctx context.Context, sig domain.SignalIn) (domain.
 		return domain.SignalIn{}, false, err
 	}
 	if !created {
+		if stored.Status == domain.SignalIngested &&
+			stored.Triage != nil &&
+			stored.Triage.Action == triage.ActionAttachedToCandidate &&
+			stored.Triage.MatchedCandidateID != "" {
+			rationale := strings.Join(stored.Triage.Reasons, ", ")
+			if _, _, err := e.attachSignalToCandidateLocked(ctx, stored, stored.Triage.MatchedCandidateID, rationale, stored.Source); err != nil {
+				return domain.SignalIn{}, false, err
+			}
+			stored.Status = domain.SignalClustered
+		}
 		return stored, false, nil
 	}
 
@@ -293,6 +315,7 @@ func (e *Engine) IngestSignal(ctx context.Context, sig domain.SignalIn) (domain.
 		if _, _, err := e.attachSignalToCandidateLocked(ctx, stored, assessment.MatchedCandidateID, rationale, stored.Source); err != nil {
 			return domain.SignalIn{}, false, err
 		}
+		stored.Status = domain.SignalClustered
 	default:
 		if err := e.publish(ctx, "outer.signal", "signal.ingested", stored.Source, stored.ID, stored); err != nil {
 			return domain.SignalIn{}, false, err
@@ -597,11 +620,6 @@ func (e *Engine) applyAttachSignalToCandidate(ctx context.Context, intent domain
 	if cand.Status != domain.CandidateAwaitingGate && cand.Status != domain.CandidateTriaging {
 		return domain.Candidate{}, fmt.Errorf("%w: candidate %q is not open (status=%q)", ErrInvalidIntent, cand.ID, cand.Status)
 	}
-
-	if err := e.store.UpdateSignalStatus(ctx, sig.ID, domain.SignalClustered); err != nil {
-		return domain.Candidate{}, err
-	}
-	sig.Status = domain.SignalClustered
 
 	updatedCand, _, err := e.attachSignalToCandidateLocked(ctx, sig, cand.ID, p.Rationale, intent.ActorID)
 	return updatedCand, err
@@ -1050,6 +1068,11 @@ func (e *Engine) RespondApproval(ctx context.Context, approvalID string, input A
 }
 
 func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, input ApprovalResponseInput) (ApprovalResponseResult, error) {
+	actorID, constraints, err := validateApprovalResponseInput(input)
+	if err != nil {
+		return ApprovalResponseResult{}, err
+	}
+
 	app, err := e.store.GetApproval(ctx, approvalID)
 	if err != nil {
 		return ApprovalResponseResult{}, err
@@ -1059,10 +1082,6 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 		return ApprovalResponseResult{}, err
 	}
 
-	actorID := strings.TrimSpace(input.ActorID)
-	if actorID == "" {
-		actorID = "operator"
-	}
 	now := e.now()
 	decision := strings.ToLower(strings.TrimSpace(input.Decision))
 
@@ -1077,22 +1096,16 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 		app.Status = domain.ApprovalApproved
 		app.DecisionNote = input.Note
 		app.ActorID = actorID
-		app.Constraints = cloneStrings(input.Constraints)
+		app.Constraints = cloneStrings(constraints)
 		if input.PriorityOverride != nil {
 			prioCopy := *input.PriorityOverride
 			app.PriorityOverride = &prioCopy
 		}
 		app.DecidedAt = &now
 		app.UpdatedAt = now
-		if err := e.store.SaveApproval(ctx, app); err != nil {
-			return ApprovalResponseResult{}, err
-		}
 
 		c.Status = domain.CandidateAutoPromoted
 		c.UpdatedAt = now
-		if err := e.store.SaveCandidate(ctx, c); err != nil {
-			return ApprovalResponseResult{}, err
-		}
 
 		signals := e.loadSignalsByIDs(ctx, c.SignalIDs)
 		priority := c.Priority
@@ -1106,12 +1119,12 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 			Title:        c.Title,
 			Description:  c.Rationale,
 			Priority:     priority,
-			Constraints:  cloneStrings(input.Constraints),
+			Constraints:  cloneStrings(constraints),
 			ReplyTargets: collectReplyTargets(signals),
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		}
-		if err := e.store.SaveWorkItem(ctx, wi); err != nil {
+		if err := e.store.CommitApprovalDecisionTx(ctx, app, c, &wi); err != nil {
 			return ApprovalResponseResult{}, err
 		}
 
@@ -1125,9 +1138,21 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 			"priority":     wi.Priority,
 			"constraints":  nonNilStrings(wi.Constraints),
 		}); err != nil {
+			e.recordDeadLetter(ctx, "approval_publish", map[string]any{
+				"approval_id":  app.ID,
+				"candidate_id": c.ID,
+				"work_item_id": wi.ID,
+				"event_type":   "gate.approved",
+			}, err)
 			return ApprovalResponseResult{}, err
 		}
 		if err := e.publish(ctx, "inner.work_item", "work_item.promoted", actorID, wi.ID, wi); err != nil {
+			e.recordDeadLetter(ctx, "approval_publish", map[string]any{
+				"approval_id":  app.ID,
+				"candidate_id": c.ID,
+				"work_item_id": wi.ID,
+				"event_type":   "work_item.promoted",
+			}, err)
 			return ApprovalResponseResult{}, err
 		}
 		return ApprovalResponseResult{
@@ -1153,14 +1178,11 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 		app.ActorID = actorID
 		app.DecidedAt = &now
 		app.UpdatedAt = now
-		if err := e.store.SaveApproval(ctx, app); err != nil {
-			return ApprovalResponseResult{}, err
-		}
 
 		c.Status = domain.CandidateTriaging
 		c.HumanQuestion = question
 		c.UpdatedAt = now
-		if err := e.store.SaveCandidate(ctx, c); err != nil {
+		if err := e.store.CommitApprovalDecisionTx(ctx, app, c, nil); err != nil {
 			return ApprovalResponseResult{}, err
 		}
 
@@ -1171,6 +1193,11 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 			"actor_id":     actorID,
 			"note":         input.Note,
 		}); err != nil {
+			e.recordDeadLetter(ctx, "approval_publish", map[string]any{
+				"approval_id":  app.ID,
+				"candidate_id": c.ID,
+				"event_type":   "gate.info_requested",
+			}, err)
 			return ApprovalResponseResult{}, err
 		}
 		return ApprovalResponseResult{
@@ -1190,12 +1217,10 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 		app.ActorID = actorID
 		app.DecidedAt = &now
 		app.UpdatedAt = now
-		if err := e.store.SaveApproval(ctx, app); err != nil {
-			return ApprovalResponseResult{}, err
-		}
+
 		c.Status = domain.CandidateDeferred
 		c.UpdatedAt = now
-		if err := e.store.SaveCandidate(ctx, c); err != nil {
+		if err := e.store.CommitApprovalDecisionTx(ctx, app, c, nil); err != nil {
 			return ApprovalResponseResult{}, err
 		}
 		if err := e.publish(ctx, "gate.decision", "gate.deferred", actorID, c.ID, map[string]any{
@@ -1205,6 +1230,11 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 			"actor_id":     actorID,
 			"note":         input.Note,
 		}); err != nil {
+			e.recordDeadLetter(ctx, "approval_publish", map[string]any{
+				"approval_id":  app.ID,
+				"candidate_id": c.ID,
+				"event_type":   "gate.deferred",
+			}, err)
 			return ApprovalResponseResult{}, err
 		}
 		return ApprovalResponseResult{
@@ -1224,12 +1254,10 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 		app.ActorID = actorID
 		app.DecidedAt = &now
 		app.UpdatedAt = now
-		if err := e.store.SaveApproval(ctx, app); err != nil {
-			return ApprovalResponseResult{}, err
-		}
+
 		c.Status = domain.CandidateDismissed
 		c.UpdatedAt = now
-		if err := e.store.SaveCandidate(ctx, c); err != nil {
+		if err := e.store.CommitApprovalDecisionTx(ctx, app, c, nil); err != nil {
 			return ApprovalResponseResult{}, err
 		}
 		if err := e.publish(ctx, "gate.decision", "gate.rejected", actorID, c.ID, map[string]any{
@@ -1239,6 +1267,11 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 			"actor_id":     actorID,
 			"note":         input.Note,
 		}); err != nil {
+			e.recordDeadLetter(ctx, "approval_publish", map[string]any{
+				"approval_id":  app.ID,
+				"candidate_id": c.ID,
+				"event_type":   "gate.rejected",
+			}, err)
 			return ApprovalResponseResult{}, err
 		}
 		return ApprovalResponseResult{
@@ -1249,6 +1282,54 @@ func (e *Engine) respondApprovalLocked(ctx context.Context, approvalID string, i
 	default:
 		return ApprovalResponseResult{}, fmt.Errorf("%w: unsupported approval decision %q", ErrInvalidInput, input.Decision)
 	}
+}
+
+func validateApprovalResponseInput(input ApprovalResponseInput) (string, []string, error) {
+	actorID := strings.TrimSpace(input.ActorID)
+	if actorID == "" {
+		actorID = "operator"
+	}
+	if utf8.RuneCountInString(actorID) > maxActorIDRunes {
+		return "", nil, fmt.Errorf("%w: actor_id exceeds %d characters", ErrInvalidInput, maxActorIDRunes)
+	}
+	if containsControlChar(actorID) {
+		return "", nil, fmt.Errorf("%w: actor_id must not contain control characters or newlines", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(input.Note) > maxApprovalTextRunes {
+		return "", nil, fmt.Errorf("%w: note exceeds %d characters", ErrInvalidInput, maxApprovalTextRunes)
+	}
+	if utf8.RuneCountInString(input.Question) > maxApprovalTextRunes {
+		return "", nil, fmt.Errorf("%w: question exceeds %d characters", ErrInvalidInput, maxApprovalTextRunes)
+	}
+	if len(input.Constraints) > maxApprovalConstraints {
+		return "", nil, fmt.Errorf("%w: constraints exceeds max %d items", ErrInvalidInput, maxApprovalConstraints)
+	}
+	var cleaned []string
+	if len(input.Constraints) > 0 {
+		cleaned = make([]string, 0, len(input.Constraints))
+		for _, raw := range input.Constraints {
+			item := strings.TrimSpace(raw)
+			if utf8.RuneCountInString(item) > maxConstraintRunes {
+				return "", nil, fmt.Errorf("%w: constraint exceeds %d characters", ErrInvalidInput, maxConstraintRunes)
+			}
+			if containsControlChar(item) {
+				return "", nil, fmt.Errorf("%w: constraint must not contain control characters or newlines", ErrInvalidInput)
+			}
+			if item != "" {
+				cleaned = append(cleaned, item)
+			}
+		}
+	}
+	return actorID, cleaned, nil
+}
+
+func containsControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) DecideGate(ctx context.Context, candidateID, decision, actorID, note string) (*domain.WorkItem, error) {
@@ -1375,52 +1456,67 @@ func (e *Engine) SweepApprovals(ctx context.Context, now time.Time) (SweepResult
 	e.intentMu.Lock()
 	defer e.intentMu.Unlock()
 
-	pending, err := e.store.ListApprovals(ctx, string(domain.ApprovalPending))
-	if err != nil {
-		return SweepResult{}, err
-	}
-
-	var res SweepResult
 	reminderHours := e.cfg.Policy.ApprovalReminderHours
 	maxReminders := e.cfg.Policy.ApprovalMaxReminders
 	reminderInterval := time.Duration(reminderHours) * time.Hour
 
-	for _, app := range pending {
+	var reminderCutoff *time.Time
+	if reminderHours > 0 && maxReminders > 0 {
+		cutoff := now.Add(-reminderInterval)
+		reminderCutoff = &cutoff
+	}
+
+	due, err := e.store.ListPendingApprovalsDue(ctx, now, reminderCutoff, maxReminders)
+	if err != nil {
+		return SweepResult{}, err
+	}
+
+	var (
+		res       SweepResult
+		sweepErrs []error
+	)
+	recordSweepErr := func(app domain.ApprovalRequest, cause error) {
+		e.recordDeadLetter(ctx, "approval_sweep", map[string]any{
+			"approval_id":  app.ID,
+			"candidate_id": app.CandidateID,
+		}, cause)
+		sweepErrs = append(sweepErrs, fmt.Errorf("approval %s: %w", app.ID, cause))
+	}
+
+	for _, app := range due {
 		if !now.Before(app.ExpiresAt) {
 			if err := domain.ValidateApprovalTransition(app.Status, domain.ApprovalExpired); err != nil {
-				return res, err
+				recordSweepErr(app, err)
+				continue
+			}
+			cand, err := e.store.GetCandidate(ctx, app.CandidateID)
+			if err != nil {
+				recordSweepErr(app, err)
+				continue
 			}
 			app.Status = domain.ApprovalExpired
 			app.DecidedAt = &now
 			app.UpdatedAt = now
-			if err := e.store.SaveApproval(ctx, app); err != nil {
-				return res, err
-			}
-
-			candStatus := ""
-			if cand, err := e.store.GetCandidate(ctx, app.CandidateID); err == nil {
-				if cand.Status == domain.CandidateAwaitingGate {
-					if err := domain.ValidateCandidateTransition(cand.Status, domain.CandidateDeferred); err == nil {
-						cand.Status = domain.CandidateDeferred
-						cand.UpdatedAt = now
-						if err := e.store.SaveCandidate(ctx, cand); err != nil {
-							return res, err
-						}
-					}
+			if cand.Status == domain.CandidateAwaitingGate {
+				if err := domain.ValidateCandidateTransition(cand.Status, domain.CandidateDeferred); err == nil {
+					cand.Status = domain.CandidateDeferred
+					cand.UpdatedAt = now
 				}
-				candStatus = string(cand.Status)
-			} else if !errors.Is(err, store.ErrNotFound) {
-				return res, err
+			}
+			if err := e.store.CommitApprovalDecisionTx(ctx, app, cand, nil); err != nil {
+				recordSweepErr(app, err)
+				continue
 			}
 
 			if err := e.publish(ctx, "bus.gate", "gate.expired", "approval_watchdog", app.ID, map[string]any{
 				"approval_id":      app.ID,
 				"candidate_id":     app.CandidateID,
 				"status":           string(domain.ApprovalExpired),
-				"candidate_status": candStatus,
+				"candidate_status": string(cand.Status),
 				"expires_at":       app.ExpiresAt,
 			}); err != nil {
-				return res, err
+				recordSweepErr(app, err)
+				continue
 			}
 			res.ExpiredCount++
 			continue
@@ -1437,17 +1533,19 @@ func (e *Engine) SweepApprovals(ctx context.Context, now time.Time) (SweepResult
 				app.LastRemindedAt = &remAt
 				app.UpdatedAt = now
 				if err := e.store.SaveApproval(ctx, app); err != nil {
-					return res, err
+					recordSweepErr(app, err)
+					continue
 				}
 				if err := e.publish(ctx, "bus.gate", "gate.reminder", "approval_watchdog", app.ID, buildGatePromptOut(app)); err != nil {
-					return res, err
+					recordSweepErr(app, err)
+					continue
 				}
 				res.RemindedCount++
 			}
 		}
 	}
 
-	return res, nil
+	return res, errors.Join(sweepErrs...)
 }
 
 // StartApprovalWatchdog runs SweepApprovals periodically in a background goroutine until ctx is cancelled.
@@ -1463,10 +1561,34 @@ func (e *Engine) StartApprovalWatchdog(ctx context.Context, interval time.Durati
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_, _ = e.SweepApprovals(ctx, e.now())
+				if _, err := e.SweepApprovals(ctx, e.now()); err != nil {
+					_ = e.publish(ctx, "bus.system", "watchdog.sweep_error", "approval_watchdog", "", map[string]any{
+						"error": sanitizeWatchdogError(err),
+					})
+				}
 			}
 		}
 	}()
+}
+
+func sanitizeWatchdogError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range err.Error() {
+		if count >= maxWatchdogErrorRunes {
+			break
+		}
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		count++
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (e *Engine) UpdateTaskStatus(ctx context.Context, taskID string, newStatus domain.TaskStatus, prURL, ticketRef, summary string) (domain.Task, *domain.DeliveryOut, error) {
@@ -2044,9 +2166,36 @@ func (e *Engine) loadOpenCandidatesAndSignals(ctx context.Context) ([]domain.Can
 	open = append(open, awaiting...)
 	open = append(open, triaging...)
 
+	if len(open) > maxOpenCandidatesForTriage {
+		sort.Slice(open, func(i, j int) bool {
+			if !open[i].UpdatedAt.Equal(open[j].UpdatedAt) {
+				return open[i].UpdatedAt.After(open[j].UpdatedAt)
+			}
+			return open[i].ID > open[j].ID
+		})
+		open = open[:maxOpenCandidatesForTriage]
+	}
+
+	var allIDs []string
+	for _, cand := range open {
+		allIDs = append(allIDs, cand.SignalIDs...)
+	}
+	sigByID, err := e.store.GetSignalsByIDs(ctx, allIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	openSignals := make(map[string][]domain.SignalIn, len(open))
 	for _, cand := range open {
-		sigs := e.loadSignalsByIDs(ctx, cand.SignalIDs)
+		if len(cand.SignalIDs) == 0 {
+			continue
+		}
+		sigs := make([]domain.SignalIn, 0, len(cand.SignalIDs))
+		for _, id := range cand.SignalIDs {
+			if sig, ok := sigByID[id]; ok {
+				sigs = append(sigs, sig)
+			}
+		}
 		if len(sigs) > 0 {
 			openSignals[cand.ID] = sigs
 		}
@@ -2055,9 +2204,16 @@ func (e *Engine) loadOpenCandidatesAndSignals(ctx context.Context) ([]domain.Can
 }
 
 func (e *Engine) loadSignalsByIDs(ctx context.Context, ids []string) []domain.SignalIn {
+	if len(ids) == 0 {
+		return nil
+	}
+	sigByID, err := e.store.GetSignalsByIDs(ctx, ids)
+	if err != nil {
+		return nil
+	}
 	sigs := make([]domain.SignalIn, 0, len(ids))
 	for _, sigID := range ids {
-		if sig, err := e.store.GetSignal(ctx, sigID); err == nil {
+		if sig, ok := sigByID[sigID]; ok {
 			sigs = append(sigs, sig)
 		}
 	}
@@ -2099,7 +2255,12 @@ func (e *Engine) attachSignalToCandidateLocked(
 		if !errors.Is(err, store.ErrNotFound) {
 			return domain.Candidate{}, nil, err
 		}
-		if err := e.publish(ctx, "bus.gate", "gate.prompt_updated", actorID, cand.ID, map[string]any{
+		if sig.Status != domain.SignalClustered {
+			if err := e.store.UpdateSignalStatus(ctx, sig.ID, domain.SignalClustered); err != nil {
+				return domain.Candidate{}, nil, err
+			}
+		}
+		if err := e.publish(ctx, "outer.candidate", "candidate.signal_attached", actorID, cand.ID, map[string]any{
 			"candidate_id":   cand.ID,
 			"signal_id":      sig.ID,
 			"evidence_count": cand.EvidenceCount,
@@ -2128,6 +2289,11 @@ func (e *Engine) attachSignalToCandidateLocked(
 	app.UpdatedAt = now
 	if err := e.store.SaveApproval(ctx, app); err != nil {
 		return domain.Candidate{}, nil, err
+	}
+	if sig.Status != domain.SignalClustered {
+		if err := e.store.UpdateSignalStatus(ctx, sig.ID, domain.SignalClustered); err != nil {
+			return domain.Candidate{}, nil, err
+		}
 	}
 	if err := e.publish(ctx, "bus.gate", "gate.prompt_updated", actorID, app.ID, buildGatePromptOut(app)); err != nil {
 		return domain.Candidate{}, nil, err

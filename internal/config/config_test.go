@@ -92,6 +92,9 @@ ignore_authors = ["dependabot"]
 min_summary_len = 10
 dedupe_similarity_threshold = 0.75
 
+[triage.source_tokens]
+pagerduty = "pd-secret-token"
+
 [policy]
 require_trusted_source_for_auto_promote = false
 approval_ttl_hours = 12
@@ -116,6 +119,9 @@ approval_max_reminders = 5
 	}
 	if cfg.Triage.DedupeSimilarityThreshold != 0.75 {
 		t.Fatalf("expected dedupe_similarity_threshold 0.75, got %v", cfg.Triage.DedupeSimilarityThreshold)
+	}
+	if cfg.Triage.SourceTokens["pagerduty"] != "pd-secret-token" {
+		t.Fatalf("expected source_tokens[pagerduty] loaded, got %q", cfg.Triage.SourceTokens["pagerduty"])
 	}
 	if cfg.Policy.RequireTrustedSourceForAutoPromote {
 		t.Fatal("expected require_trusted_source_for_auto_promote false")

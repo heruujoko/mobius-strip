@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS approvals (
 	id TEXT PRIMARY KEY,
 	candidate_id TEXT NOT NULL,
 	status TEXT NOT NULL,
+	reminder_count INTEGER NOT NULL DEFAULT 0,
+	last_reminded_at TEXT,
 	expires_at TEXT NOT NULL,
 	payload_json TEXT NOT NULL,
 	created_at TEXT NOT NULL,
@@ -209,8 +211,52 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := ensureApprovalColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate approvals schema: %w", err)
+	}
 
 	return &Store{db: db}, nil
+}
+
+func ensureApprovalColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(approvals)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			ctype   string
+			notnull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if !cols["reminder_count"] {
+		if _, err := db.Exec(`ALTER TABLE approvals ADD COLUMN reminder_count INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !cols["last_reminded_at"] {
+		if _, err := db.Exec(`ALTER TABLE approvals ADD COLUMN last_reminded_at TEXT`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -405,6 +451,68 @@ func (s *Store) GetSignal(ctx context.Context, id string) (domain.SignalIn, erro
 	return sig, nil
 }
 
+func (s *Store) GetSignalsByIDs(ctx context.Context, ids []string) (map[string]domain.SignalIn, error) {
+	out := make(map[string]domain.SignalIn)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		unique = append(unique, trimmed)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := fmt.Sprintf(`SELECT payload_json FROM signals WHERE id IN (%s)`, strings.Join(placeholders, ","))
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("get signals by ids: %w", err)
+		}
+		for rows.Next() {
+			var payloadStr string
+			if err := rows.Scan(&payloadStr); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan signal: %w", err)
+			}
+			var sig domain.SignalIn
+			if err := json.Unmarshal([]byte(payloadStr), &sig); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("unmarshal signal: %w", err)
+			}
+			out[sig.ID] = sig
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate signals by ids: %w", err)
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 func (s *Store) ListSignals(ctx context.Context, statusFilter string) ([]domain.SignalIn, error) {
 	var (
 		rows *sql.Rows
@@ -475,7 +583,11 @@ func (s *Store) UpdateSignalStatus(ctx context.Context, id string, status domain
 	return tx.Commit()
 }
 
-func (s *Store) SaveCandidate(ctx context.Context, c domain.Candidate) error {
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func upsertCandidateExec(ctx context.Context, ex execer, c domain.Candidate) error {
 	now := time.Now().UTC()
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = now
@@ -492,7 +604,7 @@ func (s *Store) SaveCandidate(ctx context.Context, c domain.Candidate) error {
 		return fmt.Errorf("marshal candidate: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	_, err = ex.ExecContext(ctx,
 		`INSERT INTO candidates (id, status, priority, rationale, signal_ids_json, payload_json, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
@@ -509,6 +621,10 @@ func (s *Store) SaveCandidate(ctx context.Context, c domain.Candidate) error {
 		return fmt.Errorf("save candidate: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) SaveCandidate(ctx context.Context, c domain.Candidate) error {
+	return upsertCandidateExec(ctx, s.db, c)
 }
 
 func (s *Store) GetCandidate(ctx context.Context, id string) (domain.Candidate, error) {
@@ -562,7 +678,7 @@ func (s *Store) ListCandidates(ctx context.Context, statusFilter string) ([]doma
 	return out, rows.Err()
 }
 
-func (s *Store) SaveApproval(ctx context.Context, a domain.ApprovalRequest) error {
+func upsertApprovalExec(ctx context.Context, ex execer, a domain.ApprovalRequest) error {
 	now := time.Now().UTC()
 	if a.CreatedAt.IsZero() {
 		a.CreatedAt = now
@@ -578,20 +694,50 @@ func (s *Store) SaveApproval(ctx context.Context, a domain.ApprovalRequest) erro
 		return fmt.Errorf("marshal approval: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO approvals (id, candidate_id, status, expires_at, payload_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+	_, err = ex.ExecContext(ctx,
+		`INSERT INTO approvals (id, candidate_id, status, reminder_count, last_reminded_at, expires_at, payload_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   candidate_id = excluded.candidate_id,
 		   status = excluded.status,
+		   reminder_count = excluded.reminder_count,
+		   last_reminded_at = excluded.last_reminded_at,
 		   expires_at = excluded.expires_at,
 		   payload_json = excluded.payload_json,
 		   updated_at = excluded.updated_at`,
-		a.ID, a.CandidateID, string(a.Status), formatTime(a.ExpiresAt),
-		string(payloadBytes), formatTime(a.CreatedAt), formatTime(a.UpdatedAt),
+		a.ID, a.CandidateID, string(a.Status), a.ReminderCount, formatNullTime(a.LastRemindedAt),
+		formatTime(a.ExpiresAt), string(payloadBytes), formatTime(a.CreatedAt), formatTime(a.UpdatedAt),
 	)
 	if err != nil {
 		return fmt.Errorf("save approval: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) SaveApproval(ctx context.Context, a domain.ApprovalRequest) error {
+	return upsertApprovalExec(ctx, s.db, a)
+}
+
+func (s *Store) CommitApprovalDecisionTx(ctx context.Context, app domain.ApprovalRequest, cand domain.Candidate, wi *domain.WorkItem) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin approval decision tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := upsertApprovalExec(ctx, tx, app); err != nil {
+		return err
+	}
+	if err := upsertCandidateExec(ctx, tx, cand); err != nil {
+		return err
+	}
+	if wi != nil {
+		if err := upsertWorkItemExec(ctx, tx, *wi); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit approval decision tx: %w", err)
 	}
 	return nil
 }
@@ -632,25 +778,69 @@ func (s *Store) GetPendingApprovalByCandidate(ctx context.Context, candidateID s
 }
 
 func (s *Store) ListApprovals(ctx context.Context, statusFilter string) ([]domain.ApprovalRequest, error) {
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if statusFilter != "" {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT payload_json FROM approvals WHERE status = ? ORDER BY created_at ASC, id ASC`,
-			statusFilter,
-		)
-	} else {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT payload_json FROM approvals ORDER BY created_at ASC, id ASC`,
-		)
+	return s.ListApprovalsPaged(ctx, statusFilter, 0, 0)
+}
+
+func (s *Store) ListApprovalsPaged(ctx context.Context, statusFilter string, limit, offset int) ([]domain.ApprovalRequest, error) {
+	if offset < 0 {
+		offset = 0
 	}
+	var (
+		sb   strings.Builder
+		args []any
+	)
+	sb.WriteString(`SELECT payload_json FROM approvals`)
+	if statusFilter != "" {
+		sb.WriteString(` WHERE status = ?`)
+		args = append(args, statusFilter)
+	}
+	sb.WriteString(` ORDER BY created_at ASC, id ASC`)
+	if limit > 0 {
+		sb.WriteString(` LIMIT ? OFFSET ?`)
+		args = append(args, limit, offset)
+	} else if offset > 0 {
+		sb.WriteString(` LIMIT -1 OFFSET ?`)
+		args = append(args, offset)
+	}
+	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list approvals: %w", err)
 	}
 	defer rows.Close()
+	return scanApprovals(rows)
+}
 
+func (s *Store) ListPendingApprovalsDue(ctx context.Context, now time.Time, reminderCutoff *time.Time, maxReminders int) ([]domain.ApprovalRequest, error) {
+	nowStr := formatTime(now.UTC())
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if reminderCutoff != nil && maxReminders > 0 {
+		cutoffStr := formatTime(reminderCutoff.UTC())
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT payload_json FROM approvals
+			 WHERE (status = 'pending' AND expires_at <= ?)
+			    OR (status = 'pending' AND reminder_count < ? AND COALESCE(last_reminded_at, created_at) <= ?)
+			 ORDER BY created_at ASC, id ASC`,
+			nowStr, maxReminders, cutoffStr,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT payload_json FROM approvals
+			 WHERE status = 'pending' AND expires_at <= ?
+			 ORDER BY created_at ASC, id ASC`,
+			nowStr,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list pending approvals due: %w", err)
+	}
+	defer rows.Close()
+	return scanApprovals(rows)
+}
+
+func scanApprovals(rows *sql.Rows) ([]domain.ApprovalRequest, error) {
 	var out []domain.ApprovalRequest
 	for rows.Next() {
 		var payloadStr string
@@ -666,7 +856,7 @@ func (s *Store) ListApprovals(ctx context.Context, statusFilter string) ([]domai
 	return out, rows.Err()
 }
 
-func (s *Store) SaveWorkItem(ctx context.Context, w domain.WorkItem) error {
+func upsertWorkItemExec(ctx context.Context, ex execer, w domain.WorkItem) error {
 	now := time.Now().UTC()
 	if w.CreatedAt.IsZero() {
 		w.CreatedAt = now
@@ -679,7 +869,7 @@ func (s *Store) SaveWorkItem(ctx context.Context, w domain.WorkItem) error {
 		return fmt.Errorf("marshal work item: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	_, err = ex.ExecContext(ctx,
 		`INSERT INTO work_items (id, candidate_id, status, title, payload_json, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
@@ -695,6 +885,10 @@ func (s *Store) SaveWorkItem(ctx context.Context, w domain.WorkItem) error {
 		return fmt.Errorf("save work item: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) SaveWorkItem(ctx context.Context, w domain.WorkItem) error {
+	return upsertWorkItemExec(ctx, s.db, w)
 }
 
 func (s *Store) GetWorkItem(ctx context.Context, id string) (domain.WorkItem, error) {

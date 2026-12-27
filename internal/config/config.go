@@ -20,11 +20,12 @@ type Config struct {
 }
 
 type TriageConfig struct {
-	TrustedSources            []string `toml:"trusted_sources"`
-	IgnoreSources             []string `toml:"ignore_sources"`
-	IgnoreAuthors             []string `toml:"ignore_authors"`
-	MinSummaryLen             int      `toml:"min_summary_len"`
-	DedupeSimilarityThreshold float64  `toml:"dedupe_similarity_threshold"`
+	TrustedSources            []string          `toml:"trusted_sources"`
+	SourceTokens              map[string]string `toml:"source_tokens"`
+	IgnoreSources             []string          `toml:"ignore_sources"`
+	IgnoreAuthors             []string          `toml:"ignore_authors"`
+	MinSummaryLen             int               `toml:"min_summary_len"`
+	DedupeSimilarityThreshold float64           `toml:"dedupe_similarity_threshold"`
 }
 
 type DaemonConfig struct {
@@ -83,6 +84,7 @@ func Default() Config {
 		},
 		Triage: TriageConfig{
 			TrustedSources:            []string{"pagerduty", "monitoring", "oncall"},
+			SourceTokens:              map[string]string{},
 			IgnoreSources:             []string{},
 			IgnoreAuthors:             []string{},
 			MinSummaryLen:             5,

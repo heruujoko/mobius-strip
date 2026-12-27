@@ -32,6 +32,10 @@ ignore_authors = []
 min_summary_len = 5
 # Normalized token Jaccard threshold [0,1] for auto-attaching to open Candidates.
 dedupe_similarity_threshold = 0.60
+# Optional per-source shared secrets required via X-Mobius-Source-Token header on POST /v1/signals.
+# When non-empty, any trusted_sources entry without a valid matching token is downgraded to untrusted.
+# [triage.source_tokens]
+# pagerduty = "replace-with-random-secret"
 
 [policy]
 # Require all linked signals to come from triage.trusted_sources before auto-promoting.

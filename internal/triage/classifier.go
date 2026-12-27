@@ -108,7 +108,7 @@ func (c *Classifier) Classify(
 		return out
 	}
 
-	if out.TrustLevel == domain.TrustUntrusted && detectPromptInjection(sig.Summary+"\n"+sig.Body) {
+	if detectPromptInjection(sig.Summary + "\n" + sig.Body) {
 		out.SuspectedInjection = true
 		out.Reasons = append(out.Reasons, "suspected_injection")
 	}
@@ -159,31 +159,26 @@ func (c *Classifier) matchOpenCandidate(
 	sigRef := normalizeKey(sig.SourceRef)
 	sigSource := normalizeKey(sig.Source)
 
-	// 1. Exact SourceRef match against linked signals of open candidates.
-	if sigRef != "" {
-		var fallbackID string
+	// 1. Exact SourceRef match against linked signals of open candidates (same source required).
+	if sigRef != "" && sigSource != "" {
 		for _, cand := range openCandidates {
 			if !isOpenCandidateStatus(cand.Status) {
 				continue
 			}
 			for _, existing := range openSignals[cand.ID] {
-				if normalizeKey(existing.SourceRef) != sigRef {
-					continue
-				}
-				if sigSource != "" && normalizeKey(existing.Source) == sigSource {
+				if normalizeKey(existing.Source) == sigSource && normalizeKey(existing.SourceRef) == sigRef {
 					return cand.ID, "matched_source_ref"
 				}
-				if fallbackID == "" {
-					fallbackID = cand.ID
-				}
 			}
-		}
-		if fallbackID != "" {
-			return fallbackID, "matched_source_ref"
 		}
 	}
 
 	// 2. Normalized token Jaccard similarity against open candidate title.
+	// Skip title-similarity folding for high/critical signals so urgent incidents
+	// are never silently absorbed into unrelated open feature candidates.
+	if sig.SeverityHint == domain.SeverityHigh || sig.SeverityHint == domain.SeverityCritical {
+		return "", ""
+	}
 	sigTokens := tokenize(sig.Summary)
 	if len(sigTokens) == 0 {
 		return "", ""
