@@ -28,6 +28,8 @@ Key guarantees:
 - **Zero-token deterministic core:** State transitions, idempotency keys, file/branch advisory locks, WIP caps, and magazine routing live in Go + SQLite — never in an LLM prompt.
 - **One-shot cross-harness steering:** Workers receive `STEER` and `PREEMPT` mailbox messages over native harness hooks (`PostToolUse` `additionalContext` on Claude Code, `PreToolUse` one-shot `deny` on `agy`) and fail open for interactive terminals.
 - **Quota-magazine-aware routing:** Each arsenal pool tracks live slot concurrency, measured/estimated remaining quota %, and a reserve floor so large tasks route to fuller harnesses and low-magazine workers get an automatic checkpoint `STEER`.
+  - `quota_probe = "builtin:<harness>"` uses the local rolling turn-burn ledger (`estimated` tier, backed by `soft_budget_turns`).
+  - To enable the `measured` tier, set `quota_probe` to a shell command returning `MagazineStatus` JSON (e.g. `{"remaining_pct": 75, "confidence": "measured", "window": "5h"}`); probe results are cached in-memory (default 10s TTL) while reactive rate-limit cooldowns always take precedence.
 
 ## Quickstart
 

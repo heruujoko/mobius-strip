@@ -696,7 +696,14 @@ func runMock(args []string) int {
 		var cancelWait context.CancelFunc
 		ctx, cancelWait = context.WithTimeout(ctx, *timeout)
 		defer cancelWait()
-		delCh, errCh = adapter.SubscribeDeliveries(ctx, 0)
+
+		client := ipc.NewHTTPClient(*httpURL, *timeout)
+		health, err := client.Healthz(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mobius mock scenario: healthz: %v\n", err)
+			return 1
+		}
+		delCh, errCh = adapter.SubscribeDeliveries(ctx, health.LatestSeq)
 	}
 
 	for _, sig := range signals {

@@ -227,3 +227,118 @@ func TestExampleConfigValid(t *testing.T) {
 		t.Fatalf("expected at least 2 arsenals in mobius.example.toml, got %d", len(cfg.Arsenal))
 	}
 }
+
+func TestMockAdapter_StreamCursorSkipsStaleDeliveries(t *testing.T) {
+	srv, eng := setupMockkitServer(t)
+	baseURL := "http://" + srv.HTTPAddr()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := ipc.NewHTTPClient(baseURL, 5*time.Second)
+	adapter := mockkit.NewAdapter(baseURL)
+
+	// Helper to run a full signal -> auto-promoted critical bug -> single task -> merged delivery.
+	completeRun := func(suffix string) string {
+		t.Helper()
+		resp, err := adapter.PushSignal(ctx, domain.SignalIn{
+			IdempotencyKey: "cursor-sig-" + suffix,
+			Source:         "pagerduty",
+			SourceRef:      "INC-" + suffix,
+			Kind:           domain.SignalKindBug,
+			Summary:        "Run " + suffix,
+			SeverityHint:   domain.SeverityCritical,
+		})
+		if err != nil {
+			t.Fatalf("PushSignal(%s) failed: %v", suffix, err)
+		}
+		propPayload, _ := json.Marshal(engine.ProposeCandidatePayload{
+			CandidateID: "cand_cursor_" + suffix,
+			Title:       "Work " + suffix,
+			SignalIDs:   []string{resp.Signal.ID},
+			Kind:        domain.SignalKindBug,
+			Severity:    domain.SeverityCritical,
+		})
+		rawProp, err := eng.ApplyIntent(ctx, domain.Intent{
+			IdempotencyKey: "prop-cursor-" + suffix,
+			Loop:           domain.LoopOuter,
+			Kind:           "propose_candidate",
+			ActorID:        "outer_mgr",
+			Payload:        propPayload,
+		})
+		if err != nil {
+			t.Fatalf("propose(%s) failed: %v", suffix, err)
+		}
+		wi := rawProp.(engine.ProposeCandidateResult).WorkItem
+		taskID := "t_cursor_" + suffix
+		decompPayload, _ := json.Marshal(engine.DecomposeWorkItemPayload{
+			WorkItemID: wi.ID,
+			Tasks:      []engine.TaskSpec{{ID: taskID, Title: "Task " + suffix, Size: domain.SizeS}},
+		})
+		if _, err := eng.ApplyIntent(ctx, domain.Intent{
+			IdempotencyKey: "decomp-cursor-" + suffix,
+			Loop:           domain.LoopInner,
+			Kind:           "decompose_work_item",
+			ActorID:        "inner_mgr",
+			Payload:        decompPayload,
+		}); err != nil {
+			t.Fatalf("decompose(%s) failed: %v", suffix, err)
+		}
+		dispPayload, _ := json.Marshal(engine.DispatchPayload{TaskID: taskID})
+		if _, err := eng.ApplyIntent(ctx, domain.Intent{
+			IdempotencyKey: "disp-cursor-" + suffix,
+			Loop:           domain.LoopInner,
+			Kind:           "dispatch",
+			ActorID:        "inner_mgr",
+			Payload:        dispPayload,
+		}); err != nil {
+			t.Fatalf("dispatch(%s) failed: %v", suffix, err)
+		}
+		if _, _, err := eng.UpdateTaskStatus(ctx, taskID, domain.TaskInProgress, "", "", ""); err != nil {
+			t.Fatalf("in_progress(%s) failed: %v", suffix, err)
+		}
+		if _, _, err := eng.UpdateTaskStatus(ctx, taskID, domain.TaskMerged, "https://github.com/org/repo/pull/"+suffix, "T-"+suffix, "Done "+suffix); err != nil {
+			t.Fatalf("merge(%s) failed: %v", suffix, err)
+		}
+		return wi.ID
+	}
+
+	// 1. Seed an earlier stale delivery before capturing the cursor.
+	staleWI := completeRun("1")
+
+	// 2. Capture LatestSeq via GET /healthz and verify it matches the latest stored event seq.
+	health, err := client.Healthz(ctx)
+	if err != nil {
+		t.Fatalf("Healthz failed: %v", err)
+	}
+	latestStoredSeq, err := eng.Store().LatestEventSeq(ctx)
+	if err != nil {
+		t.Fatalf("LatestEventSeq failed: %v", err)
+	}
+	if health.LatestSeq <= 0 || health.LatestSeq != latestStoredSeq {
+		t.Fatalf("expected health.LatestSeq=%d (>0), got %d", latestStoredSeq, health.LatestSeq)
+	}
+
+	// 3. Subscribe strictly after health.LatestSeq, then complete a second delivery.
+	deliveriesCh, errCh := adapter.SubscribeDeliveries(ctx, health.LatestSeq)
+	freshWI := completeRun("2")
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("SubscribeDeliveries error: %v", err)
+		}
+	case del, ok := <-deliveriesCh:
+		if !ok {
+			t.Fatal("deliveriesCh closed unexpectedly")
+		}
+		if del.WorkItemID == staleWI {
+			t.Fatalf("received stale DeliveryOut for work item %q; cursor failed to skip earlier events", staleWI)
+		}
+		if del.WorkItemID != freshWI {
+			t.Fatalf("expected fresh DeliveryOut for %q, got %q", freshWI, del.WorkItemID)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for fresh DeliveryOut")
+	}
+}

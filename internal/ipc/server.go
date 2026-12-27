@@ -761,8 +761,13 @@ func (s *Server) handleMCPPlate(w http.ResponseWriter, r *http.Request) {
 
 // --- Public Local HTTP + WebSocket Handlers ---
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, HealthResponse{OK: true})
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	latestSeq, err := s.engine.Store().LatestEventSeq(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, HealthResponse{OK: true, LatestSeq: latestSeq})
 }
 
 func (s *Server) handlePostSignal(w http.ResponseWriter, r *http.Request) {

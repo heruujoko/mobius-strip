@@ -22,7 +22,8 @@ func (e *APIError) Error() string {
 }
 
 type HealthResponse struct {
-	OK bool `json:"ok"`
+	OK        bool  `json:"ok"`
+	LatestSeq int64 `json:"latest_seq"`
 }
 
 type WhoamiRequest struct {

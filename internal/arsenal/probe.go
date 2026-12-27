@@ -200,15 +200,21 @@ func (p *LedgerProbe) pruneLocked(now time.Time) {
 	p.entries = kept
 }
 
-// BuiltinCLIProbe attempts an optional harness-specific CLI probe and cleanly
-// falls back to LedgerProbe (or ConfidenceUnknown) without failing when the CLI
-// does not emit machine-readable quota JSON.
+// BuiltinCLIProbe implements the "builtin:<harness>" quota_probe specifier.
+// Out of the box it uses the local rolling turn-burn LedgerProbe
+// (ConfidenceEstimated, backed by soft_budget_turns), falling back to
+// ConfidenceUnknown when soft_budget_turns == 0. Callers may also inject a
+// harness-specific CLIProbe extension point to emit ConfidenceMeasured; to
+// enable the measured tier from mobius.toml today, configure quota_probe with a
+// shell command that prints a domain.MagazineStatus JSON object to stdout.
 type BuiltinCLIProbe struct {
 	Harness  string
 	CLIProbe QuotaProbe
 	Ledger   *LedgerProbe
 }
 
+// BuiltinProbe constructs a BuiltinCLIProbe backed by the local turn-burn
+// ledger (estimated tier unless a CLIProbe is injected).
 func BuiltinProbe(harness string, ledger *LedgerProbe) *BuiltinCLIProbe {
 	return &BuiltinCLIProbe{
 		Harness: harness,

@@ -20,6 +20,7 @@ const (
 	HealthOffline     = "offline"
 
 	defaultSessionStaleTTL = 5 * time.Minute
+	defaultProbeCacheTTL   = 10 * time.Second
 	maxDurationSamples     = 50
 )
 
@@ -59,6 +60,8 @@ type Registry struct {
 	probes          map[string]QuotaProbe
 	ledgers         map[string]*LedgerProbe
 	cachedMag       map[string]domain.MagazineStatus
+	cachedMagAt     map[string]time.Time
+	probeCacheTTL   time.Duration
 	cooldownUntil   map[string]time.Time
 	offline         map[string]bool
 	durations       map[string][]time.Duration
@@ -96,6 +99,8 @@ func NewRegistry(plate config.PlateConfig, arsenals map[string]config.ArsenalCon
 		probes:          probes,
 		ledgers:         ledgers,
 		cachedMag:       make(map[string]domain.MagazineStatus, len(arsenals)),
+		cachedMagAt:     make(map[string]time.Time, len(arsenals)),
+		probeCacheTTL:   defaultProbeCacheTTL,
 		cooldownUntil:   make(map[string]time.Time),
 		offline:         make(map[string]bool),
 		durations:       make(map[string][]time.Duration),
@@ -107,6 +112,17 @@ func NewRegistry(plate config.PlateConfig, arsenals map[string]config.ArsenalCon
 func (r *Registry) SetProbe(arsenalID string, p QuotaProbe) {
 	r.mu.Lock()
 	r.probes[arsenalID] = p
+	delete(r.cachedMag, arsenalID)
+	delete(r.cachedMagAt, arsenalID)
+	r.mu.Unlock()
+}
+
+func (r *Registry) SetProbeCacheTTL(d time.Duration) {
+	if d < 0 {
+		return
+	}
+	r.mu.Lock()
+	r.probeCacheTTL = d
 	r.mu.Unlock()
 }
 
@@ -141,9 +157,11 @@ func (r *Registry) RecordTurnBurn(arsenalID string, turns int) {
 	if arsenalID == "" || turns <= 0 {
 		return
 	}
-	r.mu.RLock()
+	r.mu.Lock()
 	ledger := r.ledgers[arsenalID]
-	r.mu.RUnlock()
+	delete(r.cachedMag, arsenalID)
+	delete(r.cachedMagAt, arsenalID)
+	r.mu.Unlock()
 	if ledger != nil {
 		ledger.RecordTurns(turns)
 	}
@@ -155,6 +173,8 @@ func (r *Registry) MarkRateLimited(arsenalID string, resetAt time.Time) {
 	}
 	r.mu.Lock()
 	r.cooldownUntil[arsenalID] = resetAt.UTC()
+	delete(r.cachedMag, arsenalID)
+	delete(r.cachedMagAt, arsenalID)
 	r.mu.Unlock()
 }
 
@@ -185,6 +205,9 @@ func (r *Registry) RefreshMagazine(ctx context.Context, arsenalID string) domain
 	r.mu.RLock()
 	now := r.nowLocked()
 	cooldown, hasCooldown := r.cooldownUntil[arsenalID]
+	cached, hasCached := r.cachedMag[arsenalID]
+	cachedAt, hasCachedAt := r.cachedMagAt[arsenalID]
+	cacheTTL := r.probeCacheTTL
 	probe := r.probes[arsenalID]
 	ledger := r.ledgers[arsenalID]
 	r.mu.RUnlock()
@@ -198,8 +221,17 @@ func (r *Registry) RefreshMagazine(ctx context.Context, arsenalID string) domain
 			ResetAt:      &resetCopy,
 			Source:       "rate_limit_event",
 		}
-		r.cacheMagazine(arsenalID, st)
+		r.cacheMagazine(arsenalID, st, now)
 		return st
+	}
+
+	// Return cached Tier 2 (Measured) probe result within probeCacheTTL.
+	if hasCached && hasCachedAt &&
+		cached.Confidence == domain.ConfidenceMeasured &&
+		cached.Source != "rate_limit_event" &&
+		cacheTTL > 0 &&
+		now.Sub(cachedAt) >= 0 && now.Sub(cachedAt) < cacheTTL {
+		return cached
 	}
 
 	// Tier 2 (Measured): probe returns measured quota.
@@ -209,7 +241,7 @@ func (r *Registry) RefreshMagazine(ctx context.Context, arsenalID string) domain
 		if st, err := probe.Probe(ctx); err == nil {
 			st.RemainingPct = clampPct(st.RemainingPct)
 			if st.Confidence == domain.ConfidenceMeasured {
-				r.cacheMagazine(arsenalID, st)
+				r.cacheMagazine(arsenalID, st, now)
 				return st
 			}
 			probeStatus = st
@@ -220,14 +252,14 @@ func (r *Registry) RefreshMagazine(ctx context.Context, arsenalID string) domain
 	// Tier 3 (Estimated): local burn ledger when SoftBudgetTurns > 0.
 	if ledger != nil && ledger.SoftBudgetTurns > 0 {
 		if st, err := ledger.Probe(ctx); err == nil && st.Confidence == domain.ConfidenceEstimated {
-			r.cacheMagazine(arsenalID, st)
+			r.cacheMagazine(arsenalID, st, now)
 			return st
 		}
 	}
 
 	// If probe itself yielded an estimated value (e.g. custom/static estimated probe), honor it.
 	if probeOK && probeStatus.Confidence == domain.ConfidenceEstimated {
-		r.cacheMagazine(arsenalID, probeStatus)
+		r.cacheMagazine(arsenalID, probeStatus, now)
 		return probeStatus
 	}
 
@@ -237,7 +269,7 @@ func (r *Registry) RefreshMagazine(ctx context.Context, arsenalID string) domain
 		Confidence:   domain.ConfidenceUnknown,
 		Source:       "default",
 	}
-	r.cacheMagazine(arsenalID, st)
+	r.cacheMagazine(arsenalID, st, now)
 	return st
 }
 
@@ -419,9 +451,10 @@ func (r *Registry) IsLowMagazine(ctx context.Context, arsenalID string) (bool, d
 	return mag.RemainingPct <= r.plate.LowMagSteerPct, mag
 }
 
-func (r *Registry) cacheMagazine(arsenalID string, st domain.MagazineStatus) {
+func (r *Registry) cacheMagazine(arsenalID string, st domain.MagazineStatus, at time.Time) {
 	r.mu.Lock()
 	r.cachedMag[arsenalID] = st
+	r.cachedMagAt[arsenalID] = at
 	r.mu.Unlock()
 }
 

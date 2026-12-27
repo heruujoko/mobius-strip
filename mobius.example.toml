@@ -5,6 +5,8 @@
 socket_path = "~/.mobius/mobius.sock"
 http_addr = "127.0.0.1:7744"
 db_path = "~/.mobius/mobius.db"
+# Optional Bearer token protecting /v1/* HTTP and WS endpoints (can also be set via MOBIUS_API_TOKEN).
+# api_token = ""
 hook_timeout_ms = 50
 debounce_seconds = 15
 max_wakes_per_hour = 30
@@ -26,6 +28,15 @@ auto_promote_kinds = []
 auto_promote_severities = ["critical"]
 # Never auto-merge PRs in v1 unless explicitly enabled.
 auto_merge_pr = false
+
+# Quota probes:
+# - "builtin:<harness>" uses the local rolling turn-burn ledger ("estimated" tier,
+#   backed by soft_budget_turns).
+# - To enable the "measured" tier, set quota_probe to a shell command that prints
+#   a MagazineStatus JSON object to stdout, for example:
+#     quota_probe = 'my-quota-cli --json'
+#   Expected JSON shape:
+#     {"remaining_pct": 75, "confidence": "measured", "window": "5h", "source": "cli_probe"}
 
 [arsenal.claude_worker]
 harness = "claude"

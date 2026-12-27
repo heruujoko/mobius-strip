@@ -334,3 +334,56 @@ func TestDrivers_CancelActiveSession(t *testing.T) {
 		t.Fatal("timed out waiting for cancelled process to terminate")
 	}
 }
+
+func TestDrivers_RateLimitRegexAvoidsNumericFalsePositives(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		script      string
+		wantLimited bool
+	}{
+		{
+			name:        "json_usage_429_not_rate_limited",
+			script:      `printf '{"type":"result","usage":{"output_tokens":429,"duration_ms":1429}}\n'`,
+			wantLimited: false,
+		},
+		{
+			name:        "http_1_1_429_too_many_requests",
+			script:      `printf 'HTTP/1.1 429 Too Many Requests\n' >&2; exit 1`,
+			wantLimited: true,
+		},
+		{
+			name:        "json_error_status_code_429",
+			script:      `printf '{"error":{"status_code":429}}\n' >&2; exit 1`,
+			wantLimited: true,
+		},
+		{
+			name:        "error_429_too_many_requests",
+			script:      `printf 'Error 429: too many requests\n' >&2; exit 1`,
+			wantLimited: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := driver.NewClaudeDriver(driver.DriverOptions{
+				NowFunc: func() time.Time { return fixedNow },
+				CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+					return exec.CommandContext(ctx, "sh", "-c", tc.script)
+				},
+			})
+			h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+				SessionID: "sess_rl_regex",
+				Prompt:    "check",
+			})
+			if err != nil {
+				t.Fatalf("spawn: %v", err)
+			}
+			res := h.Wait(context.Background())
+			if res.RateLimited != tc.wantLimited {
+				t.Fatalf("RateLimited = %v, want %v (script=%s)", res.RateLimited, tc.wantLimited, tc.script)
+			}
+		})
+	}
+}

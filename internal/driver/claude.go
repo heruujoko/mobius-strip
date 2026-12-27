@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	rateLimitRe  = regexp.MustCompile(`(?i)\b429\b|rate[\s_-]*limit|quota[\s_-]*exceeded|usage[\s_-]*limit|too many requests`)
+	rateLimitRe  = regexp.MustCompile(`(?i)(?:http(?:/\d(?:\.\d)?)?\s+429\b|\bstatus(?:[_\s-]*code)?["'\s:=]+429\b|\berror(?:[_\s-]*code)?["'\s:=]+429\b|\b429\s+too\s+many\b)|rate[\s_-]*limit|quota[\s_-]*exceeded|usage[\s_-]*limit|too many requests`)
 	rfc3339Re    = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})`)
 	retryAfterRe = regexp.MustCompile(`(?i)retry[\s_-]*after[:\s]+(\d+)(?:\s*(s|sec|seconds|m|min|minutes|h|hr|hours))?`)
 	inDurationRe = regexp.MustCompile(`(?i)\bin\s+(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)\b`)

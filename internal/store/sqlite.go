@@ -309,6 +309,14 @@ func (s *Store) EventsSince(ctx context.Context, sinceSeq int64, limit int) ([]d
 	return events, nil
 }
 
+func (s *Store) LatestEventSeq(ctx context.Context) (int64, error) {
+	var seq int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events`).Scan(&seq); err != nil {
+		return 0, fmt.Errorf("latest event seq: %w", err)
+	}
+	return seq, nil
+}
+
 func (s *Store) InsertSignal(ctx context.Context, sig domain.SignalIn) (domain.SignalIn, bool, error) {
 	if sig.Status == "" {
 		sig.Status = domain.SignalIngested

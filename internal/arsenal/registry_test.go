@@ -330,3 +330,92 @@ func TestRegistry_LowMagazineAndDurationMedian(t *testing.T) {
 		t.Fatalf("expected median duration 20s, got %d", summary.MedianTaskDurationSec)
 	}
 }
+
+type countingProbe struct {
+	calls  int
+	status domain.MagazineStatus
+}
+
+func (p *countingProbe) Probe(_ context.Context) (domain.MagazineStatus, error) {
+	p.calls++
+	return p.status, nil
+}
+
+func TestRegistry_CachesMeasuredProbeWithinTTL(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	plate := config.Default().Plate
+	arsenals := map[string]config.ArsenalConfig{
+		"claude_worker": {
+			Harness:         "claude",
+			Model:           "sonnet",
+			MaxSlots:        2,
+			ReserveFloorPct: 10,
+			SoftBudgetTurns: 100,
+		},
+	}
+
+	reg := NewRegistry(plate, arsenals, st)
+	reg.SetNowFunc(func() time.Time { return now })
+
+	probe := &countingProbe{
+		status: domain.MagazineStatus{
+			RemainingPct: 75,
+			Confidence:   domain.ConfidenceMeasured,
+			Source:       "cli_probe",
+		},
+	}
+	reg.SetProbe("claude_worker", probe)
+
+	// 3 calls within the default 10s cache TTL must invoke the probe only once.
+	for i := 0; i < 3; i++ {
+		mag := reg.RefreshMagazine(ctx, "claude_worker")
+		if mag.Confidence != domain.ConfidenceMeasured || mag.RemainingPct != 75 {
+			t.Fatalf("call %d: unexpected magazine status %+v", i, mag)
+		}
+		now = now.Add(2 * time.Second)
+	}
+	if probe.calls != 1 {
+		t.Fatalf("expected counting probe to be called once within TTL, got %d", probe.calls)
+	}
+
+	// Advance simulated clock past TTL -> probe must be invoked a 2nd time.
+	now = now.Add(15 * time.Second)
+	mag := reg.RefreshMagazine(ctx, "claude_worker")
+	if mag.Confidence != domain.ConfidenceMeasured || mag.RemainingPct != 75 {
+		t.Fatalf("post-TTL call: unexpected magazine status %+v", mag)
+	}
+	if probe.calls != 2 {
+		t.Fatalf("expected counting probe to be called a 2nd time after TTL expiry, got %d", probe.calls)
+	}
+
+	// Rate-limit cooldown must override cached measured value immediately.
+	resetAt := now.Add(5 * time.Minute)
+	reg.MarkRateLimited("claude_worker", resetAt)
+	magRL := reg.RefreshMagazine(ctx, "claude_worker")
+	if magRL.RemainingPct != 0 || magRL.Source != "rate_limit_event" {
+		t.Fatalf("expected rate_limit_event override, got %+v", magRL)
+	}
+
+	// Once cooldown expires, probe must be called fresh (not returning cached 0%).
+	now = resetAt.Add(1 * time.Second)
+	magRecovered := reg.RefreshMagazine(ctx, "claude_worker")
+	if magRecovered.RemainingPct != 75 || probe.calls != 3 {
+		t.Fatalf("expected fresh probe call after cooldown expiry, got mag=%+v calls=%d", magRecovered, probe.calls)
+	}
+
+	// Custom TTL and RecordTurnBurn cache invalidation.
+	reg.SetProbeCacheTTL(1 * time.Minute)
+	now = now.Add(30 * time.Second)
+	_ = reg.RefreshMagazine(ctx, "claude_worker")
+	if probe.calls != 3 {
+		t.Fatalf("expected cached result within 1m custom TTL, got calls=%d", probe.calls)
+	}
+	reg.RecordTurnBurn("claude_worker", 1)
+	_ = reg.RefreshMagazine(ctx, "claude_worker")
+	if probe.calls != 4 {
+		t.Fatalf("expected RecordTurnBurn to invalidate cached probe, got calls=%d", probe.calls)
+	}
+}
