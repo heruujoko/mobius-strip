@@ -1,0 +1,29 @@
+{
+  "description": "Mobius Strip PreToolUse and PostToolUse lifecycle hooks",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mobius hook --harness claude --event pre",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mobius hook --harness claude --event post",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

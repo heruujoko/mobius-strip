@@ -1,0 +1,28 @@
+{
+  "mobius-strip": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mobius hook --harness agy --event pre",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mobius hook --harness agy --event post",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

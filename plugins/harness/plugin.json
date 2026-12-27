@@ -1,0 +1,8 @@
+{
+  "name": "mobius-strip",
+  "version": "0.1.0",
+  "description": "Mobius Strip cross-harness lifecycle hooks for Antigravity",
+  "author": {
+    "name": "mobius-strip"
+  }
+}
