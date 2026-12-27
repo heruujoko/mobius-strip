@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -65,12 +66,21 @@ func ApplyJSONPatch(
 			return res, fmt.Errorf("read %s: %w", path, readErr)
 		}
 		if len(bytes.TrimSpace(origBytes)) > 0 {
-			if err := json.Unmarshal(origBytes, &doc); err != nil {
+			dec := json.NewDecoder(bytes.NewReader(origBytes))
+			dec.UseNumber()
+			var raw any
+			if err := dec.Decode(&raw); err != nil {
 				return res, fmt.Errorf("parse existing JSON in %s (refusing to overwrite): %w", path, err)
 			}
-			if doc == nil {
+			var extra any
+			if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+				return res, fmt.Errorf("parse existing JSON in %s (refusing to overwrite): trailing data after JSON object", path)
+			}
+			obj, ok := raw.(map[string]any)
+			if !ok || obj == nil {
 				return res, fmt.Errorf("existing JSON in %s must be an object (refusing to overwrite)", path)
 			}
+			doc = obj
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return res, fmt.Errorf("stat %s: %w", path, statErr)
@@ -195,8 +205,10 @@ func backupFile(path string, nowFn func() time.Time) (string, error) {
 	return writeBackupFile(path, data, fi.Mode().Perm(), nowFn())
 }
 
-// WireClaude registers the Mobius MCP server via `claude mcp add -s user` and
-// idempotently merges PreToolUse/PostToolUse hooks into <homeDir>/.claude/settings.json.
+// WireClaude idempotently merges PreToolUse/PostToolUse hooks into
+// <homeDir>/.claude/settings.json first, then registers or updates the Mobius MCP
+// server via `claude mcp add -s user`. If the CLI mutation fails after settings.json
+// was modified, settings.json is restored from its backup (or removed if newly created).
 func WireClaude(
 	ctx context.Context,
 	homeDir, mobiusCmd string,
@@ -212,36 +224,18 @@ func WireClaude(
 	}
 
 	var results []PatchResult
-	mcpArgs := []string{"mcp", "add", "-s", "user", mcpServerKey, "--", mobiusCmd, "mcp"}
-	mcpCmdLine := "claude " + strings.Join(mcpArgs, " ")
-	mcpRes := PatchResult{
-		Path:    "claude mcp (user scope)",
-		Action:  "claude_mcp_add",
-		Changed: true,
-		Preview: mcpCmdLine,
-	}
-	if !dryRun {
-		if _, err := runner.LookPath("claude"); err == nil {
-			cmdCtx, cancel := context.WithTimeout(ctx, wireCmdTimeout)
-			stdout, stderr, err := runner.Run(cmdCtx, "claude", mcpArgs...)
-			cancel()
-			if err != nil {
-				// Treat "already exists" as benign/unchanged if Claude reports it.
-				combined := strings.ToLower(stdout + " " + stderr)
-				if strings.Contains(combined, "already exists") {
-					mcpRes.Changed = false
-				} else {
-					return results, fmt.Errorf("run %q: %w (%s)", mcpCmdLine, err, strings.TrimSpace(stderr))
-				}
-			}
-		} else {
-			mcpRes.Changed = false
-			mcpRes.Preview = "claude CLI not on PATH; skipped MCP registration"
-		}
-	}
-	results = append(results, mcpRes)
-
 	settingsPath := filepath.Join(homeDir, ".claude", "settings.json")
+	var (
+		settingsExisted bool
+		settingsPerm    os.FileMode = 0o644
+	)
+	if fi, statErr := os.Stat(settingsPath); statErr == nil {
+		settingsExisted = true
+		settingsPerm = fi.Mode().Perm()
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return results, fmt.Errorf("stat %s: %w", settingsPath, statErr)
+	}
+
 	preCmd := hookCommand(mobiusCmd, "claude", "pre")
 	postCmd := hookCommand(mobiusCmd, "claude", "post")
 	hookRes, err := ApplyJSONPatch(settingsPath, 0o644, func(doc map[string]any) (bool, error) {
@@ -257,12 +251,71 @@ func WireClaude(
 	if hookRes.Changed {
 		hookRes.Preview = fmt.Sprintf("+ hooks.PreToolUse: %s\n+ hooks.PostToolUse: %s", preCmd, postCmd)
 	}
-	results = append(results, hookRes)
+
+	rollback := func(cause error) ([]PatchResult, error) {
+		if !dryRun && hookRes.Changed {
+			if rbErr := rollbackSettingsFile(settingsPath, settingsExisted, settingsPerm, hookRes); rbErr != nil {
+				return results, fmt.Errorf("%w (rollback of %s also failed: %v)", cause, settingsPath, rbErr)
+			}
+		}
+		return results, cause
+	}
+
+	mcpArgs := []string{"mcp", "add", "-s", "user", mcpServerKey, "--", mobiusCmd, "mcp"}
+	mcpCmdLine := "claude " + strings.Join(mcpArgs, " ")
+	mcpRes := PatchResult{
+		Path:    "claude mcp (user scope)",
+		Action:  "claude_mcp_add",
+		Changed: true,
+		Preview: mcpCmdLine,
+	}
+	if !dryRun {
+		if _, err := runner.LookPath("claude"); err == nil {
+			cmdCtx, cancel := context.WithTimeout(ctx, wireCmdTimeout)
+			stdout, stderr, err := runner.Run(cmdCtx, "claude", mcpArgs...)
+			cancel()
+			if err != nil {
+				combined := strings.ToLower(stdout + " " + stderr)
+				if strings.Contains(combined, "already exists") {
+					if claudeMCPMatches(ctx, runner, mobiusCmd) {
+						mcpRes.Changed = false
+					} else {
+						removeArgs := []string{"mcp", "remove", "-s", "user", mcpServerKey}
+						rmCtx, rmCancel := context.WithTimeout(ctx, wireCmdTimeout)
+						rmStdout, rmStderr, rmErr := runner.Run(rmCtx, "claude", removeArgs...)
+						rmCancel()
+						if rmErr != nil {
+							rmCombined := strings.ToLower(rmStdout + " " + rmStderr)
+							if !strings.Contains(rmCombined, "not found") && !strings.Contains(rmCombined, "no mcp server") {
+								return rollback(fmt.Errorf("run claude %s: %w (%s)", strings.Join(removeArgs, " "), rmErr, strings.TrimSpace(rmStderr)))
+							}
+						}
+						addCtx, addCancel := context.WithTimeout(ctx, wireCmdTimeout)
+						_, addStderr, addErr := runner.Run(addCtx, "claude", mcpArgs...)
+						addCancel()
+						if addErr != nil {
+							return rollback(fmt.Errorf("run %q: %w (%s)", mcpCmdLine, addErr, strings.TrimSpace(addStderr)))
+						}
+						mcpRes.Action = "claude_mcp_update"
+						mcpRes.Changed = true
+						mcpRes.Preview = "claude mcp remove -s user " + mcpServerKey + " && " + mcpCmdLine
+					}
+				} else {
+					return rollback(fmt.Errorf("run %q: %w (%s)", mcpCmdLine, err, strings.TrimSpace(stderr)))
+				}
+			}
+		} else {
+			mcpRes.Changed = false
+			mcpRes.Preview = "claude CLI not on PATH; skipped MCP registration"
+		}
+	}
+	results = append(results, mcpRes, hookRes)
 	return results, nil
 }
 
-// UnwireClaude removes the Mobius MCP server via `claude mcp remove -s user` and
-// removes only Mobius-owned hook entries from <homeDir>/.claude/settings.json.
+// UnwireClaude removes only Mobius-owned hook entries from <homeDir>/.claude/settings.json
+// first, then removes the Mobius MCP server via `claude mcp remove -s user`. If the CLI
+// removal fails after settings.json was modified, settings.json is restored from its backup.
 func UnwireClaude(
 	ctx context.Context,
 	homeDir string,
@@ -274,34 +327,18 @@ func UnwireClaude(
 		runner = OSCmdRunner{}
 	}
 
-	var results []PatchResult
-	if _, err := runner.LookPath("claude"); err == nil {
-		mcpArgs := []string{"mcp", "remove", "-s", "user", mcpServerKey}
-		mcpRes := PatchResult{
-			Path:    "claude mcp (user scope)",
-			Action:  "claude_mcp_remove",
-			Changed: true,
-			Preview: "claude " + strings.Join(mcpArgs, " "),
-		}
-		if !dryRun {
-			cmdCtx, cancel := context.WithTimeout(ctx, wireCmdTimeout)
-			stdout, stderr, err := runner.Run(cmdCtx, "claude", mcpArgs...)
-			cancel()
-			if err != nil {
-				combined := strings.ToLower(stdout + " " + stderr)
-				if strings.Contains(combined, "not found") || strings.Contains(combined, "no mcp server") {
-					mcpRes.Changed = false
-				} else {
-					return results, fmt.Errorf("run claude mcp remove: %w (%s)", err, strings.TrimSpace(stderr))
-				}
-			}
-		}
-		results = append(results, mcpRes)
-	}
-
+	var (
+		results         []PatchResult
+		hookRes         PatchResult
+		settingsExisted bool
+		settingsPerm    os.FileMode = 0o644
+	)
 	settingsPath := filepath.Join(homeDir, ".claude", "settings.json")
-	if _, err := os.Stat(settingsPath); err == nil {
-		hookRes, err := ApplyJSONPatch(settingsPath, 0o644, func(doc map[string]any) (bool, error) {
+	if fi, statErr := os.Stat(settingsPath); statErr == nil {
+		settingsExisted = true
+		settingsPerm = fi.Mode().Perm()
+		var err error
+		hookRes, err = ApplyJSONPatch(settingsPath, 0o644, func(doc map[string]any) (bool, error) {
 			hooksRaw, ok := doc["hooks"].(map[string]any)
 			if !ok {
 				return false, nil
@@ -320,9 +357,133 @@ func UnwireClaude(
 		if hookRes.Changed {
 			hookRes.Preview = "- hooks: entries matching " + claudeHookMarker
 		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return results, fmt.Errorf("stat %s: %w", settingsPath, statErr)
+	}
+
+	if _, err := runner.LookPath("claude"); err == nil {
+		mcpArgs := []string{"mcp", "remove", "-s", "user", mcpServerKey}
+		mcpRes := PatchResult{
+			Path:    "claude mcp (user scope)",
+			Action:  "claude_mcp_remove",
+			Changed: true,
+			Preview: "claude " + strings.Join(mcpArgs, " "),
+		}
+		if !dryRun {
+			cmdCtx, cancel := context.WithTimeout(ctx, wireCmdTimeout)
+			stdout, stderr, err := runner.Run(cmdCtx, "claude", mcpArgs...)
+			cancel()
+			if err != nil {
+				combined := strings.ToLower(stdout + " " + stderr)
+				if strings.Contains(combined, "not found") || strings.Contains(combined, "no mcp server") {
+					mcpRes.Changed = false
+				} else {
+					cause := fmt.Errorf("run claude mcp remove: %w (%s)", err, strings.TrimSpace(stderr))
+					if settingsExisted && hookRes.Changed {
+						if rbErr := rollbackSettingsFile(settingsPath, true, settingsPerm, hookRes); rbErr != nil {
+							return results, fmt.Errorf("%w (rollback of %s also failed: %v)", cause, settingsPath, rbErr)
+						}
+					}
+					return results, cause
+				}
+			}
+		}
+		results = append(results, mcpRes)
+	}
+
+	if settingsExisted {
 		results = append(results, hookRes)
 	}
 	return results, nil
+}
+
+func rollbackSettingsFile(path string, existed bool, origPerm os.FileMode, hookRes PatchResult) error {
+	if !hookRes.Changed {
+		return nil
+	}
+	if !existed {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if hookRes.BackupPath == "" {
+		return fmt.Errorf("missing backup path for %s", path)
+	}
+	bakData, err := os.ReadFile(hookRes.BackupPath)
+	if err != nil {
+		return fmt.Errorf("read backup %s: %w", hookRes.BackupPath, err)
+	}
+	return writeFileAtomic(path, bakData, origPerm)
+}
+
+func claudeMCPMatches(ctx context.Context, runner CmdRunner, mobiusCmd string) bool {
+	getCtx, cancel := context.WithTimeout(ctx, wireCmdTimeout)
+	stdout, stderr, err := runner.Run(getCtx, "claude", "mcp", "get", mcpServerKey)
+	cancel()
+	if err != nil {
+		listCtx, cancelList := context.WithTimeout(ctx, wireCmdTimeout)
+		stdout, stderr, err = runner.Run(listCtx, "claude", "mcp", "list")
+		cancelList()
+		if err != nil {
+			return false
+		}
+	}
+	return outputMatchesMCPCommand(stdout+"\n"+stderr, mobiusCmd)
+}
+
+func outputMatchesMCPCommand(output, mobiusCmd string) bool {
+	target := strings.TrimSpace(mobiusCmd)
+	if target == "" {
+		return false
+	}
+	var cmdFieldMatch, argsFieldMatch bool
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "command:") {
+			val := strings.Trim(strings.TrimSpace(trimmed[len("command:"):]), `"'`)
+			if val == target {
+				cmdFieldMatch = true
+			}
+		} else if strings.HasPrefix(lower, "args:") {
+			val := strings.TrimSpace(trimmed[len("args:"):])
+			if val == "mcp" || val == `["mcp"]` || val == `['mcp']` {
+				argsFieldMatch = true
+			}
+		}
+		if containsExactMCPTarget(trimmed, target) || containsExactMCPTarget(trimmed, quoteCmd(target)) {
+			return true
+		}
+	}
+	return cmdFieldMatch && argsFieldMatch
+}
+
+func containsExactMCPTarget(line, cmdToken string) bool {
+	needle := cmdToken + " mcp"
+	idx := 0
+	for {
+		pos := strings.Index(line[idx:], needle)
+		if pos < 0 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(needle)
+		leftOK := start == 0 || isMCPBoundaryBefore(line[start-1])
+		rightOK := end == len(line) || isMCPBoundaryAfter(line[end])
+		if leftOK && rightOK {
+			return true
+		}
+		idx = start + 1
+	}
+}
+
+func isMCPBoundaryBefore(b byte) bool {
+	return b == ' ' || b == '\t' || b == ':' || b == '"' || b == '\''
+}
+
+func isMCPBoundaryAfter(b byte) bool {
+	return b == ' ' || b == '\t' || b == '"' || b == '\'' || b == ',' || b == ')' || b == ';'
 }
 
 // WireAgy idempotently registers Mobius MCP in ~/.gemini/config/mcp_config.json

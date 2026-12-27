@@ -363,3 +363,37 @@ func TestInit_ExistingConfigForceBackupAndUninstallHooks(t *testing.T) {
 		t.Fatalf("expected claude hooks removed after --uninstall-hooks:\n%s", string(settingsAfter))
 	}
 }
+
+func TestInit_ReturnsErrorWhenPostInitDoctorFails(t *testing.T) {
+	home := t.TempDir()
+	runner := newFakeRunner()
+	runner.paths["mobius"] = "/usr/local/bin/mobius"
+	runner.paths["claude"] = "/opt/homebrew/bin/claude"
+	runner.results["claude --version"] = fakeCmdResult{
+		stderr: "broken binary",
+		err:    os.ErrPermission,
+	}
+	runner.results["claude mcp add -s user mobius -- mobius mcp"] = fakeCmdResult{stdout: "ok\n"}
+	runner.results["claude mcp list"] = fakeCmdResult{stdout: "mobius\n"}
+
+	var out bytes.Buffer
+	err := RunInit(context.Background(), InitOptions{
+		HomeDir:       home,
+		Yes:           true,
+		WireHarnesses: "auto",
+		Runner:        runner,
+		NowFn:         fixedNow,
+	}, strings.NewReader(""), &out)
+	if err == nil {
+		t.Fatalf("expected RunInit to return error when post-init doctor fails; output:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "harness.claude") || !strings.Contains(out.String(), "[FAIL]") {
+		t.Fatalf("expected formatted doctor report in output:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "(version probe failed)") {
+		t.Fatalf("expected (version probe failed) in harness summary:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "Next step: mobius daemon --enable-managers") {
+		t.Fatalf("must not print success Next step when doctor failed:\n%s", out.String())
+	}
+}

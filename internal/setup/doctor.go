@@ -327,6 +327,16 @@ func checkHarness(ctx context.Context, name string, runner CmdRunner) CheckResul
 			DurationMs: time.Since(start).Milliseconds(),
 		}
 	}
+	if info.Found && info.ProbeErr != "" {
+		return CheckResult{
+			ID:         "harness." + name,
+			Status:     StatusFail,
+			Summary:    fmt.Sprintf("%s CLI found on PATH but --version failed", name),
+			Detail:     info.ProbeErr,
+			Fix:        fmt.Sprintf("Verify %s installation and permissions (%s --version)", name, name),
+			DurationMs: time.Since(start).Milliseconds(),
+		}
+	}
 	detail := info.Path
 	if info.Version != "" {
 		detail = fmt.Sprintf("%s (%s)", info.Version, info.Path)

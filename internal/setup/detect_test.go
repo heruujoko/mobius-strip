@@ -192,3 +192,24 @@ func TestBundle_MaterializePluginBundle_DefaultCmd(t *testing.T) {
 		t.Fatalf("unexpected hooks.json:\n%s", string(data))
 	}
 }
+
+func TestDetectEnv_HarnessVersionProbeFailure(t *testing.T) {
+	home := t.TempDir()
+	runner := newFakeRunner()
+	runner.paths["claude"] = "/opt/homebrew/bin/claude"
+	runner.results["claude --version"] = fakeCmdResult{
+		stderr: "dyld: library not loaded",
+		err:    errors.New("exit status 134"),
+	}
+
+	rep := DetectEnv(context.Background(), home, "", runner)
+	if !rep.Claude.Found {
+		t.Fatalf("expected Claude.Found=true when LookPath succeeds")
+	}
+	if rep.Claude.ProbeErr == "" {
+		t.Fatalf("expected ProbeErr populated when --version fails, got %+v", rep.Claude)
+	}
+	if !strings.Contains(rep.Claude.ProbeErr, "dyld: library not loaded") {
+		t.Fatalf("expected sanitized stderr snippet in ProbeErr, got %q", rep.Claude.ProbeErr)
+	}
+}

@@ -255,3 +255,39 @@ func TestDoctor_LiveLLMPassAndAuthFailure(t *testing.T) {
 		t.Fatalf("expected actionable login hint in Fix, got %q", aChk.Fix)
 	}
 }
+
+func TestDoctor_HarnessVersionProbeFailureFailsCheck(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := writeValidDoctorConfig(t, home, 0o600, "")
+
+	runner := newFakeRunner()
+	runner.paths["mobius"] = "/usr/local/bin/mobius"
+	runner.paths["claude"] = "/opt/homebrew/bin/claude"
+	runner.paths["agy"] = "/opt/homebrew/bin/agy"
+	runner.results["claude --version"] = fakeCmdResult{
+		stderr: "permission denied",
+		err:    errors.New("exit status 1"),
+	}
+	runner.results["agy --version"] = fakeCmdResult{stdout: "1.4.2\n"}
+	runner.results["claude mcp list"] = fakeCmdResult{stdout: "mobius\n"}
+
+	rep := RunDoctor(context.Background(), DoctorOptions{
+		HomeDir:    home,
+		ConfigPath: cfgPath,
+		Smoke:      false,
+		Runner:     runner,
+	})
+	if rep.OK {
+		t.Fatalf("expected DoctorReport.OK=false when claude --version fails")
+	}
+	chk, ok := findCheck(rep, "harness.claude")
+	if !ok || chk.Status != StatusFail {
+		t.Fatalf("expected harness.claude StatusFail, got %+v", chk)
+	}
+	if !strings.Contains(chk.Summary, "--version failed") {
+		t.Fatalf("unexpected summary: %q", chk.Summary)
+	}
+	if !strings.Contains(chk.Detail, "permission denied") {
+		t.Fatalf("unexpected detail: %q", chk.Detail)
+	}
+}

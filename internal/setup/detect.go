@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -49,10 +50,11 @@ func (OSCmdRunner) Run(ctx context.Context, name string, args ...string) (string
 
 // HarnessInfo describes the presence and version of a coding harness CLI.
 type HarnessInfo struct {
-	Name    string `json:"name"`
-	Found   bool   `json:"found"`
-	Path    string `json:"path,omitempty"`
-	Version string `json:"version,omitempty"`
+	Name     string `json:"name"`
+	Found    bool   `json:"found"`
+	Path     string `json:"path,omitempty"`
+	Version  string `json:"version,omitempty"`
+	ProbeErr string `json:"probe_err,omitempty"`
 }
 
 // EnvReport summarizes the detected local environment for init and doctor.
@@ -130,14 +132,38 @@ func probeHarness(ctx context.Context, name string, runner CmdRunner) HarnessInf
 	probeCtx, cancel := context.WithTimeout(ctx, harnessProbeTimeout)
 	defer cancel()
 	stdout, stderr, err := runner.Run(probeCtx, name, "--version")
-	if err == nil {
-		ver := firstLine(stdout)
-		if ver == "" {
-			ver = firstLine(stderr)
-		}
-		info.Version = ver
+	if err != nil {
+		info.ProbeErr = formatProbeErr(err, stderr)
+		return info
 	}
+	ver := firstLine(stdout)
+	if ver == "" {
+		ver = firstLine(stderr)
+	}
+	info.Version = ver
 	return info
+}
+
+var secretSnippetRe = regexp.MustCompile(`(?i)\b(bearer\s+\S+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S+)`)
+
+func formatProbeErr(err error, stderr string) string {
+	msg := sanitizeProbeSnippet(err.Error())
+	if errLine := sanitizeProbeSnippet(firstLine(stderr)); errLine != "" && !strings.Contains(msg, errLine) {
+		msg = msg + ": " + errLine
+	}
+	const maxLen = 200
+	if len(msg) > maxLen {
+		msg = msg[:maxLen] + "..."
+	}
+	return msg
+}
+
+func sanitizeProbeSnippet(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	return secretSnippetRe.ReplaceAllString(s, "<redacted>")
 }
 
 func firstLine(s string) string {

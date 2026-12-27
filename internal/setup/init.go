@@ -424,6 +424,9 @@ func RunInit(ctx context.Context, opts InitOptions, in io.Reader, out io.Writer)
 		Runner:         runner,
 	})
 	FormatDoctorReport(rep, out)
+	if !rep.OK {
+		return fmt.Errorf("post-init doctor checks failed; resolve [FAIL] items above and re-run `mobius doctor`")
+	}
 	fmt.Fprintln(out, "\nNext step: mobius daemon --enable-managers")
 	return nil
 }
@@ -516,6 +519,9 @@ func runUninstallHooks(
 func formatHarnessSummary(h HarnessInfo) string {
 	if !h.Found {
 		return "not found"
+	}
+	if h.ProbeErr != "" {
+		return fmt.Sprintf("found (%s) (version probe failed)", h.Path)
 	}
 	if h.Version != "" {
 		return fmt.Sprintf("found %s (%s)", h.Version, h.Path)

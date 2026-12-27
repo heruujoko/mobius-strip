@@ -200,27 +200,15 @@ func runDaemon(args []string) int {
 		return 2
 	}
 
-	var (
-		cfg config.Config
-		err error
-	)
-	if strings.TrimSpace(*cfgPath) != "" {
-		cfg, err = config.LoadFile(*cfgPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "mobius daemon: load config: %v\n", err)
-			return 1
-		}
-	} else {
-		defaultCfgPath := expandHomePath("~/.mobius/mobius.toml")
+	defaultCfgPath := expandHomePath("~/.mobius/mobius.toml")
+	cfg, err := loadDaemonConfig(*cfgPath, defaultCfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mobius daemon: load config: %v\n", err)
+		return 1
+	}
+	if strings.TrimSpace(*cfgPath) == "" {
 		if _, statErr := os.Stat(defaultCfgPath); statErr == nil {
-			cfg, err = config.LoadFile(defaultCfgPath)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "mobius daemon: load config %s: %v\n", defaultCfgPath, err)
-				return 1
-			}
 			fmt.Fprintf(os.Stderr, "mobius daemon: loaded config from %s\n", defaultCfgPath)
-		} else {
-			cfg = config.Default()
 		}
 	}
 
@@ -307,6 +295,20 @@ func runDaemon(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func loadDaemonConfig(explicitPath, defaultPath string) (config.Config, error) {
+	if trimmed := strings.TrimSpace(explicitPath); trimmed != "" {
+		return config.LoadFile(trimmed)
+	}
+	_, err := os.Stat(defaultPath)
+	if err == nil {
+		return config.LoadFile(defaultPath)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return config.Default(), nil
+	}
+	return config.Config{}, fmt.Errorf("stat default config %s: %w", defaultPath, err)
 }
 
 func selectManagerDriver(cfg config.Config, preferredTags []string, fallbackHarness string) (string, driver.HarnessDriver) {
