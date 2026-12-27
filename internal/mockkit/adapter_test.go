@@ -3,6 +3,8 @@ package mockkit_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -421,5 +423,31 @@ func TestMockAdapter_SubscribeGatePromptsAndRespondApprovalWithToken(t *testing.
 	}
 	if resp.Approval.Status != domain.ApprovalApproved || resp.WorkItem == nil || resp.WorkItem.Priority != 3 {
 		t.Fatalf("unexpected RespondApproval response: %+v", resp)
+	}
+}
+
+func TestAdapter_PushSignalSendsSourceToken(t *testing.T) {
+	var gotHeader string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Mobius-Source-Token")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(ipc.SignalIngestResponse{
+			Signal:  domain.SignalIn{ID: "sig_1", Source: "pagerduty"},
+			Created: true,
+		})
+	}))
+	defer ts.Close()
+
+	adapter := mockkit.NewAdapter(ts.URL)
+	adapter.SetSourceToken("pd-secret-xyz")
+	if _, err := adapter.PushSignal(context.Background(), domain.SignalIn{
+		Source:  "pagerduty",
+		Summary: "Real incident",
+	}); err != nil {
+		t.Fatalf("PushSignal failed: %v", err)
+	}
+	if gotHeader != "pd-secret-xyz" {
+		t.Fatalf("expected X-Mobius-Source-Token=%q, got %q", "pd-secret-xyz", gotHeader)
 	}
 }

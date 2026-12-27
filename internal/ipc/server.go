@@ -31,7 +31,11 @@ const (
 	maxLockTTLSec           = 86400
 	defaultSessionActiveTTL = 5 * time.Minute
 
-	HeaderMobiusSession = "X-Mobius-Session"
+	HeaderMobiusSession     = "X-Mobius-Session"
+	HeaderMobiusSourceToken = "X-Mobius-Source-Token"
+
+	defaultApprovalsLimit = 100
+	maxApprovalsLimit     = 500
 )
 
 type Server struct {
@@ -779,6 +783,18 @@ func (s *Server) handlePostSignal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	cfg := s.engine.Config()
+	normSource := strings.ToLower(strings.TrimSpace(sig.Source))
+	expectedToken, hasSourceToken := lookupSourceToken(cfg.Triage.SourceTokens, normSource)
+	providedToken := strings.TrimSpace(r.Header.Get(HeaderMobiusSourceToken))
+	if hasSourceToken {
+		if providedToken == "" || subtle.ConstantTimeCompare([]byte(providedToken), []byte(expectedToken)) != 1 {
+			writeError(w, http.StatusUnauthorized, errors.New("missing or invalid source token"))
+			return
+		}
+	} else if len(cfg.Triage.SourceTokens) > 0 && isTrustedSourceConfig(cfg.Triage.TrustedSources, normSource) {
+		sig.TrustLevel = domain.TrustUntrusted
+	}
 	stored, created, err := s.engine.IngestSignal(r.Context(), sig)
 	if err != nil {
 		writeError(w, statusForError(err), err)
@@ -792,6 +808,34 @@ func (s *Server) handlePostSignal(w http.ResponseWriter, r *http.Request) {
 		Signal:  stored,
 		Created: created,
 	})
+}
+
+func lookupSourceToken(tokens map[string]string, normSource string) (string, bool) {
+	if normSource == "" || len(tokens) == 0 {
+		return "", false
+	}
+	for k, v := range tokens {
+		if strings.ToLower(strings.TrimSpace(k)) == normSource {
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				return "", false
+			}
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
+func isTrustedSourceConfig(trusted []string, normSource string) bool {
+	if normSource == "" {
+		return false
+	}
+	for _, s := range trusted {
+		if strings.ToLower(strings.TrimSpace(s)) == normSource {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleListSignals(w http.ResponseWriter, r *http.Request) {
@@ -921,7 +965,23 @@ func (s *Server) handleDecideGate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
-	approvals, err := s.engine.Store().ListApprovals(r.Context(), statusFilter)
+	limit, err := parseQueryInt(r, "limit", defaultApprovalsLimit)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if limit <= 0 {
+		limit = defaultApprovalsLimit
+	}
+	if limit > maxApprovalsLimit {
+		limit = maxApprovalsLimit
+	}
+	offset, err := parseQueryInt(r, "offset", 0)
+	if err != nil || offset < 0 {
+		writeError(w, http.StatusBadRequest, errors.New("invalid offset query param"))
+		return
+	}
+	approvals, err := s.engine.Store().ListApprovalsPaged(r.Context(), statusFilter, limit, offset)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

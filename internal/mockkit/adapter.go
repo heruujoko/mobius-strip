@@ -35,9 +35,10 @@ const (
 // Adopters building Slack, Jira, GitHub, or PagerDuty bridges can copy this
 // pattern directly.
 type Adapter struct {
-	BaseURL    string
-	APIToken   string
-	HTTPClient *http.Client
+	BaseURL     string
+	APIToken    string
+	SourceToken string
+	HTTPClient  *http.Client
 }
 
 // NewAdapter creates an Adapter targeting baseURL with a 10s HTTP timeout.
@@ -54,6 +55,11 @@ func (a *Adapter) SetAPIToken(token string) {
 	a.APIToken = strings.TrimSpace(token)
 }
 
+// SetSourceToken sets the optional per-source token sent via X-Mobius-Source-Token on PushSignal.
+func (a *Adapter) SetSourceToken(token string) {
+	a.SourceToken = strings.TrimSpace(token)
+}
+
 // PushSignal posts a unified SignalIn to POST /v1/signals on mobiusd.
 func (a *Adapter) PushSignal(ctx context.Context, sig domain.SignalIn) (ipc.SignalIngestResponse, error) {
 	body, err := json.Marshal(sig)
@@ -68,6 +74,9 @@ func (a *Adapter) PushSignal(ctx context.Context, sig domain.SignalIn) (ipc.Sign
 	req.Header.Set("Content-Type", "application/json")
 	if token := strings.TrimSpace(a.APIToken); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if srcToken := strings.TrimSpace(a.SourceToken); srcToken != "" {
+		req.Header.Set(ipc.HeaderMobiusSourceToken, srcToken)
 	}
 
 	resp, err := a.client().Do(req)
@@ -260,6 +269,9 @@ func (a *Adapter) RespondApproval(ctx context.Context, approvalID string, reqBod
 	req.Header.Set("Content-Type", "application/json")
 	if token := strings.TrimSpace(a.APIToken); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if srcToken := strings.TrimSpace(a.SourceToken); srcToken != "" {
+		req.Header.Set(ipc.HeaderMobiusSourceToken, srcToken)
 	}
 
 	resp, err := a.client().Do(req)
