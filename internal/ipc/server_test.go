@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -390,5 +391,303 @@ func TestIPC_PopModeAndMCPEndpoints(t *testing.T) {
 	if err != nil || plate.Plate.GlobalWIPCap <= 0 {
 		t.Fatalf("MCPPlate failed: plate=%+v err=%v", plate, err)
 	}
+}
+
+func TestIPC_PublicOriginAndContentTypeEnforcement(t *testing.T) {
+	srv, eng, _ := setupTestServer(t)
+	ctx := context.Background()
+	baseURL := "http://" + srv.HTTPAddr()
+
+	// Seed a candidate awaiting gate so we can test /v1/gates/{id}/decide too.
+	sig, _, err := eng.IngestSignal(ctx, domain.SignalIn{
+		IdempotencyKey: "sec-sig-1",
+		Source:         "slack",
+		SourceRef:      "C1/sec",
+		Kind:           domain.SignalKindFeature,
+		Summary:        "Security test feature",
+		SeverityHint:   domain.SeverityMedium,
+	})
+	if err != nil {
+		t.Fatalf("IngestSignal failed: %v", err)
+	}
+	propPayload, _ := json.Marshal(engine.ProposeCandidatePayload{
+		Title:     "Security test feature",
+		SignalIDs: []string{sig.ID},
+		Kind:      domain.SignalKindFeature,
+		Severity:  domain.SeverityMedium,
+	})
+	rawProp, err := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "sec-prop-1",
+		Loop:           domain.LoopOuter,
+		Kind:           "propose_candidate",
+		ActorID:        "outer_mgr",
+		Payload:        propPayload,
+	})
+	if err != nil {
+		t.Fatalf("propose_candidate failed: %v", err)
+	}
+	candID := rawProp.(engine.ProposeCandidateResult).Candidate.ID
+
+	sigBody, _ := json.Marshal(domain.SignalIn{
+		IdempotencyKey: "csrf-sig-1",
+		Source:         "web",
+		SourceRef:      "1",
+		Kind:           domain.SignalKindBug,
+		Summary:        "Forged signal",
+	})
+	gateBody, _ := json.Marshal(GateDecideRequest{Decision: "approve", ActorID: "attacker"})
+
+	// 1. Cross-origin POST /v1/signals -> 403 Forbidden.
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/signals", bytes.NewReader(sigBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/signals cross-origin failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for cross-origin POST /v1/signals, got %d", resp.StatusCode)
+	}
+
+	// 2. Cross-origin POST /v1/gates/{id}/decide -> 403 Forbidden.
+	req2, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/gates/"+candID+"/decide", bytes.NewReader(gateBody))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Origin", "https://evil.example")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("POST /v1/gates cross-origin failed: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for cross-origin POST /v1/gates/decide, got %d", resp2.StatusCode)
+	}
+
+	// 3. Content-Type: text/plain on POST /v1/signals -> 415 Unsupported Media Type.
+	req3, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/signals", bytes.NewReader(sigBody))
+	req3.Header.Set("Content-Type", "text/plain")
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatalf("POST /v1/signals text/plain failed: %v", err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 Unsupported Media Type for text/plain POST /v1/signals, got %d", resp3.StatusCode)
+	}
+
+	// 4. Content-Type: text/plain on POST /v1/gates/{id}/decide -> 415 Unsupported Media Type.
+	req4, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/gates/"+candID+"/decide", bytes.NewReader(gateBody))
+	req4.Header.Set("Content-Type", "text/plain")
+	resp4, err := http.DefaultClient.Do(req4)
+	if err != nil {
+		t.Fatalf("POST /v1/gates text/plain failed: %v", err)
+	}
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 Unsupported Media Type for text/plain POST /v1/gates/decide, got %d", resp4.StatusCode)
+	}
+}
+
+func TestIPC_WebSocketRejectsCrossOrigin(t *testing.T) {
+	srv, _, _ := setupTestServer(t)
+	wsURL := "ws://" + srv.HTTPAddr() + "/v1/stream?since=0"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Cross-origin WebSocket dial must fail with 403.
+	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"https://evil.example"}},
+	})
+	if err == nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "unexpected")
+		t.Fatal("expected cross-origin WebSocket dial to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		var status int
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("expected 403 Forbidden for cross-origin WS dial, got status=%d err=%v", status, err)
+	}
+
+	// Non-browser dial without Origin header must succeed.
+	conn2, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("expected WS dial without Origin to succeed, got %v", err)
+	}
+	_ = conn2.Close(websocket.StatusNormalClosure, "ok")
+}
+
+func TestIPC_MCPSessionHeaderMismatchAndBindTaskHijack(t *testing.T) {
+	_, eng, sockPath := setupTestServer(t)
+	ctx := context.Background()
+	client := NewUnixClient(sockPath, 2*time.Second)
+
+	// Acquire a lock as sess_b.
+	if _, err := client.AcquireLocks(ctx, LockRequest{
+		SessionID:  "sess_b",
+		RepoRoot:   "/repo/app",
+		Paths:      []string{"secret.go"},
+		TTLSeconds: 300,
+	}); err != nil {
+		t.Fatalf("AcquireLocks(sess_b) failed: %v", err)
+	}
+
+	// Send raw HTTP request over unix socket with X-Mobius-Session: sess_a trying to unlock sess_b -> 403.
+	unlockBody, _ := json.Marshal(UnlockRequest{SessionID: "sess_b"})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, client.baseURL+"/internal/mcp/unlock", bytes.NewReader(unlockBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Mobius-Session", "sess_a")
+	resp, err := client.httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("raw unlock request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on X-Mobius-Session mismatch, got %d", resp.StatusCode)
+	}
+
+	// Verify sess_b's lock is still intact.
+	conflict, err := eng.Store().CheckLockConflict(ctx, "file:/repo/app:secret.go", "sess_a", time.Now().UTC())
+	if err != nil || conflict == nil || conflict.OwnerSession != "sess_b" {
+		t.Fatalf("expected sess_b lock intact, got conflict=%+v err=%v", conflict, err)
+	}
+
+	// Seed a task bound to active sess_a.
+	sig, _, _ := eng.IngestSignal(ctx, domain.SignalIn{
+		IdempotencyKey: "bind-hijack-1",
+		Source:         "pagerduty",
+		SourceRef:      "INC-77",
+		Kind:           domain.SignalKindBug,
+		Summary:        "Bind hijack test",
+		SeverityHint:   domain.SeverityCritical,
+	})
+	propPayload, _ := json.Marshal(engine.ProposeCandidatePayload{
+		Title:     "Bind hijack test",
+		SignalIDs: []string{sig.ID},
+		Kind:      domain.SignalKindBug,
+		Severity:  domain.SeverityCritical,
+	})
+	rawProp, _ := eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "prop-hijack-1",
+		Loop:           domain.LoopOuter,
+		Kind:           "propose_candidate",
+		ActorID:        "outer_mgr",
+		Payload:        propPayload,
+	})
+	wi := rawProp.(engine.ProposeCandidateResult).WorkItem
+	decompPayload, _ := json.Marshal(engine.DecomposeWorkItemPayload{
+		WorkItemID: wi.ID,
+		Tasks:      []engine.TaskSpec{{ID: "t_hijack", Title: "Owned task", Size: domain.SizeS}},
+	})
+	_, _ = eng.ApplyIntent(ctx, domain.Intent{
+		IdempotencyKey: "decomp-hijack-1",
+		Loop:           domain.LoopInner,
+		Kind:           "decompose_work_item",
+		ActorID:        "inner_mgr",
+		Payload:        decompPayload,
+	})
+
+	// sess_a binds t_hijack -> succeeds.
+	if _, err := client.BindTask(ctx, BindTaskRequest{
+		SessionID: "sess_a",
+		TaskID:    "t_hijack",
+		Harness:   "claude",
+	}); err != nil {
+		t.Fatalf("BindTask(sess_a) failed: %v", err)
+	}
+
+	// sess_b tries to hijack t_hijack while sess_a is active -> 409 Conflict.
+	_, err = client.BindTask(ctx, BindTaskRequest{
+		SessionID: "sess_b",
+		TaskID:    "t_hijack",
+		Harness:   "agy",
+	})
+	var apiErr *APIError
+	if err == nil || !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when sess_b tries to hijack active sess_a task, got %v", err)
+	}
+}
+
+func TestIPC_OptionalBearerTokenEnforcement(t *testing.T) {
+	srv, _, _ := setupTestServer(t)
+	srv.SetAPIToken("secret-mobius-token")
+
+	ctx := context.Background()
+	baseURL := "http://" + srv.HTTPAddr()
+
+	// 1. /healthz remains accessible without a token.
+	hResp, err := http.Get(baseURL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz failed: %v", err)
+	}
+	hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /healthz 200 without token, got %d", hResp.StatusCode)
+	}
+
+	// 2. Missing bearer token on /v1/* -> 401 Unauthorized.
+	noAuthClient := NewHTTPClient(baseURL, 2*time.Second)
+	noAuthClient.SetAPIToken("")
+	_, err = noAuthClient.ListSignals(ctx, "")
+	var apiErr *APIError
+	if err == nil || !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without bearer token, got %v", err)
+	}
+
+	// 3. Wrong bearer token -> 401 Unauthorized.
+	badAuthClient := NewHTTPClient(baseURL, 2*time.Second)
+	badAuthClient.SetAPIToken("wrong-token")
+	_, err = badAuthClient.IngestSignal(ctx, domain.SignalIn{
+		Source:  "slack",
+		Summary: "Should fail auth",
+	})
+	if err == nil || !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong bearer token, got %v", err)
+	}
+
+	// 4. Correct bearer token -> 201 Created on POST /v1/signals and 200 OK on GET /v1/signals.
+	goodAuthClient := NewHTTPClient(baseURL, 2*time.Second)
+	goodAuthClient.SetAPIToken("secret-mobius-token")
+	ingRes, err := goodAuthClient.IngestSignal(ctx, domain.SignalIn{
+		IdempotencyKey: "auth-sig-1",
+		Source:         "slack",
+		SourceRef:      "C1/auth",
+		Kind:           domain.SignalKindBug,
+		Summary:        "Authorized signal",
+	})
+	if err != nil || !ingRes.Created {
+		t.Fatalf("expected authorized signal ingest to succeed, got res=%+v err=%v", ingRes, err)
+	}
+	sigs, err := goodAuthClient.ListSignals(ctx, "")
+	if err != nil || len(sigs) != 1 {
+		t.Fatalf("expected authorized list signals to return 1 signal, got %d err=%v", len(sigs), err)
+	}
+
+	// 5. WebSocket /v1/stream requires bearer token when configured.
+	wsURL := "ws://" + srv.HTTPAddr() + "/v1/stream?since=0"
+	wsCtx, wsCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer wsCancel()
+	conn, resp, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err == nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "unexpected")
+		t.Fatal("expected WS dial without token to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		var code int
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("expected 401 on WS dial without token, got status=%d err=%v", code, err)
+	}
+
+	connOK, _, err := websocket.Dial(wsCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer secret-mobius-token"}},
+	})
+	if err != nil {
+		t.Fatalf("expected authorized WS dial to succeed, got %v", err)
+	}
+	_ = connOK.Close(websocket.StatusNormalClosure, "ok")
 }
 

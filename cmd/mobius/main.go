@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -135,6 +136,9 @@ func runDaemon(args []string) int {
 	}
 	if strings.TrimSpace(*dbPath) != "" {
 		cfg.Daemon.DBPath = strings.TrimSpace(*dbPath)
+	}
+	if envToken := strings.TrimSpace(os.Getenv("MOBIUS_API_TOKEN")); envToken != "" {
+		cfg.Daemon.APIToken = envToken
 	}
 
 	cfg.Daemon.SocketPath = expandHomePath(cfg.Daemon.SocketPath)
@@ -468,8 +472,14 @@ func runWatch(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var dialOpts *websocket.DialOptions
+	if token := strings.TrimSpace(os.Getenv("MOBIUS_API_TOKEN")); token != "" {
+		dialOpts = &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+		}
+	}
 	dialCtx, cancelDial := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	conn, _, err := websocket.Dial(dialCtx, wsURL, dialOpts)
 	cancelDial()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mobius watch: connect %s: %v\n", wsURL, err)

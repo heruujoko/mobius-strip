@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ const (
 // pattern directly.
 type Adapter struct {
 	BaseURL    string
+	APIToken   string
 	HTTPClient *http.Client
 }
 
@@ -42,8 +44,14 @@ type Adapter struct {
 func NewAdapter(baseURL string) *Adapter {
 	return &Adapter{
 		BaseURL:    normalizeBaseURL(baseURL),
+		APIToken:   strings.TrimSpace(os.Getenv("MOBIUS_API_TOKEN")),
 		HTTPClient: &http.Client{Timeout: DefaultTimeout},
 	}
+}
+
+// SetAPIToken sets the optional Bearer token sent to mobiusd /v1/* endpoints.
+func (a *Adapter) SetAPIToken(token string) {
+	a.APIToken = strings.TrimSpace(token)
 }
 
 // PushSignal posts a unified SignalIn to POST /v1/signals on mobiusd.
@@ -58,6 +66,9 @@ func (a *Adapter) PushSignal(ctx context.Context, sig domain.SignalIn) (ipc.Sign
 		return ipc.SignalIngestResponse{}, fmt.Errorf("build signal request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token := strings.TrimSpace(a.APIToken); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	resp, err := a.client().Do(req)
 	if err != nil {
@@ -102,8 +113,14 @@ func (a *Adapter) SubscribeDeliveries(ctx context.Context, sinceSeq int64) (<-ch
 		return deliveriesCh, errCh
 	}
 
+	var dialOpts *websocket.DialOptions
+	if token := strings.TrimSpace(a.APIToken); token != "" {
+		dialOpts = &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+		}
+	}
 	dialCtx, cancelDial := context.WithTimeout(ctx, DefaultTimeout)
-	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	conn, _, err := websocket.Dial(dialCtx, wsURL, dialOpts)
 	cancelDial()
 	if err != nil {
 		errCh <- fmt.Errorf("dial delivery stream: %w", err)

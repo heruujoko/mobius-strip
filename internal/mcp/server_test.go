@@ -384,3 +384,90 @@ func TestMCP_ManagerIntentValidation(t *testing.T) {
 		t.Fatalf("unexpected plate snapshot: %+v", plate)
 	}
 }
+
+func TestMCP_PinnedSessionCannotSpoofAnotherSession(t *testing.T) {
+	eng, client := setupMCPDaemon(t)
+	ctx := context.Background()
+
+	// Seed a message in sess_b's inbox and a lock owned by sess_b.
+	if _, err := eng.SendMessage(ctx, "sess_b", "inner_mgr", domain.UrgencyInfo, "private to sess_b"); err != nil {
+		t.Fatalf("SendMessage failed: %v", err)
+	}
+	if _, err := client.AcquireLocks(ctx, ipc.LockRequest{
+		SessionID:  "sess_b",
+		RepoRoot:   "/repo/app",
+		Paths:      []string{"owned.go"},
+		TTLSeconds: 300,
+	}); err != nil {
+		t.Fatalf("AcquireLocks(sess_b) failed: %v", err)
+	}
+
+	// Pinned MCP server for sess_a tries to act as sess_b.
+	srvA := NewServer(client, SessionDefaults{SessionID: "sess_a", Harness: "claude"})
+	pipeA := startMCPPipe(t, srvA)
+
+	// 1. Spoofed mobius_inbox with session_id: "sess_b" -> isError: true.
+	inboxResp := pipeA.call(1, "tools/call", map[string]any{
+		"name": "mobius_inbox",
+		"arguments": map[string]any{
+			"session_id": "sess_b",
+			"ack":        true,
+		},
+	})
+	if isErr, _ := inboxResp["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected isError=true for spoofed mobius_inbox, got %+v", inboxResp)
+	}
+
+	// 2. Spoofed mobius_unlock with session_id: "sess_b" -> isError: true.
+	unlockResp := pipeA.call(2, "tools/call", map[string]any{
+		"name": "mobius_unlock",
+		"arguments": map[string]any{
+			"session_id": "sess_b",
+		},
+	})
+	if isErr, _ := unlockResp["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected isError=true for spoofed mobius_unlock, got %+v", unlockResp)
+	}
+
+	// 3. Spoofed mobius_bind_task with session_id: "sess_b" -> isError: true.
+	bindResp := pipeA.call(3, "tools/call", map[string]any{
+		"name": "mobius_bind_task",
+		"arguments": map[string]any{
+			"session_id": "sess_b",
+			"task_id":    "t_any",
+		},
+	})
+	if isErr, _ := bindResp["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected isError=true for spoofed mobius_bind_task, got %+v", bindResp)
+	}
+
+	// 4. Verify sess_b's inbox and lock remain completely untouched.
+	msgs, err := eng.Store().ListInbox(ctx, "sess_b", false)
+	if err != nil || len(msgs) != 1 || msgs[0].Body != "private to sess_b" {
+		t.Fatalf("expected sess_b inbox untouched, got msgs=%+v err=%v", msgs, err)
+	}
+	conflict, err := eng.Store().CheckLockConflict(ctx, "file:/repo/app:owned.go", "sess_a", time.Now().UTC())
+	if err != nil || conflict == nil || conflict.OwnerSession != "sess_b" {
+		t.Fatalf("expected sess_b lock untouched, got conflict=%+v err=%v", conflict, err)
+	}
+
+	// 5. Unpinned MCP server establishes identity on first call and rejects switching mid-connection.
+	srvUnpinned := NewServer(client, SessionDefaults{Harness: "agy"})
+	pipeU := startMCPPipe(t, srvUnpinned)
+
+	firstResp := pipeU.call(1, "tools/call", map[string]any{
+		"name":      "mobius_whoami",
+		"arguments": map[string]any{"session_id": "sess_u1"},
+	})
+	if isErr, _ := firstResp["result"].(map[string]any)["isError"].(bool); isErr {
+		t.Fatalf("expected first unpinned call to succeed and pin session, got %+v", firstResp)
+	}
+
+	switchResp := pipeU.call(2, "tools/call", map[string]any{
+		"name":      "mobius_inbox",
+		"arguments": map[string]any{"session_id": "sess_b"},
+	})
+	if isErr, _ := switchResp["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected isError=true when switching session mid-connection, got %+v", switchResp)
+	}
+}

@@ -2,12 +2,15 @@ package ipc
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,9 +26,12 @@ import (
 )
 
 const (
-	maxBodyBytes      = 4 << 20
-	defaultLockTTLSec = 600
-	maxLockTTLSec     = 86400
+	maxBodyBytes            = 4 << 20
+	defaultLockTTLSec       = 600
+	maxLockTTLSec           = 86400
+	defaultSessionActiveTTL = 5 * time.Minute
+
+	HeaderMobiusSession = "X-Mobius-Session"
 )
 
 type Server struct {
@@ -34,6 +40,7 @@ type Server struct {
 	httpAddr   string
 
 	mu          sync.Mutex
+	apiToken    string
 	started     bool
 	unixLn      net.Listener
 	httpLn      net.Listener
@@ -45,11 +52,28 @@ type Server struct {
 }
 
 func NewServer(eng *engine.Engine, socketPath, httpAddr string) *Server {
+	var token string
+	if eng != nil {
+		token = strings.TrimSpace(eng.Config().Daemon.APIToken)
+	}
 	return &Server{
 		engine:     eng,
 		socketPath: socketPath,
 		httpAddr:   httpAddr,
+		apiToken:   token,
 	}
+}
+
+func (s *Server) SetAPIToken(token string) {
+	s.mu.Lock()
+	s.apiToken = strings.TrimSpace(token)
+	s.mu.Unlock()
+}
+
+func (s *Server) apiTokenValue() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.apiToken
 }
 
 func (s *Server) Start(ctx context.Context) error {
@@ -193,17 +217,75 @@ func (s *Server) internalMux() http.Handler {
 func (s *Server) publicMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("POST /v1/signals", s.handlePostSignal)
-	mux.HandleFunc("GET /v1/signals", s.handleListSignals)
-	mux.HandleFunc("GET /v1/events", s.handleListEvents)
-	mux.HandleFunc("GET /v1/stream", s.handleStream)
-	mux.HandleFunc("GET /v1/gates", s.handleListGates)
-	mux.HandleFunc("POST /v1/gates/{id}/decide", s.handleDecideGate)
-	mux.HandleFunc("GET /v1/plate", s.handleGetPlate)
-	mux.HandleFunc("GET /v1/deliveries", s.handleListDeliveries)
-	mux.HandleFunc("GET /v1/tasks", s.handleListTasks)
-	mux.HandleFunc("GET /v1/work_items", s.handleListWorkItems)
+
+	v1 := http.NewServeMux()
+	v1.HandleFunc("POST /v1/signals", s.handlePostSignal)
+	v1.HandleFunc("GET /v1/signals", s.handleListSignals)
+	v1.HandleFunc("GET /v1/events", s.handleListEvents)
+	v1.HandleFunc("GET /v1/stream", s.handleStream)
+	v1.HandleFunc("GET /v1/gates", s.handleListGates)
+	v1.HandleFunc("POST /v1/gates/{id}/decide", s.handleDecideGate)
+	v1.HandleFunc("GET /v1/plate", s.handleGetPlate)
+	v1.HandleFunc("GET /v1/deliveries", s.handleListDeliveries)
+	v1.HandleFunc("GET /v1/tasks", s.handleListTasks)
+	v1.HandleFunc("GET /v1/work_items", s.handleListWorkItems)
+
+	mux.Handle("/v1/", s.publicMiddleware(v1))
 	return mux
+}
+
+func (s *Server) publicMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+				writeError(w, http.StatusForbidden, errors.New("cross-origin request forbidden"))
+				return
+			}
+		}
+
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+			ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+			mediaType, _, err := mime.ParseMediaType(ct)
+			if err != nil || !strings.EqualFold(mediaType, "application/json") {
+				writeError(w, http.StatusUnsupportedMediaType, errors.New("Content-Type must be application/json"))
+				return
+			}
+		}
+
+		if token := s.apiTokenValue(); token != "" {
+			if !hasValidBearerToken(r.Header.Get("Authorization"), token) {
+				writeError(w, http.StatusUnauthorized, errors.New("missing or invalid bearer token"))
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func hasValidBearerToken(authHeader, expectedToken string) bool {
+	if expectedToken == "" {
+		return true
+	}
+	const prefix = "Bearer "
+	if len(authHeader) <= len(prefix) || !strings.EqualFold(authHeader[:len(prefix)], prefix) {
+		return false
+	}
+	provided := authHeader[len(prefix):]
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) == 1
+}
+
+func enforceHeaderSession(r *http.Request, reqSessionID string) error {
+	hdr := strings.TrimSpace(r.Header.Get(HeaderMobiusSession))
+	if hdr == "" {
+		return nil
+	}
+	if strings.TrimSpace(reqSessionID) != hdr {
+		return errors.New("session_id does not match X-Mobius-Session header")
+	}
+	return nil
 }
 
 // --- Internal Unix Socket Handlers ---
@@ -230,6 +312,10 @@ func (s *Server) handleMCPWhoami(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.SessionID) == "" {
 		writeError(w, http.StatusBadRequest, errors.New("session_id is required"))
+		return
+	}
+	if err := enforceHeaderSession(r, req.SessionID); err != nil {
+		writeError(w, http.StatusForbidden, err)
 		return
 	}
 
@@ -287,12 +373,35 @@ func (s *Server) handleMCPBindTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("session_id and task_id are required"))
 		return
 	}
+	if err := enforceHeaderSession(r, req.SessionID); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
 
 	st := s.engine.Store()
 	task, err := st.GetTask(r.Context(), req.TaskID)
 	if err != nil {
 		writeError(w, statusForError(err), err)
 		return
+	}
+
+	if task.SessionID != "" && task.SessionID != req.SessionID {
+		now := time.Now().UTC()
+		existingSess, sessErr := st.GetSession(r.Context(), task.SessionID)
+		if sessErr == nil {
+			if now.Sub(existingSess.LastSeenAt) < defaultSessionActiveTTL {
+				writeError(w, http.StatusConflict, fmt.Errorf("task already bound to active session %q", task.SessionID))
+				return
+			}
+		} else if errors.Is(sessErr, store.ErrNotFound) {
+			if (task.Status == domain.TaskAssigned || task.Status == domain.TaskInProgress) && now.Sub(task.UpdatedAt) < defaultSessionActiveTTL {
+				writeError(w, http.StatusConflict, fmt.Errorf("task already bound to active session %q", task.SessionID))
+				return
+			}
+		} else {
+			writeError(w, http.StatusInternalServerError, sessErr)
+			return
+		}
 	}
 
 	sess, err := st.GetSession(r.Context(), req.SessionID)
@@ -365,6 +474,10 @@ func (s *Server) handleMCPSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if err := enforceHeaderSession(r, req.FromActor); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
 	msg, err := s.engine.SendMessage(r.Context(), req.ToSession, req.FromActor, req.Urgency, req.Body)
 	if err != nil {
 		writeError(w, statusForError(err), err)
@@ -381,6 +494,10 @@ func (s *Server) handleMCPInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.SessionID) == "" {
 		writeError(w, http.StatusBadRequest, errors.New("session_id is required"))
+		return
+	}
+	if err := enforceHeaderSession(r, req.SessionID); err != nil {
+		writeError(w, http.StatusForbidden, err)
 		return
 	}
 
@@ -443,6 +560,10 @@ func (s *Server) handleMCPLock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("session_id and non-empty paths are required"))
 		return
 	}
+	if err := enforceHeaderSession(r, req.SessionID); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
 
 	ttlSec := req.TTLSeconds
 	if ttlSec <= 0 {
@@ -500,6 +621,10 @@ func (s *Server) handleMCPUnlock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("session_id is required"))
 		return
 	}
+	if err := enforceHeaderSession(r, req.SessionID); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
 
 	st := s.engine.Store()
 	repoRoot := strings.TrimSpace(req.RepoRoot)
@@ -526,6 +651,10 @@ func (s *Server) handleMCPReportDelivery(w http.ResponseWriter, r *http.Request)
 	var req ReportDeliveryRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := enforceHeaderSession(r, req.SessionID); err != nil {
+		writeError(w, http.StatusForbidden, err)
 		return
 	}
 
@@ -699,9 +828,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}

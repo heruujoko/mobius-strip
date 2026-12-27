@@ -21,6 +21,7 @@ type DaemonConfig struct {
 	SocketPath      string `toml:"socket_path"`
 	HTTPAddr        string `toml:"http_addr"`
 	DBPath          string `toml:"db_path"`
+	APIToken        string `toml:"api_token"`
 	HookTimeoutMs   int    `toml:"hook_timeout_ms"`
 	DebounceSeconds int    `toml:"debounce_seconds"`
 	MaxWakesPerHour int    `toml:"max_wakes_per_hour"`

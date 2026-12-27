@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/heruujoko/mobius-strip/internal/arsenal"
@@ -23,6 +25,10 @@ const defaultClientTimeout = 50 * time.Millisecond
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+
+	mu        sync.RWMutex
+	apiToken  string
+	sessionID string
 }
 
 func NewUnixClient(socketPath string, timeout time.Duration) *Client {
@@ -61,6 +67,31 @@ func NewHTTPClient(baseURL string, timeout time.Duration) *Client {
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
+		apiToken: strings.TrimSpace(os.Getenv("MOBIUS_API_TOKEN")),
+	}
+}
+
+func (c *Client) SetAPIToken(token string) {
+	c.mu.Lock()
+	c.apiToken = strings.TrimSpace(token)
+	c.mu.Unlock()
+}
+
+func (c *Client) SetSessionID(sessionID string) {
+	c.mu.Lock()
+	c.sessionID = strings.TrimSpace(sessionID)
+	c.mu.Unlock()
+}
+
+func (c *Client) WithSessionID(sessionID string) *Client {
+	c.mu.RLock()
+	token := c.apiToken
+	c.mu.RUnlock()
+	return &Client{
+		baseURL:    c.baseURL,
+		httpClient: c.httpClient,
+		apiToken:   token,
+		sessionID:  strings.TrimSpace(sessionID),
 	}
 }
 
@@ -225,6 +256,16 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respD
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	c.mu.RLock()
+	apiToken := c.apiToken
+	sessionID := c.sessionID
+	c.mu.RUnlock()
+	if apiToken != "" {
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+	}
+	if sessionID != "" {
+		req.Header.Set(HeaderMobiusSession, sessionID)
 	}
 
 	resp, err := c.httpClient.Do(req)

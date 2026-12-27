@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/heruujoko/mobius-strip/internal/domain"
 	"github.com/heruujoko/mobius-strip/internal/ipc"
@@ -55,15 +56,48 @@ func DefaultsFromEnv() SessionDefaults {
 }
 
 type Server struct {
+	mu       sync.Mutex
 	client   *ipc.Client
 	defaults SessionDefaults
 }
 
 func NewServer(client *ipc.Client, defaults SessionDefaults) *Server {
+	defaults.SessionID = strings.TrimSpace(defaults.SessionID)
+	c := client
+	if c != nil && defaults.SessionID != "" {
+		c = c.WithSessionID(defaults.SessionID)
+	}
 	return &Server{
-		client:   client,
+		client:   c,
 		defaults: defaults,
 	}
+}
+
+func (s *Server) resolvePinnedSession(argSessionID string) (string, *ipc.Client, error) {
+	arg := strings.TrimSpace(argSessionID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.defaults.SessionID != "" {
+		if arg != "" && arg != s.defaults.SessionID {
+			return "", nil, errors.New("session_id mismatch: cannot act as another session")
+		}
+		return s.defaults.SessionID, s.client, nil
+	}
+	if arg == "" {
+		return "", nil, errors.New("session_id is required")
+	}
+	s.defaults.SessionID = arg
+	if s.client != nil {
+		s.client = s.client.WithSessionID(arg)
+	}
+	return arg, s.client, nil
+}
+
+func (s *Server) ipcClient() *ipc.Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.client
 }
 
 type rpcRequest struct {
@@ -280,7 +314,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "mobius_inner_intent":
 		res, err = s.toolIntent(ctx, domain.LoopInner, rawArgs)
 	case "mobius_plate_snapshot":
-		res, err = s.client.MCPPlate(ctx)
+		res, err = s.ipcClient().MCPPlate(ctx)
 	default:
 		return errorToolResult(fmt.Errorf("unknown tool %q", name))
 	}
@@ -311,8 +345,12 @@ func (s *Server) toolWhoami(ctx context.Context, rawArgs json.RawMessage) (any, 
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
+	sessID, client, err := s.resolvePinnedSession(args.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	req := ipc.WhoamiRequest{
-		SessionID: firstNonEmpty(args.SessionID, s.defaults.SessionID),
+		SessionID: sessID,
 		Harness:   firstNonEmpty(args.Harness, s.defaults.Harness),
 		Mode:      args.Mode,
 		Role:      args.Role,
@@ -327,7 +365,7 @@ func (s *Server) toolWhoami(ctx context.Context, rawArgs json.RawMessage) (any, 
 	if req.Role == "" {
 		req.Role = s.defaults.Role
 	}
-	return s.client.Whoami(ctx, req)
+	return client.Whoami(ctx, req)
 }
 
 func (s *Server) toolBindTask(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -342,8 +380,12 @@ func (s *Server) toolBindTask(ctx context.Context, rawArgs json.RawMessage) (any
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
+	sessID, client, err := s.resolvePinnedSession(args.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	req := ipc.BindTaskRequest{
-		SessionID: firstNonEmpty(args.SessionID, s.defaults.SessionID),
+		SessionID: sessID,
 		TaskID:    firstNonEmpty(args.TaskID, s.defaults.TaskID),
 		Harness:   firstNonEmpty(args.Harness, s.defaults.Harness),
 		Mode:      s.defaults.Mode,
@@ -352,7 +394,7 @@ func (s *Server) toolBindTask(ctx context.Context, rawArgs json.RawMessage) (any
 		RepoRoot:  firstNonEmpty(args.RepoRoot, s.defaults.RepoRoot),
 		Branch:    firstNonEmpty(args.Branch, s.defaults.Branch),
 	}
-	return s.client.BindTask(ctx, req)
+	return client.BindTask(ctx, req)
 }
 
 func (s *Server) toolSend(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -366,13 +408,17 @@ func (s *Server) toolSend(ctx context.Context, rawArgs json.RawMessage) (any, er
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
+	fromActor, client, err := s.resolvePinnedSession(args.FromActor)
+	if err != nil {
+		return nil, err
+	}
 	req := ipc.SendMessageRequest{
 		ToSession: firstNonEmpty(args.To, args.ToSession),
-		FromActor: firstNonEmpty(args.FromActor, s.defaults.SessionID, "mcp_agent"),
+		FromActor: fromActor,
 		Urgency:   args.Urgency,
 		Body:      args.Body,
 	}
-	return s.client.SendMessage(ctx, req)
+	return client.SendMessage(ctx, req)
 }
 
 func (s *Server) toolInbox(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -384,12 +430,16 @@ func (s *Server) toolInbox(ctx context.Context, rawArgs json.RawMessage) (any, e
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
+	sessID, client, err := s.resolvePinnedSession(args.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	req := ipc.InboxRequest{
-		SessionID:    firstNonEmpty(args.SessionID, s.defaults.SessionID),
+		SessionID:    sessID,
 		IncludeAcked: args.IncludeAcked,
 		Ack:          args.Ack,
 	}
-	return s.client.Inbox(ctx, req)
+	return client.Inbox(ctx, req)
 }
 
 func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -415,7 +465,7 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) (any, 
 		TicketRef: args.TicketRef,
 		Summary:   args.Summary,
 	}
-	return s.client.UpdateTaskStatus(ctx, req)
+	return s.ipcClient().UpdateTaskStatus(ctx, req)
 }
 
 func (s *Server) toolLock(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -430,18 +480,22 @@ func (s *Server) toolLock(ctx context.Context, rawArgs json.RawMessage) (any, er
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
+	sessID, client, err := s.resolvePinnedSession(args.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	ttl := args.TTLSeconds
 	if ttl <= 0 {
 		ttl = args.TTL
 	}
 	req := ipc.LockRequest{
-		SessionID:  firstNonEmpty(args.SessionID, s.defaults.SessionID),
+		SessionID:  sessID,
 		TaskID:     firstNonEmpty(args.TaskID, s.defaults.TaskID),
 		RepoRoot:   firstNonEmpty(args.RepoRoot, s.defaults.RepoRoot),
 		Paths:      args.Paths,
 		TTLSeconds: ttl,
 	}
-	return s.client.AcquireLocks(ctx, req)
+	return client.AcquireLocks(ctx, req)
 }
 
 func (s *Server) toolUnlock(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -453,12 +507,16 @@ func (s *Server) toolUnlock(ctx context.Context, rawArgs json.RawMessage) (any, 
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
+	sessID, client, err := s.resolvePinnedSession(args.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	req := ipc.UnlockRequest{
-		SessionID: firstNonEmpty(args.SessionID, s.defaults.SessionID),
+		SessionID: sessID,
 		RepoRoot:  firstNonEmpty(args.RepoRoot, s.defaults.RepoRoot),
 		Paths:     args.Paths,
 	}
-	return s.client.ReleaseLocks(ctx, req)
+	return client.ReleaseLocks(ctx, req)
 }
 
 func (s *Server) toolReportDelivery(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -473,15 +531,19 @@ func (s *Server) toolReportDelivery(ctx context.Context, rawArgs json.RawMessage
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
+	sessID, client, err := s.resolvePinnedSession(args.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	req := ipc.ReportDeliveryRequest{
-		SessionID:  firstNonEmpty(args.SessionID, s.defaults.SessionID),
+		SessionID:  sessID,
 		WorkItemID: args.WorkItemID,
 		TaskID:     firstNonEmpty(args.TaskID, s.defaults.TaskID),
 		PRURL:      args.PRURL,
 		TicketRef:  args.TicketRef,
 		Summary:    args.Summary,
 	}
-	return s.client.ReportDelivery(ctx, req)
+	return client.ReportDelivery(ctx, req)
 }
 
 func (s *Server) toolIntent(ctx context.Context, loop domain.LoopKind, rawArgs json.RawMessage) (any, error) {
@@ -505,15 +567,19 @@ func (s *Server) toolIntent(ctx context.Context, loop domain.LoopKind, rawArgs j
 	if loop == domain.LoopOuter {
 		defaultActor = "outer_mgr"
 	}
+	s.mu.Lock()
+	pinnedSess := s.defaults.SessionID
+	client := s.client
+	s.mu.Unlock()
 	intent := domain.Intent{
 		ID:             args.ID,
 		IdempotencyKey: args.IdempotencyKey,
 		Loop:           loop,
 		Kind:           kind,
-		ActorID:        firstNonEmpty(args.ActorID, s.defaults.SessionID, defaultActor),
+		ActorID:        firstNonEmpty(args.ActorID, pinnedSess, defaultActor),
 		Payload:        args.Payload,
 	}
-	return s.client.ApplyIntent(ctx, intent)
+	return client.ApplyIntent(ctx, intent)
 }
 
 func isAllowedIntentForLoop(loop domain.LoopKind, kind string) bool {
