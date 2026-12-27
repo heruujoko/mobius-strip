@@ -170,6 +170,8 @@ func runDaemon(args []string) int {
 		return 1
 	}
 
+	eng.StartApprovalWatchdog(ctx, 1*time.Minute)
+
 	var sched *engine.LoopScheduler
 	if *enableManagers {
 		cwd, _ := os.Getwd()
@@ -503,10 +505,49 @@ func runWatch(args []string) int {
 
 // --- gate ---
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed != "" {
+		*s = append(*s, trimmed)
+	}
+	return nil
+}
+
+type optionalIntFlag struct {
+	set bool
+	val int
+}
+
+func (f *optionalIntFlag) String() string {
+	if !f.set {
+		return ""
+	}
+	return strconv.Itoa(f.val)
+}
+
+func (f *optionalIntFlag) Set(s string) error {
+	v, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return err
+	}
+	f.val = v
+	f.set = true
+	return nil
+}
+
 func runGate(args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stderr, `Usage:
-  mobius gate list [--http http://127.0.0.1:7744]
+  mobius gate inbox   [--http http://127.0.0.1:7744]
+  mobius gate respond <approval_id> --decision <approve|defer|reject|request_info> [--http ...] [--note ...] [--question ...] [--constraint ...] [--priority N] [--actor ...]
+  mobius gate watch   [--http http://127.0.0.1:7744] [--since 0]
+  mobius gate list    [--http http://127.0.0.1:7744]
   mobius gate approve <candidate_id> [--http ...] [--note ...] [--actor ...]
   mobius gate defer   <candidate_id> [--http ...] [--note ...] [--actor ...]
   mobius gate reject  <candidate_id> [--http ...] [--note ...] [--actor ...]`)
@@ -518,9 +559,14 @@ func runGate(args []string) int {
 
 	sub := args[0]
 	rest := reorderFlagsFirst(args[1:], map[string]bool{
-		"http":  true,
-		"note":  true,
-		"actor": true,
+		"http":       true,
+		"note":       true,
+		"actor":      true,
+		"decision":   true,
+		"question":   true,
+		"constraint": true,
+		"priority":   true,
+		"since":      true,
 	})
 
 	fs := flag.NewFlagSet("gate "+sub, flag.ContinueOnError)
@@ -528,6 +574,13 @@ func runGate(args []string) int {
 	httpURL := fs.String("http", defaultHTTPURL, "mobiusd HTTP base URL")
 	note := fs.String("note", "", "Decision rationale note")
 	actor := fs.String("actor", "operator", "Actor ID recording the gate decision")
+	decision := fs.String("decision", "", "Decision for respond: approve, defer, reject, or request_info")
+	question := fs.String("question", "", "Question for Outer Manager when decision=request_info")
+	since := fs.Int64("since", 0, "Replay bus.gate events strictly after this sequence number (for watch)")
+	var constraints stringSliceFlag
+	fs.Var(&constraints, "constraint", "Approval constraint forwarded to Inner Manager (repeatable)")
+	var priorityOverride optionalIntFlag
+	fs.Var(&priorityOverride, "priority", "Override WorkItem priority when decision=approve")
 
 	if err := fs.Parse(rest); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -536,11 +589,103 @@ func runGate(args []string) int {
 		return 2
 	}
 
+	if sub == "watch" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+
+		adapter := mockkit.NewAdapter(*httpURL)
+		gateCh, errCh := adapter.SubscribeGatePrompts(ctx, *since)
+		for {
+			select {
+			case err, ok := <-errCh:
+				if ok && err != nil {
+					fmt.Fprintf(os.Stderr, "mobius gate watch: %v\n", err)
+					return 1
+				}
+				return 0
+			case ev, ok := <-gateCh:
+				if !ok {
+					return 0
+				}
+				raw, err := json.Marshal(ev)
+				if err != nil {
+					continue
+				}
+				fmt.Println(string(raw))
+			case <-ctx.Done():
+				return 0
+			}
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client := ipc.NewHTTPClient(*httpURL, 10*time.Second)
 
 	switch sub {
+	case "inbox":
+		approvals, err := client.ListApprovals(ctx, string(domain.ApprovalPending))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mobius gate inbox: %v\n", err)
+			return 1
+		}
+		if len(approvals) == 0 {
+			fmt.Println("No pending approvals in inbox.")
+			return 0
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "APPROVAL_ID\tCANDIDATE_ID\tRISK_FLAGS\tRECOMMENDED\tEVIDENCE\tEXPIRES_AT\tWHY_HUMAN_NEEDED")
+		for _, a := range approvals {
+			flags := "-"
+			if len(a.RiskFlags) > 0 {
+				flags = strings.Join(a.RiskFlags, ",")
+			}
+			rec := a.RecommendedAction
+			if rec == "" {
+				rec = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+				a.ID,
+				a.CandidateID,
+				flags,
+				rec,
+				len(a.Evidence),
+				a.ExpiresAt.UTC().Format(time.RFC3339),
+				a.WhyHumanNeeded,
+			)
+		}
+		_ = tw.Flush()
+		return 0
+
+	case "respond":
+		if fs.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "mobius gate respond: missing <approval_id>")
+			return 2
+		}
+		if strings.TrimSpace(*decision) == "" {
+			fmt.Fprintln(os.Stderr, "mobius gate respond: --decision is required (approve|defer|reject|request_info)")
+			return 2
+		}
+		approvalID := fs.Arg(0)
+		req := ipc.ApprovalRespondRequest{
+			Decision:    *decision,
+			ActorID:     *actor,
+			Note:        *note,
+			Question:    *question,
+			Constraints: []string(constraints),
+		}
+		if priorityOverride.set {
+			v := priorityOverride.val
+			req.PriorityOverride = &v
+		}
+		resp, err := client.RespondApproval(ctx, approvalID, req)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mobius gate respond: %v\n", err)
+			return 1
+		}
+		printJSON(resp)
+		return 0
+
 	case "list":
 		cands, err := client.ListGates(ctx)
 		if err != nil {
