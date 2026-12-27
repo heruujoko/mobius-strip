@@ -31,6 +31,7 @@ import (
 	"github.com/heruujoko/mobius-strip/internal/manager"
 	"github.com/heruujoko/mobius-strip/internal/mcp"
 	"github.com/heruujoko/mobius-strip/internal/mockkit"
+	"github.com/heruujoko/mobius-strip/internal/setup"
 	"github.com/heruujoko/mobius-strip/internal/store"
 )
 
@@ -50,6 +51,10 @@ func run(args []string) int {
 	case "-h", "--help", "help":
 		printRootUsage(os.Stdout)
 		return 0
+	case "init":
+		return runInit(args[1:])
+	case "doctor":
+		return runDoctor(args[1:])
 	case "daemon":
 		return runDaemon(args[1:])
 	case "hook":
@@ -82,6 +87,8 @@ Usage:
   mobius <command> [flags]
 
 Commands:
+  init     Guided global setup (~/.mobius/), plugin extraction, and opt-in harness wiring
+  doctor   Read-only diagnostics, zero-token smoke checks, and optional --live-llm probe
   daemon   Start the local mobiusd daemon (Unix socket + HTTP/WS API + optional managers)
   hook     Execute the fast PreToolUse / PostToolUse hook shim for Claude Code or agy
   mcp      Run the stdio JSON-RPC 2.0 MCP server bridging agents to mobiusd
@@ -93,6 +100,85 @@ Commands:
   mock     Run built-in multi-source mock scenarios via the reference Outer Adapter kit
 
 Run "mobius <command> --help" for command-specific flags.`)
+}
+
+// --- init & doctor ---
+
+func runInit(args []string) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	yes := fs.Bool("yes", false, "Accept defaults non-interactively")
+	dryRun := fs.Bool("dry-run", false, "Preview config and wiring changes without mutating disk")
+	force := fs.Bool("force", false, "Overwrite existing ~/.mobius/mobius.toml (creates timestamped backup)")
+	wireHarnesses := fs.String("wire-harnesses", "", "Harness wiring mode: auto, ask, or none (default: auto with --yes, else ask)")
+	uninstallHooks := fs.Bool("uninstall-hooks", false, "Remove Mobius hooks/MCP from Claude and agy while preserving mobius.toml")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	homeDir, _ := os.UserHomeDir()
+	execPath, _ := os.Executable()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	opts := setup.InitOptions{
+		HomeDir:        homeDir,
+		MobiusExecPath: execPath,
+		Yes:            *yes,
+		DryRun:         *dryRun,
+		Force:          *force,
+		UninstallHooks: *uninstallHooks,
+		WireHarnesses:  *wireHarnesses,
+	}
+	if err := setup.RunInit(ctx, opts, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "mobius init: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	cfgPath := fs.String("config", "", "Path to mobius.toml (default: ~/.mobius/mobius.toml)")
+	smoke := fs.Bool("smoke", true, "Run ephemeral zero-token real round-trip smoke checks")
+	liveLLM := fs.Bool("live-llm", false, "Run opt-in 20s headless CLI auth probes against configured harnesses")
+	jsonOut := fs.Bool("json", false, "Output report as JSON")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	homeDir, _ := os.UserHomeDir()
+	execPath, _ := os.Executable()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	rep := setup.RunDoctor(ctx, setup.DoctorOptions{
+		HomeDir:        homeDir,
+		ConfigPath:     strings.TrimSpace(*cfgPath),
+		MobiusExecPath: execPath,
+		Smoke:          *smoke,
+		LiveLLM:        *liveLLM,
+	})
+	if *jsonOut {
+		printJSON(rep)
+	} else {
+		setup.FormatDoctorReport(rep, os.Stdout)
+	}
+	if !rep.OK {
+		return 1
+	}
+	return 0
 }
 
 // --- daemon ---
@@ -125,7 +211,17 @@ func runDaemon(args []string) int {
 			return 1
 		}
 	} else {
-		cfg = config.Default()
+		defaultCfgPath := expandHomePath("~/.mobius/mobius.toml")
+		if _, statErr := os.Stat(defaultCfgPath); statErr == nil {
+			cfg, err = config.LoadFile(defaultCfgPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "mobius daemon: load config %s: %v\n", defaultCfgPath, err)
+				return 1
+			}
+			fmt.Fprintf(os.Stderr, "mobius daemon: loaded config from %s\n", defaultCfgPath)
+		} else {
+			cfg = config.Default()
+		}
 	}
 
 	if strings.TrimSpace(*socketPath) != "" {

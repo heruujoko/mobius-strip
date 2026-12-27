@@ -33,17 +33,29 @@ Key guarantees:
 
 ## Quickstart
 
-Build the single static `mobius` binary:
+Build the single static `mobius` binary (or install it onto your `PATH`):
 
 ```bash
 go build -o ./bin/mobius ./cmd/mobius
 ```
 
-Create a local config from the validated template and start `mobiusd`:
+Run the guided global setup wizard to create `~/.mobius/mobius.toml`, materialize the embedded harness plugin bundle, opt into Claude Code / `agy` wiring (with timestamped `.bak.<ts>` backups), and run the zero-token smoke checks:
 
 ```bash
-cp mobius.example.toml mobius.toml
-./bin/mobius daemon --config mobius.toml
+./bin/mobius init
+./bin/mobius doctor              # add --live-llm for opt-in CLI auth probes
+```
+
+Start `mobiusd` (auto-loads `~/.mobius/mobius.toml` when `--config` is omitted):
+
+```bash
+./bin/mobius daemon --enable-managers
+```
+
+To remove only Mobius-owned hooks and MCP registrations later while keeping `~/.mobius/mobius.toml`:
+
+```bash
+./bin/mobius init --uninstall-hooks
 ```
 
 In a second terminal, push a synthetic multi-source scenario and inspect the plate:
@@ -78,7 +90,9 @@ Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-
 
 | Command | Purpose |
 |---|---|
-| `mobius daemon` | Start local Unix socket + HTTP/WS server (`--enable-managers` wires Outer & Inner Loop Managers) |
+| `mobius init` | Guided global setup (`--yes`, `--dry-run`, `--force`, `--wire-harnesses=auto\|ask\|none`, `--uninstall-hooks`) |
+| `mobius doctor` | Read-only diagnostics + `<1s` zero-token smoke checks (`--smoke=true\|false`, `--live-llm`, `--json`) |
+| `mobius daemon` | Start local Unix socket + HTTP/WS server (auto-loads `~/.mobius/mobius.toml`; `--enable-managers` wires Outer & Inner Loop Managers) |
 | `mobius hook` | Fast `PreToolUse`/`PostToolUse` shim (`--harness claude\|agy --event pre\|post`) |
 | `mobius mcp` | Stdio JSON-RPC 2.0 MCP server for worker & manager tools |
 | `mobius status` | Print daemon health, awaiting gates, work items, tasks, and deliveries |
