@@ -381,6 +381,11 @@ func classifyTriggerEvent(ev domain.Event) (domain.LoopKind, string, bool, bool)
 			return domain.LoopOuter, "delivery.out", false, true
 		}
 
+	case "bus.gate":
+		if ev.Type == "gate.info_requested" {
+			return domain.LoopOuter, "gate.info_requested", true, true
+		}
+
 	case "inner.work_item":
 		if ev.Type == "work_item.promoted" {
 			return domain.LoopInner, "work_item.promoted", false, true

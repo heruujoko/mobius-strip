@@ -225,6 +225,9 @@ func (s *Server) publicMux() http.Handler {
 	v1.HandleFunc("GET /v1/stream", s.handleStream)
 	v1.HandleFunc("GET /v1/gates", s.handleListGates)
 	v1.HandleFunc("POST /v1/gates/{id}/decide", s.handleDecideGate)
+	v1.HandleFunc("GET /v1/approvals", s.handleListApprovals)
+	v1.HandleFunc("GET /v1/approvals/{id}", s.handleGetApproval)
+	v1.HandleFunc("POST /v1/approvals/{id}/respond", s.handleRespondApproval)
 	v1.HandleFunc("GET /v1/plate", s.handleGetPlate)
 	v1.HandleFunc("GET /v1/deliveries", s.handleListDeliveries)
 	v1.HandleFunc("GET /v1/tasks", s.handleListTasks)
@@ -913,6 +916,63 @@ func (s *Server) handleDecideGate(w http.ResponseWriter, r *http.Request) {
 		CandidateID: candID,
 		Decision:    req.Decision,
 		WorkItem:    wi,
+	})
+}
+
+func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	approvals, err := s.engine.Store().ListApprovals(r.Context(), statusFilter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if approvals == nil {
+		approvals = []domain.ApprovalRequest{}
+	}
+	writeJSON(w, http.StatusOK, approvals)
+}
+
+func (s *Server) handleGetApproval(w http.ResponseWriter, r *http.Request) {
+	approvalID := strings.TrimSpace(r.PathValue("id"))
+	if approvalID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("approval id is required"))
+		return
+	}
+	appr, err := s.engine.Store().GetApproval(r.Context(), approvalID)
+	if err != nil {
+		writeError(w, statusForError(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, appr)
+}
+
+func (s *Server) handleRespondApproval(w http.ResponseWriter, r *http.Request) {
+	approvalID := strings.TrimSpace(r.PathValue("id"))
+	if approvalID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("approval id is required"))
+		return
+	}
+	var req ApprovalRespondRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.engine.RespondApproval(r.Context(), approvalID, engine.ApprovalResponseInput{
+		Decision:         req.Decision,
+		ActorID:          req.ActorID,
+		Note:             req.Note,
+		Question:         req.Question,
+		Constraints:      req.Constraints,
+		PriorityOverride: req.PriorityOverride,
+	})
+	if err != nil {
+		writeError(w, statusForError(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ApprovalRespondResponse{
+		Approval:  res.Approval,
+		Candidate: res.Candidate,
+		WorkItem:  res.WorkItem,
 	})
 }
 

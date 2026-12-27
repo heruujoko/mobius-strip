@@ -64,6 +64,10 @@ func (p *PolicyEvaluator) WithTrustedSources(sources []string) *PolicyEvaluator 
 	return p
 }
 
+func (p *PolicyEvaluator) HasTrustedSources() bool {
+	return p != nil && len(p.trustedSources) > 0
+}
+
 func (p *PolicyEvaluator) EvaluatePromotion(c domain.Candidate, signals []domain.SignalIn) (GateDecision, string) {
 	ev := p.EvaluatePromotionDetailed(c, signals)
 	return ev.Decision, ev.Reason

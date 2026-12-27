@@ -471,3 +471,79 @@ func TestMCP_PinnedSessionCannotSpoofAnotherSession(t *testing.T) {
 		t.Fatalf("expected isError=true when switching session mid-connection, got %+v", switchResp)
 	}
 }
+
+func TestMCP_OuterTriageIntentsAllowed(t *testing.T) {
+	if !isAllowedIntentForLoop(domain.LoopOuter, "attach_signal_to_candidate") {
+		t.Fatal("expected attach_signal_to_candidate allowed for outer loop")
+	}
+	if !isAllowedIntentForLoop(domain.LoopOuter, "request_clarification") {
+		t.Fatal("expected request_clarification allowed for outer loop")
+	}
+	if isAllowedIntentForLoop(domain.LoopInner, "attach_signal_to_candidate") {
+		t.Fatal("expected attach_signal_to_candidate disallowed for inner loop")
+	}
+	if isAllowedIntentForLoop(domain.LoopInner, "request_clarification") {
+		t.Fatal("expected request_clarification disallowed for inner loop")
+	}
+
+	eng, client := setupMCPDaemon(t)
+	ctx := context.Background()
+
+	sig, _, err := eng.IngestSignal(ctx, domain.SignalIn{
+		IdempotencyKey: "mcp-clar-1",
+		Source:         "slack",
+		SourceRef:      "C1/clar",
+		Kind:           domain.SignalKindQuestion,
+		Summary:        "Something looks broken after deploy",
+	})
+	if err != nil {
+		t.Fatalf("IngestSignal failed: %v", err)
+	}
+
+	srv := NewServer(client, SessionDefaults{SessionID: "outer_1", Harness: "claude", Role: domain.SessionRoleOuterMgr})
+	pipe := startMCPPipe(t, srv)
+
+	resp := pipe.call(1, "tools/call", map[string]any{
+		"name": "mobius_outer_intent",
+		"arguments": map[string]any{
+			"idempotency_key": "outer:clar:1",
+			"kind":            "request_clarification",
+			"payload": map[string]any{
+				"signal_id": sig.ID,
+				"question":  "Which endpoint returned an error?",
+			},
+		},
+	})
+	res := resp["result"].(map[string]any)
+	if isErr, _ := res["isError"].(bool); isErr {
+		t.Fatalf("expected request_clarification MCP intent to succeed, got %+v", res)
+	}
+
+	// Verify schema enum includes the new outer intents.
+	listResp := pipe.call(2, "tools/list", nil)
+	tools := listResp["result"].(map[string]any)["tools"].([]any)
+	foundEnum := false
+	for _, raw := range tools {
+		tool := raw.(map[string]any)
+		if tool["name"] != "mobius_outer_intent" {
+			continue
+		}
+		enumVals := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)["kind"].(map[string]any)["enum"].([]any)
+		seenAttach, seenClar := false, false
+		for _, v := range enumVals {
+			if v == "attach_signal_to_candidate" {
+				seenAttach = true
+			}
+			if v == "request_clarification" {
+				seenClar = true
+			}
+		}
+		if !seenAttach || !seenClar {
+			t.Fatalf("expected outer intent enum to include attach_signal_to_candidate and request_clarification, got %v", enumVals)
+		}
+		foundEnum = true
+	}
+	if !foundEnum {
+		t.Fatal("mobius_outer_intent not found in tools/list")
+	}
+}

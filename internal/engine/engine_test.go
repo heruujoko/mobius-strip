@@ -379,7 +379,15 @@ func TestEngine_AllTasksMergedClosesMobiusLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("propose_candidate failed: %v", err)
 	}
-	wi := rawProp.(ProposeCandidateResult).WorkItem
+	// Untrusted slack signal fails closed at Policy Gate; approve at human gate to preserve ReplyTargets.
+	propRes := rawProp.(ProposeCandidateResult)
+	if propRes.Decision != GateAwaitHuman {
+		t.Fatalf("expected untrusted slack signal to await human gate, got %q", propRes.Decision)
+	}
+	wi, err := eng.DecideGate(ctx, propRes.Candidate.ID, "approve", "operator", "approved critical slack report")
+	if err != nil || wi == nil {
+		t.Fatalf("DecideGate(approve) failed: wi=%+v err=%v", wi, err)
+	}
 
 	// Decompose into a 2-step DAG: t_a -> t_b.
 	rawTasks, err := eng.ApplyIntent(ctx, domain.Intent{
@@ -511,7 +519,7 @@ func TestEngine_DecomposeRejectsCycle(t *testing.T) {
 
 	sig, _, _ := eng.IngestSignal(ctx, domain.SignalIn{
 		IdempotencyKey: "cyc-1",
-		Source:         "mock",
+		Source:         "pagerduty",
 		SourceRef:      "1",
 		Kind:           domain.SignalKindBug,
 		Summary:        "Cycle check",

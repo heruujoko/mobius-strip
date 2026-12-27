@@ -198,6 +198,28 @@ func (c *Client) DecideGate(ctx context.Context, candidateID string, req GateDec
 	return out, err
 }
 
+func (c *Client) ListApprovals(ctx context.Context, statusFilter string) ([]domain.ApprovalRequest, error) {
+	path := "/v1/approvals"
+	if statusFilter != "" {
+		path += "?status=" + url.QueryEscape(statusFilter)
+	}
+	var out []domain.ApprovalRequest
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) GetApproval(ctx context.Context, approvalID string) (domain.ApprovalRequest, error) {
+	var out domain.ApprovalRequest
+	err := c.doJSON(ctx, http.MethodGet, "/v1/approvals/"+url.PathEscape(approvalID), nil, &out)
+	return out, err
+}
+
+func (c *Client) RespondApproval(ctx context.Context, approvalID string, req ApprovalRespondRequest) (ApprovalRespondResponse, error) {
+	var out ApprovalRespondResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/approvals/"+url.PathEscape(approvalID)+"/respond", req, &out)
+	return out, err
+}
+
 func (c *Client) PlateSnapshot(ctx context.Context) (arsenal.PlateSnapshot, error) {
 	var out arsenal.PlateSnapshot
 	err := c.doJSON(ctx, http.MethodGet, "/v1/plate", nil, &out)
