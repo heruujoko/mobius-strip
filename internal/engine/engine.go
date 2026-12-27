@@ -54,6 +54,12 @@ type DismissSignalPayload struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+type DraftDeliveryNoticePayload struct {
+	DeliveryID string `json:"delivery_id,omitempty"`
+	WorkItemID string `json:"work_item_id,omitempty"`
+	Summary    string `json:"summary"`
+}
+
 type TaskSpec struct {
 	ID          string          `json:"id,omitempty"`
 	Title       string          `json:"title"`
@@ -249,6 +255,8 @@ func (e *Engine) ApplyIntent(ctx context.Context, intent domain.Intent) (any, er
 		return e.applyProposeCandidate(ctx, intent)
 	case "dismiss_signal":
 		return e.applyDismissSignal(ctx, intent)
+	case "draft_delivery_notice":
+		return e.applyDraftDeliveryNotice(ctx, intent)
 	case "decompose_work_item":
 		return e.applyDecomposeWorkItem(ctx, intent)
 	case "reprioritize":
@@ -415,6 +423,58 @@ func (e *Engine) applyDismissSignal(ctx context.Context, intent domain.Intent) (
 		return domain.SignalIn{}, err
 	}
 	return sig, nil
+}
+
+func (e *Engine) applyDraftDeliveryNotice(ctx context.Context, intent domain.Intent) (domain.Delivery, error) {
+	var p DraftDeliveryNoticePayload
+	if err := json.Unmarshal(intent.Payload, &p); err != nil {
+		return domain.Delivery{}, fmt.Errorf("%w: decode draft_delivery_notice payload: %v", ErrInvalidIntent, err)
+	}
+	deliveryID := strings.TrimSpace(p.DeliveryID)
+	workItemID := strings.TrimSpace(p.WorkItemID)
+	summary := strings.TrimSpace(p.Summary)
+	if summary == "" {
+		return domain.Delivery{}, fmt.Errorf("%w: summary is required", ErrInvalidInput)
+	}
+	if deliveryID == "" && workItemID == "" {
+		return domain.Delivery{}, fmt.Errorf("%w: delivery_id or work_item_id is required", ErrInvalidInput)
+	}
+
+	deliveries, err := e.store.ListDeliveries(ctx)
+	if err != nil {
+		return domain.Delivery{}, err
+	}
+
+	var matched *domain.Delivery
+	for i := range deliveries {
+		d := &deliveries[i]
+		if deliveryID != "" && d.ID == deliveryID {
+			matched = d
+			break
+		}
+		if deliveryID == "" && workItemID != "" && d.WorkItemID == workItemID {
+			matched = d
+		}
+	}
+	if matched == nil {
+		return domain.Delivery{}, store.ErrNotFound
+	}
+
+	matched.Summary = summary
+	if err := e.store.UpdateDelivery(ctx, *matched); err != nil {
+		return domain.Delivery{}, err
+	}
+	if err := e.publish(ctx, "bus.delivery", "delivery.notice_drafted", intent.ActorID, matched.ID, map[string]any{
+		"delivery_id":   matched.ID,
+		"work_item_id":  matched.WorkItemID,
+		"summary":       matched.Summary,
+		"pr_urls":       nonNilStrings(matched.PRURLs),
+		"ticket_refs":   nonNilStrings(matched.TicketRefs),
+		"reply_targets": nonNilReplyTargets(matched.ReplyTargets),
+	}); err != nil {
+		return domain.Delivery{}, err
+	}
+	return *matched, nil
 }
 
 func (e *Engine) applyDecomposeWorkItem(ctx context.Context, intent domain.Intent) ([]domain.Task, error) {
