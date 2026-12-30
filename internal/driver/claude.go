@@ -24,6 +24,7 @@ import (
 const (
 	defaultRateLimitFallback = 15 * time.Minute
 	maxCapturedOutputBytes   = 2 * 1024 * 1024
+	maxStreamLineBytes       = 8 * 1024 * 1024
 )
 
 var (
@@ -257,8 +258,14 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 		scanStream := func(rc io.Reader, capture bool) {
 			reader := bufio.NewReader(rc)
 			for {
-				line, readErr := reader.ReadString('\n')
-				line = strings.TrimSuffix(line, "\n")
+				data, oversized, readErr := readStreamLine(reader)
+				if oversized {
+					if readErr != nil {
+						break
+					}
+					continue
+				}
+				line := string(data)
 				line = strings.TrimSuffix(line, "\r")
 				if len(line) > 0 {
 					var matched bool
@@ -361,6 +368,40 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 	}()
 
 	return handle, nil
+}
+
+// readStreamLine retains at most one bounded line while draining any excess.
+func readStreamLine(r *bufio.Reader) ([]byte, bool, error) {
+	var line []byte
+	oversized := false
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(chunk) > 0 && chunk[len(chunk)-1] == '\n' {
+			chunk = chunk[:len(chunk)-1]
+		}
+		if !oversized {
+			if len(chunk) > maxStreamLineBytes-len(line) {
+				line = nil
+				oversized = true
+			} else {
+				needed := len(line) + len(chunk)
+				if needed > cap(line) {
+					size := max(needed, cap(line)*2)
+					if size > maxStreamLineBytes {
+						size = maxStreamLineBytes
+					}
+					next := make([]byte, len(line), size)
+					copy(next, line)
+					line = next
+				}
+				line = append(line, chunk...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, oversized, err
+	}
 }
 
 func (r *execRunner) cancel(_ context.Context, sessionID string) error {

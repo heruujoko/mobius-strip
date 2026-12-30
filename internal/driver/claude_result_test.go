@@ -109,3 +109,44 @@ func TestClaudeResultSurvivesOversizedLinesAndOutputCap(t *testing.T) {
 		t.Fatalf("result text length %d", len(parsed.Text))
 	}
 }
+
+func TestClaudeDrainsOverlongStreamsAndKeepsResult(t *testing.T) {
+	script := `head -c 2200000 /dev/zero | tr '\000' x; printf '\n'; head -c 20000000 /dev/zero | tr '\000' x; printf '\n'; head -c 20000000 /dev/zero | tr '\000' x >&2; printf '\n' >&2; printf '{"type":"result","result":"ok"}\n'`
+	d := driver.NewClaudeDriver(driver.DriverOptions{CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "sh", "-c", script)
+	}})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	h, err := d.Spawn(ctx, driver.SpawnSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := h.Wait(ctx)
+	if res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	parsed, err := driver.ParseClaudeResult(res.ResultLine)
+	if err != nil || parsed.Text != "ok" {
+		t.Fatalf("result: %+v, %v", parsed, err)
+	}
+}
+
+func TestClaudeOversizedResultIsDiscarded(t *testing.T) {
+	script := `printf '{"type":"result","result":"'; head -c 9000000 /dev/zero | tr '\000' x; printf '"}\n'`
+	d := driver.NewClaudeDriver(driver.DriverOptions{CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "sh", "-c", script)
+	}})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	h, err := d.Spawn(ctx, driver.SpawnSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := h.Wait(ctx)
+	if res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	if _, err := driver.ParseClaudeResult(res.ResultLine); err == nil {
+		t.Fatal("oversized result was retained")
+	}
+}
