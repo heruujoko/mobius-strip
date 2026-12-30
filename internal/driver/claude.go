@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +24,6 @@ import (
 const (
 	defaultRateLimitFallback = 15 * time.Minute
 	maxCapturedOutputBytes   = 2 * 1024 * 1024
-	maxScanLineBytes         = 1024 * 1024
 )
 
 var (
@@ -62,10 +62,7 @@ func NewClaudeDriver(opts DriverOptions) *ClaudeDriver {
 func (d *ClaudeDriver) Name() string { return "claude" }
 
 func (d *ClaudeDriver) Spawn(ctx context.Context, spec SpawnSpec) (RunHandle, error) {
-	args := []string{"-p", spec.Prompt, "--output-format", "stream-json"}
-	if model := strings.TrimSpace(spec.Model); model != "" {
-		args = append(args, "--model", model)
-	}
+	args := claudeArgs(spec, "")
 	return d.runner.launch(ctx, spec, args, nil)
 }
 
@@ -78,11 +75,35 @@ func (d *ClaudeDriver) Resume(ctx context.Context, sessionID string, spec SpawnS
 		return nil, errors.New("claude resume requires non-empty sessionID")
 	}
 	spec.SessionID = sessionID
-	args := []string{"-p", spec.Prompt, "--resume", sessionID, "--output-format", "stream-json"}
+	args := claudeArgs(spec, sessionID)
+	return d.runner.launch(ctx, spec, args, nil)
+}
+
+func claudeArgs(spec SpawnSpec, resume string) []string {
+	args := []string{"-p"}
+	if spec.Restricted == nil {
+		args = append(args, spec.Prompt)
+	}
+	if resume != "" {
+		args = append(args, "--resume", resume)
+	}
+	args = append(args, "--output-format", "stream-json", "--verbose")
 	if model := strings.TrimSpace(spec.Model); model != "" {
 		args = append(args, "--model", model)
 	}
-	return d.runner.launch(ctx, spec, args, nil)
+	if restricted := spec.Restricted; restricted != nil {
+		args = append(args, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands", "--permission-mode", "dontAsk", "--system-prompt", restricted.SystemPrompt)
+		if restricted.MCPConfig != "" {
+			args = append(args, "--mcp-config", restricted.MCPConfig)
+		}
+		if len(restricted.AllowedTools) > 0 {
+			args = append(args, "--allowedTools", strings.Join(restricted.AllowedTools, ","))
+		}
+		if restricted.JSONSchema != "" {
+			args = append(args, "--json-schema", restricted.JSONSchema)
+		}
+	}
+	return args
 }
 
 func (d *ClaudeDriver) Cancel(ctx context.Context, sessionID string) error {
@@ -163,6 +184,9 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 		cmd.Dir = spec.WorkDir
 	}
 	cmd.Stdin = devNull
+	if spec.Stdin != "" {
+		cmd.Stdin = strings.NewReader(spec.Stdin)
+	}
 	cmd.Env = buildMobiusEnv(os.Environ(), r.name, spec, driverExtraEnv)
 
 	if cmd.SysProcAttr == nil {
@@ -227,16 +251,50 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 			outBuf      bytes.Buffer
 			rateLimited bool
 			resetAt     *time.Time
+			resultLine  string
 		)
 
 		scanStream := func(rc io.Reader, capture bool) {
-			scanner := bufio.NewScanner(rc)
-			scanner.Buffer(make([]byte, 32*1024), maxScanLineBytes)
-			for scanner.Scan() {
-				line := scanner.Text()
-				if capture {
+			reader := bufio.NewReader(rc)
+			for {
+				line, readErr := reader.ReadString('\n')
+				line = strings.TrimSuffix(line, "\n")
+				line = strings.TrimSuffix(line, "\r")
+				if len(line) > 0 {
+					var matched bool
+					var parsedReset *time.Time
+					if capture && r.name == "claude" {
+						var event struct {
+							Type          string `json:"type"`
+							IsError       bool   `json:"is_error"`
+							Result        string `json:"result"`
+							RateLimitInfo struct {
+								Status   string `json:"status"`
+								ResetsAt int64  `json:"resetsAt"`
+							} `json:"rate_limit_info"`
+						}
+						if json.Unmarshal([]byte(line), &event) == nil {
+							switch event.Type {
+							case "result":
+								resultLine = line
+								if event.IsError {
+									matched, parsedReset = detectRateLimit(event.Result, r.now())
+								}
+							case "rate_limit_event":
+								if event.RateLimitInfo.Status == "rejected" {
+									matched = true
+									if event.RateLimitInfo.ResetsAt > 0 {
+										t := time.Unix(event.RateLimitInfo.ResetsAt, 0).UTC()
+										parsedReset = &t
+									}
+								}
+							}
+						}
+					} else {
+						matched, parsedReset = detectRateLimit(line, r.now())
+					}
 					outMu.Lock()
-					if outBuf.Len() < maxCapturedOutputBytes {
+					if capture && outBuf.Len() < maxCapturedOutputBytes {
 						if outBuf.Len() > 0 {
 							outBuf.WriteByte('\n')
 						}
@@ -247,16 +305,17 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 							outBuf.WriteString(line)
 						}
 					}
-					outMu.Unlock()
-				}
-				if matched, parsedReset := detectRateLimit(line, r.now()); matched {
-					outMu.Lock()
-					rateLimited = true
-					if parsedReset != nil {
-						resetCopy := parsedReset.UTC()
-						resetAt = &resetCopy
+					if matched {
+						rateLimited = true
+						if parsedReset != nil {
+							resetCopy := parsedReset.UTC()
+							resetAt = &resetCopy
+						}
 					}
 					outMu.Unlock()
+				}
+				if readErr != nil {
+					break
 				}
 			}
 		}
@@ -294,6 +353,7 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 			SessionID:   sessionID,
 			ExitCode:    exitCode,
 			Output:      outBuf.String(),
+			ResultLine:  resultLine,
 			RateLimited: rateLimited,
 			ResetAt:     resetAt,
 			Err:         waitErr,
