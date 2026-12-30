@@ -8,7 +8,7 @@
 
 ## Goal
 
-Run the outer loop on its own and watch it in a browser: on a schedule, Claude pulls problems from a source, grades them P0–P3, and they appear as cards in the **Outer** column.
+Run the outer loop on its own and watch it on a dashboard: on a schedule, Claude pulls problems from a source, grades them P0–P3, and they appear as cards in the **Outer** column.
 
 Mobius is a framework to adapt, not a finished product. It provides the clock, the input format, the board and a skill that helps adopters write an ingester. Adopters provide the ingesters.
 
@@ -24,6 +24,8 @@ Mobius is a framework to adapt, not a finished product. It provides the clock, t
 | Grading | Done by Claude as its own step, using the adopter-editable rules below. |
 | Handoff to inner loop | An on/off setting in `~/.mobius`. Off: graded cards stay in Outer. On: does nothing until the inner loop is built. |
 | Outer agent | Claude |
+| Dashboard app | Wails window (Go) around a page served by the daemon |
+| Platforms | Linux and macOS |
 | Test repos | `heruujoko/mothership` and `heruujoko/ai-agent-settings` |
 
 ### Default grading rules
@@ -137,7 +139,30 @@ Ships with mobius and runs in a normal Claude session. It asks about the source,
 
 ## 3. Dashboard (approved)
 
-Embedded in the binary and served by `mobius outer` at `http://127.0.0.1:7745`. No Node build. The sidebar has **Loops** and **Settings**.
+The page is plain HTML, CSS and JavaScript, embedded in the binary and served by `mobius outer` at `http://127.0.0.1:7745`. No Node build. The sidebar has **Loops** and **Settings**.
+
+### Window
+A small Wails app opens that page in its own window. The daemon does the work, so the outer loop keeps running when the window is closed, and the same page also works in a normal browser. The window app is a separate binary: it needs the system WebKit libraries, and the daemon should not.
+
+**Why Wails:** we built the same window in Tauri, Wails and Kotlin (Compose Desktop) and compared them on Linux.
+
+| | Tauri | Wails | Kotlin |
+|---|---|---|---|
+| Look and feel | same page | same page | not compared; dropped |
+| Opens in (median of 3) | 0.29 s | 0.27 s | not measured |
+| Memory, including WebKit | about 177 MB | about 175 MB | not measured |
+| App size | 15.5 MB | 9.2 MB | not measured |
+| App code | Rust | Go | Kotlin |
+
+Tauri and Wails felt the same in use, and Wails keeps the project in one language. Kotlin was dropped after its packaged launcher crashed repeatedly in testing; the cause was not investigated. The memory figures were taken with another prototype window open part of the time, so they read low. macOS was not tested.
+
+### Visual direction
+Inspired by the Deska app window: dark only, with separate rounded panels on a near-black background (`#0a0b0e`) with a faint dot grid.
+- Panels `#14161b`, radius 12px, thin light border, 10px gaps. Cards `#1c1f26`, radius 8px.
+- Text `#eef1f5`, 13px, never below 11px. Monospace for issue numbers, repos, times and commands.
+- Coral `#f0895f` for the selected menu item, focus and **Run now**. Green `#34c77b` only while something is running.
+- P0 red, P1 amber, P2 blue, P3 grey, always with the label.
+- Improve on the prototype: a shorter header, so more cards fit on screen.
 
 ### Loops
 - **Status bar:** one line per ingester with its state (waiting, fetching, grading, failed), next run, last result, cost and **Run now**.
