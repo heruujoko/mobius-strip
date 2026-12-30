@@ -17,7 +17,7 @@ func safeAgentError(ctx context.Context, err error) error {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return errors.New("run timed out; increase run_timeout or retry")
 		}
-		return errors.New("run cancelled; start the service and retry")
+		return errors.New("stopped before it finished; it will run again on schedule")
 	}
 	var safe safeError
 	if errors.As(err, &safe) {

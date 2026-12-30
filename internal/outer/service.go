@@ -335,6 +335,7 @@ func (s *Service) reserveLocked(ctx context.Context, name, kind string, max int)
 	if err = s.opts.Store.SaveOuterRun(ctx, run); err != nil {
 		return domain.OuterRun{}, errors.New("cannot save run; check the store")
 	}
+	s.opts.Logger.Info("outer run started", "ingester", run.Ingester, "kind", run.Kind)
 	return run, nil
 }
 func (s *Service) finish(run domain.OuterRun, found int, cost float64, err error) {
@@ -350,6 +351,7 @@ func (s *Service) finish(run domain.OuterRun, found int, cost float64, err error
 	if e := s.opts.Store.SaveOuterRun(context.Background(), run); e != nil {
 		s.opts.Logger.Error("cannot save outer run; check the store")
 	}
+	s.opts.Logger.Info("outer run finished", "ingester", run.Ingester, "kind", run.Kind, "status", run.Status, "found", run.Found, "cost_usd", run.CostUSD, "duration", now.Sub(run.StartedAt), "error", run.Error)
 	if err != nil {
 		s.mu.Lock()
 		var rate rateLimitError

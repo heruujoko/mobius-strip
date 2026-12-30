@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -195,5 +196,31 @@ func TestCorrectionCommandCounts(t *testing.T) {
 	totals := runs.End("test")
 	if totals.CommandsOK != 1 || totals.CommandsFailed != 2 {
 		t.Fatalf("totals %+v", totals)
+	}
+}
+
+func TestStoppedRunAndLifecycleLogging(t *testing.T) {
+	s, st, _ := fixture(t)
+	var logs bytes.Buffer
+	s.opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	run, err := s.reserveLocked(context.Background(), "test", "fetch", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.finish(run, 2, 0.5, safeAgentError(ctx, errors.New("private issue text")))
+	saved, err := st.LastOuterRun(context.Background(), "test", "fetch")
+	if err != nil || saved.Error != "stopped before it finished; it will run again on schedule" {
+		t.Fatalf("saved: %+v %v", saved, err)
+	}
+	got := logs.String()
+	for _, value := range []string{"run started", "run finished", "ingester=test", "kind=fetch", "status=failed", "found=2", "cost", "duration", saved.Error} {
+		if !strings.Contains(got, value) {
+			t.Errorf("log missing %q: %s", value, got)
+		}
+	}
+	if strings.Contains(got, "private issue text") {
+		t.Fatal("private text in logs")
 	}
 }

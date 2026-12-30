@@ -92,7 +92,7 @@ func TestOuterRuns(t *testing.T) {
 		t.Fatalf("fail: %d %v", n, err)
 	}
 	last, err = st.LastOuterRun(ctx, "one", "fetch")
-	if err != nil || last.Status != "failed" || last.Error != "interrupted by restart" || last.FinishedAt == nil {
+	if err != nil || last.Status != "failed" || last.Error != "stopped before it finished; it will run again on schedule" || last.FinishedAt == nil {
 		t.Fatalf("failed: %+v %v", last, err)
 	}
 	a.Status = "succeeded"

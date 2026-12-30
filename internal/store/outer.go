@@ -233,7 +233,7 @@ func (s *Store) CountOuterRunsSince(ctx context.Context, t time.Time) (int, erro
 
 func (s *Store) FailInterruptedRuns(ctx context.Context) (int, error) {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `UPDATE outer_runs SET status='failed',payload_json=json_set(payload_json,'$.status','failed','$.error','interrupted by restart','$.finished_at',?) WHERE status='running'`, now.Format(time.RFC3339Nano))
+	res, err := s.db.ExecContext(ctx, `UPDATE outer_runs SET status='failed',payload_json=json_set(payload_json,'$.status','failed','$.error','stopped before it finished; it will run again on schedule','$.finished_at',?) WHERE status='running'`, now.Format(time.RFC3339Nano))
 	if err != nil {
 		return 0, fmt.Errorf("fail interrupted runs: %w", err)
 	}

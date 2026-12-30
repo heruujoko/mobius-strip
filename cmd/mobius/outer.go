@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +21,18 @@ import (
 	"github.com/heruujoko/mobius-strip/internal/outer"
 	"github.com/heruujoko/mobius-strip/internal/store"
 )
+
+func validateOuterHTTPAccess(addr, token string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid outer.http_addr; use a host:port address: %w", err)
+	}
+	ip := net.ParseIP(host)
+	if token == "" && !(strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())) {
+		return errors.New("outer.http_addr is not loopback; set daemon.api_token or MOBIUS_API_TOKEN, or use a loopback address")
+	}
+	return nil
+}
 
 func outerPath(p, home string) string {
 	if p == "~" {
@@ -126,6 +139,10 @@ func runOuter(args []string) int {
 	if env := strings.TrimSpace(os.Getenv("MOBIUS_API_TOKEN")); env != "" {
 		token = env
 	}
+	if err := validateOuterHTTPAccess(cfg.Outer.HTTPAddr, token); err != nil {
+		fmt.Fprintf(os.Stderr, "mobius outer: %v\n", err)
+		return 1
+	}
 	bin, err := os.Executable()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mobius outer: locate executable: %v\n", err)
@@ -168,7 +185,7 @@ func runOuter(args []string) int {
 	defer hl.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	service := outer.New(outer.Options{Store: st, Home: home, MobiusBinary: bin, SocketPath: cfg.Outer.SocketPath, HTTPAddr: hl.Addr().String(), DBPath: cfg.Outer.DBPath, APITokenSet: token != "", LoadConfig: load})
+	service := outer.New(outer.Options{Store: st, Home: home, MobiusBinary: bin, SocketPath: cfg.Outer.SocketPath, HTTPAddr: hl.Addr().String(), DBPath: cfg.Outer.DBPath, APITokenSet: token != "", Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)), LoadConfig: load})
 	if err := service.Start(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "mobius outer: start service: %v\n", err)
 		return 1
