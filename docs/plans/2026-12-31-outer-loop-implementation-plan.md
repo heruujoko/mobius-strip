@@ -328,7 +328,7 @@ Protect every `/v1/` route: optional bearer token, same-origin check, JSON conte
 
 **Files:** create `internal/dashboard/{embed.go,embed_test.go}`, `internal/dashboard/web/{index.html,style.css,app.js}`. Export `func Handler() http.Handler`, which serves the files with the headers below; Task 6 mounts it at `/`.
 
-Starting point, if it still exists: `/tmp/claude-1000/s/032473253886/scratchpad/ui-reference/shared/web`. The design's section 3 is the authority.
+The design's section 3 is the authority.
 
 - Poll the board every second; redraw only when the response changed, keeping the open card, scroll position and keyboard focus.
 - A status line per ingester with **Run now**, which is disabled while busy. Show failures and refused runs in plain words.
