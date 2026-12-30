@@ -1,7 +1,7 @@
 # Outer Loop Prototype — Design
 
 **Date:** 2026-12-30
-**Status:** In brainstorming. Section 1 approved; sections 2–4 not yet reviewed.
+**Status:** In brainstorming. Sections 1–2 approved; sections 3–4 not yet reviewed.
 **Branch:** `feat/outer-loop-prototype`
 
 ---
@@ -18,8 +18,9 @@ Mobius is a framework to adapt, not a finished product. It provides the clock, t
 |---|---|
 | Daemons | One per loop. This branch builds only the outer one. |
 | Agents | Started fresh on each clock tick; they clean up and exit when done. |
-| Input | The agent pulls it. The first source is GitHub issues. |
+| Input | The agent pulls it. The first source is GitHub issues, through the `gh` CLI. |
 | Customization | Ingesters are skill folders in `~/.mobius/ingesters/<name>/`: a `SKILL.md` and a settings file. |
+| Defaults | Mobius ships a default ingester skill and default grading rules. Adopters override them in `~/.mobius`. |
 | Grading | Done by Claude as its own step, using the adopter-editable rules below. |
 | Handoff to inner loop | An on/off setting in `~/.mobius`. Off: graded cards stay in Outer. On: does nothing until the inner loop is built. |
 | Outer agent | Claude |
@@ -88,8 +89,52 @@ The cost is a second Claude call on ticks that find something new. New problems 
 
 ---
 
+## 2. Ingesters (approved)
+
+### Defaults and overrides
+Defaults are built into the `mobius` binary, so they improve with upgrades. A file in `~/.mobius` overrides the matching default:
+
+| File | Built-in default | Override rule |
+|---|---|---|
+| `grading.md` | the P0–P3 rules above | replaces the whole file |
+| `ingesters/github-issues/SKILL.md` | fetch open issues with `gh` | replaces the whole file |
+| `ingesters/github-issues/ingester.toml` | schedule, model, allowed commands | merged key by key |
+
+A folder in `~/.mobius/ingesters/` with a new name adds a source.
+
+The one thing mobius cannot default is which repositories to read, so `github-issues` stays off until the adopter lists them. The smallest working setup is:
+
+```toml
+# ~/.mobius/ingesters/github-issues/ingester.toml
+enabled = true
+
+[settings]
+repos = ["owner/repo"]
+```
+
+### Default settings for `github-issues`
+
+```toml
+enabled  = false
+schedule = "15m"
+model    = "sonnet"
+allowed_commands = ["gh issue list", "gh issue view"]
+
+[settings]      # free-form, passed to the agent
+repos = []
+```
+
+### Responsibilities
+- **`SKILL.md`** says where to look, what counts as a problem, what to skip and how to fill in each `SignalIn` field.
+- **Mobius** adds the output format and the list of known problems, gives the agent one tool for submitting, rejects malformed problems with a usable reason, and blocks commands not on the allowed list.
+- **Logins** stay out of these files. An ingester uses the CLI's existing login, such as `gh auth`.
+
+### Guide skill: `create-ingester`
+Ships with mobius and runs in a normal Claude session. It asks about the source, writes both files using `github-issues` as the template, suggests the smallest read-only command list, and does a test run that shows what would be fetched without saving. New ingesters stay off until enabled.
+
+---
+
 ## Still to Review
 
-2. Ingester folder and the guide skill
 3. Dashboard
 4. Safety and testing
