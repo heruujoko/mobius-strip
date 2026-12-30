@@ -39,6 +39,7 @@
 2 config ──┴─ 4 fetch tools ──────┴─ 5 service ─ 6 daemon + API ─┬─ 7 page
                                                                  ├─ 8 window
                                                                  └─ 9 CLI + guide skill
+(7 and 8 only need the API format in Task 6, so they can start alongside 5)
                                                  then 10 CI + docs, 11 live run
 ```
 
@@ -292,6 +293,25 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error)
 }
 ```
 
+Settings response:
+
+```json
+{
+  "config_dir": "/home/me/.mobius",
+  "general": {"auto_signal_inner": false, "run_timeout": "5m", "max_runs_per_hour": 30,
+              "grading_model": "sonnet", "http_addr": "127.0.0.1:7745",
+              "db_path": "…", "api_token_set": false},
+  "ingesters": [
+    {"name": "github-issues", "enabled": true, "schedule": "15m0s", "model": "sonnet",
+     "allowed_commands": ["gh issue list", "gh issue view"], "settings": {"repos": ["o/r"]},
+     "settings_source": "override", "skill": "…", "skill_source": "default", "error": ""}
+  ],
+  "grading": {"text": "…", "source": "default"}
+}
+```
+
+Every `source` is `default` or `override`. `next_run` and `last_run` are null when there is none; `last_run.status` is `running`, `succeeded` or `failed`, with `error` when failed. API errors are `{"error": "one plain sentence"}`.
+
 States: `waiting`, `fetching`, `grading`, `failed`, `disabled`. Cards sort P0 to P3, then ungraded, then newest first.
 
 Protect every `/v1/` route: optional bearer token, same-origin check, JSON content type on POST (reuse the checks in `internal/ipc/server.go` by moving them into an exported function). Also reject a `Host` that is not loopback while listening on loopback.
@@ -305,7 +325,7 @@ Protect every `/v1/` route: optional bearer token, same-origin check, JSON conte
 
 ## Task 7: Dashboard page
 
-**Files:** create `internal/dashboard/{embed.go,embed_test.go}`, `internal/dashboard/web/{index.html,style.css,app.js}`; modify `internal/outer/http.go` (serve `/`)
+**Files:** create `internal/dashboard/{embed.go,embed_test.go}`, `internal/dashboard/web/{index.html,style.css,app.js}`. Export `func Handler() http.Handler`, which serves the files with the headers below; Task 6 mounts it at `/`.
 
 Starting point, if it still exists: `/tmp/claude-1000/s/032473253886/scratchpad/ui-reference/shared/web`. The design's section 3 is the authority.
 
