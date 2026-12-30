@@ -1,7 +1,7 @@
 # Outer Loop Prototype — Design
 
 **Date:** 2026-12-30
-**Status:** In brainstorming. Sections 1–2 approved; sections 3–4 not yet reviewed.
+**Status:** In brainstorming. Sections 1–3 approved; section 4 not yet reviewed.
 **Branch:** `feat/outer-loop-prototype`
 
 ---
@@ -24,6 +24,7 @@ Mobius is a framework to adapt, not a finished product. It provides the clock, t
 | Grading | Done by Claude as its own step, using the adopter-editable rules below. |
 | Handoff to inner loop | An on/off setting in `~/.mobius`. Off: graded cards stay in Outer. On: does nothing until the inner loop is built. |
 | Outer agent | Claude |
+| Test repos | `heruujoko/mothership` and `heruujoko/ai-agent-settings` |
 
 ### Default grading rules
 
@@ -134,7 +135,30 @@ Ships with mobius and runs in a normal Claude session. It asks about the source,
 
 ---
 
+## 3. Dashboard (approved)
+
+Embedded in the binary and served by `mobius outer` at `http://127.0.0.1:7745`. No Node build. The sidebar has **Loops** and **Settings**.
+
+### Loops
+- **Status bar:** one line per ingester with its state (waiting, fetching, grading, failed), next run, last result, cost and **Run now**.
+- **Board:** Outer, TODO, In progress, In review, Ready, Done, in that order. Only Outer is filled on this branch; the others say the inner loop is not built yet.
+- **Cards:** grade, title, repo and issue number, sorted P0 first. New cards appear without a reload.
+- **Card details:** full issue text, the reason for the grade and a link to the source.
+- **Changed issue:** graded again on the same card.
+- **Closed issue:** its card leaves Outer on the next tick.
+
+### Settings (read-only)
+- The inner loop handoff setting.
+- Each ingester's schedule, repos and allowed commands.
+- The grading rules in use, and whether each file is the default or an override.
+
+Settings are changed by editing files in `~/.mobius`, and apply on the next tick without a restart.
+
+### Not included
+Dragging cards, changing a grade by hand, editing settings in the browser.
+
+---
+
 ## Still to Review
 
-3. Dashboard
 4. Safety and testing
