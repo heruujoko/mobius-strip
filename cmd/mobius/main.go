@@ -406,6 +406,7 @@ func runMCP(args []string) int {
 	fs.SetOutput(os.Stderr)
 
 	socketPath := fs.String("socket", "", "Unix domain socket path (overrides MOBIUS_SOCK)")
+	ingesterRun := fs.String("ingester-run", "", "Expose fetch tools for an active outer run")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -416,8 +417,17 @@ func runMCP(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	client := ipc.NewUnixClient(resolveSocketPath(*socketPath), 10*time.Second)
-	srv := mcp.NewServer(client, mcp.DefaultsFromEnv())
+	var srv *mcp.Server
+	if *ingesterRun != "" {
+		if strings.TrimSpace(*socketPath) == "" {
+			fmt.Fprintln(os.Stderr, "mobius mcp: --ingester-run requires --socket")
+			return 2
+		}
+		srv = mcp.NewIngesterServer(*socketPath, *ingesterRun)
+	} else {
+		client := ipc.NewUnixClient(resolveSocketPath(*socketPath), 10*time.Second)
+		srv = mcp.NewServer(client, mcp.DefaultsFromEnv())
+	}
 	if err := srv.Serve(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "mobius mcp: %v\n", err)
 		return 1
