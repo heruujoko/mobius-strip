@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+
+	"github.com/pelletier/go-toml/v2"
 	"sort"
 	"strings"
 	"sync"
@@ -34,17 +36,20 @@ type Agent interface {
 // DriverAgent wraps a Claude harness driver and hides its potentially sensitive output.
 type DriverAgent struct{ Driver driver.HarnessDriver }
 type rateLimitError struct{ reset time.Time }
+type safeError struct{ message string }
+
+func (e safeError) Error() string { return e.message }
 
 func (e rateLimitError) Error() string {
 	return "Claude rate limit reached; retry after " + e.reset.UTC().Format(time.RFC3339)
 }
 func (a DriverAgent) Run(ctx context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
 	if a.Driver == nil {
-		return driver.ClaudeResult{}, errors.New("Claude driver unavailable; check the installation")
+		return driver.ClaudeResult{}, safeError{"Claude driver unavailable; check the installation"}
 	}
 	h, err := a.Driver.Spawn(ctx, spec)
 	if err != nil {
-		return driver.ClaudeResult{}, errors.New("could not start Claude; check the installation")
+		return driver.ClaudeResult{}, safeError{"could not start Claude; check the installation"}
 	}
 	r := h.Wait(ctx)
 	if r.RateLimited {
@@ -57,16 +62,21 @@ func (a DriverAgent) Run(ctx context.Context, spec driver.SpawnSpec) (driver.Cla
 	if ctx.Err() != nil {
 		return driver.ClaudeResult{}, ctx.Err()
 	}
+	result, parseErr := driver.ParseClaudeResult(r.ResultLine)
+	if parseErr == nil && result.IsError {
+		text := strings.ToLower(result.Text)
+		if strings.Contains(text, "login") || strings.Contains(text, "log in") || strings.Contains(text, "authentication") || strings.Contains(text, "api key") || strings.Contains(text, "api_key") {
+			return driver.ClaudeResult{}, safeError{"Claude is not logged in; run claude and sign in"}
+		}
+		return driver.ClaudeResult{}, safeError{"Claude reported an error; retry the run"}
+	}
 	if r.Err != nil || r.ExitCode != 0 {
-		return driver.ClaudeResult{}, errors.New("Claude run failed; check the installation and retry")
+		return driver.ClaudeResult{}, safeError{"Claude run failed; check the installation and retry"}
 	}
-	result, err := driver.ParseClaudeResult(r.ResultLine)
-	if err != nil {
-		return driver.ClaudeResult{}, errors.New("Claude result missing; retry the run")
+	if parseErr != nil {
+		return driver.ClaudeResult{}, safeError{"Claude result missing; retry the run"}
 	}
-	if result.IsError {
-		return driver.ClaudeResult{}, errors.New("Claude reported an error; retry the run")
-	}
+
 	return result, nil
 }
 
@@ -76,6 +86,9 @@ type Options struct {
 	Home          string
 	MobiusBinary  string
 	SocketPath    string
+	HTTPAddr      string
+	DBPath        string
+	APITokenSet   bool
 	Logger        *slog.Logger
 	LoadConfig    func() (config.Config, error)
 	LoadIngesters func(string) ([]ingester.Ingester, error)
@@ -196,23 +209,24 @@ func cleanError(err error) string {
 	v := strings.Join(strings.Fields(err.Error()), " ")
 	return limitChars(v, 300)
 }
-func (s *Service) load() ([]ingester.Ingester, config.Config, string, error) {
+func (s *Service) loadBasic() ([]ingester.Ingester, config.Config, error) {
 	cfg, err := s.opts.LoadConfig()
 	if err != nil {
-		return nil, config.Config{}, "", errors.New("invalid configuration; fix mobius.toml")
+		return nil, config.Config{}, configError(err)
 	}
 	if err = cfg.Validate(); err != nil {
-		// Validation may include user-supplied values. Only expose fixed messages.
-		switch err.Error() {
-		case "outer.run_timeout must be a duration between 10s and 30m; edit mobius.toml", "outer.max_runs_per_hour must be at least 1; edit mobius.toml":
-			return nil, config.Config{}, "", err
-		default:
-			return nil, config.Config{}, "", errors.New("invalid configuration; fix mobius.toml")
-		}
+		return nil, config.Config{}, validationError(err)
 	}
 	list, err := s.opts.LoadIngesters(s.opts.Home)
 	if err != nil {
-		return nil, cfg, "", errors.New("cannot load ingesters; check ingester files")
+		return nil, cfg, errors.New("cannot load ingesters; check ingester files")
+	}
+	return list, cfg, nil
+}
+func (s *Service) load() ([]ingester.Ingester, config.Config, string, error) {
+	list, cfg, err := s.loadBasic()
+	if err != nil {
+		return nil, cfg, "", err
 	}
 	rules, _, err := s.opts.LoadGrading(s.opts.Home)
 	if err != nil {
@@ -450,7 +464,7 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error) {
 	})
 	for _, in := range list {
 		item := IngesterStatus{Name: in.Name, Enabled: in.Enabled, State: "waiting", Error: messages[in.Name]}
-		if item.Error != "" {
+		if item.Error != "" && !strings.Contains(item.Error, "commands failed; some problems may be missing") {
 			item.State = "failed"
 		}
 		if v := states[in.Name]; v != "" {
@@ -471,7 +485,11 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error) {
 		if last != nil {
 			next := last.StartedAt.Add(in.Schedule)
 			item.NextRun = &next
-			item.LastRun = &LastRun{last.Status, last.Found, last.CostUSD, last.FinishedAt, last.Error}
+			cost, costErr := s.opts.Store.OuterGradeCostSince(ctx, in.Name, last.StartedAt)
+			if costErr != nil {
+				return b, costErr
+			}
+			item.LastRun = &LastRun{last.Status, last.Found, last.CostUSD + cost, last.FinishedAt, last.Error}
 			if last.Status == "failed" && item.State == "waiting" {
 				item.State = "failed"
 				if item.Error == "" {
@@ -486,4 +504,27 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error) {
 		b.Ingesters = append(b.Ingesters, item)
 	}
 	return b, nil
+}
+
+// validationError avoids leaking the dynamic arsenal name or harness value.
+func validationError(err error) error {
+	if strings.HasPrefix(err.Error(), "arsenal.") {
+		return errors.New("invalid arsenal configuration; fix mobius.toml")
+	}
+	return err
+}
+func configError(err error) error {
+	var strict *toml.StrictMissingError
+	if errors.As(err, &strict) && len(strict.Errors) > 0 {
+		e := strict.Errors[0]
+		line, _ := e.Position()
+		name := strings.Join(e.Key(), ".")
+		return fmt.Errorf("unknown setting %q on line %d; fix mobius.toml", limitChars(name, 100), line)
+	}
+	var decode *toml.DecodeError
+	if errors.As(err, &decode) {
+		line, _ := decode.Position()
+		return fmt.Errorf("invalid TOML on line %d; fix mobius.toml", line)
+	}
+	return validationError(err)
 }

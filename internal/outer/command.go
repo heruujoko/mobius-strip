@@ -24,7 +24,10 @@ type ActiveRun struct {
 	AllowedCommands []string
 	WorkDir         string
 }
-type SubmitTotals struct{ New, Changed, Unchanged, Closed, Rejected int }
+type SubmitTotals struct {
+	New, Changed, Unchanged, Closed, Rejected, CommandsOK, CommandsFailed int
+	FirstCommand                                                          string
+}
 type activeRun struct {
 	ActiveRun
 	ctx    context.Context
@@ -182,6 +185,16 @@ func (h *toolHandler) command(ctx context.Context, w http.ResponseWriter, req *h
 	cmd.Stderr = &errout
 	start := time.Now()
 	err := cmd.Run()
+	r.mu.Lock()
+	if r.totals.FirstCommand == "" {
+		r.totals.FirstCommand = in.Argv[0]
+	}
+	if err != nil || ctx.Err() != nil {
+		r.totals.CommandsFailed++
+	} else {
+		r.totals.CommandsOK++
+	}
+	r.mu.Unlock()
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}

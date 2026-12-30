@@ -19,6 +19,10 @@ func safeAgentError(ctx context.Context, err error) error {
 		}
 		return errors.New("run cancelled; start the service and retry")
 	}
+	var safe safeError
+	if errors.As(err, &safe) {
+		return safe
+	}
 	var limited rateLimitError
 	if errors.As(err, &limited) {
 		return limited
@@ -60,6 +64,15 @@ func (s *Service) fetch(ctx context.Context, in ingester.Ingester, run domain.Ou
 	}
 	if result.IsError {
 		return totals.New + totals.Changed, result.CostUSD, errors.New("agent reported an error; retry the run")
+	}
+	if totals.CommandsOK+totals.CommandsFailed == 0 && totals.New+totals.Changed+totals.Unchanged+totals.Closed+totals.Rejected == 0 {
+		return 0, result.CostUSD, errors.New("Claude did not use the fetch tools; check that mobius can start its MCP server")
+	}
+	if totals.CommandsFailed > 0 && totals.CommandsOK == 0 {
+		return totals.New + totals.Changed, result.CostUSD, fmt.Errorf("every %s command failed; check that %s is installed and logged in", totals.FirstCommand, totals.FirstCommand)
+	}
+	if totals.CommandsFailed > 0 {
+		s.setMessage(in.Name, fmt.Sprintf("%d of %d commands failed; some problems may be missing", totals.CommandsFailed, totals.CommandsOK+totals.CommandsFailed))
 	}
 	return totals.New + totals.Changed, result.CostUSD, nil
 }

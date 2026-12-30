@@ -243,3 +243,13 @@ func (s *Store) FailInterruptedRuns(ctx context.Context) (int, error) {
 	}
 	return int(n), nil
 }
+
+// OuterGradeCostSince sums grading costs for one ingester after the fetch began.
+func (s *Store) OuterGradeCostSince(ctx context.Context, ingester string, since time.Time) (float64, error) {
+	var cost float64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(COALESCE(json_extract(payload_json,'$.cost_usd'),0)),0) FROM outer_runs WHERE ingester=? AND kind='grade' AND started_at>=?`, ingester, formatTime(since)).Scan(&cost)
+	if err != nil {
+		return 0, fmt.Errorf("sum grading costs: %w", err)
+	}
+	return cost, nil
+}
