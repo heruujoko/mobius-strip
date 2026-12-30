@@ -63,6 +63,16 @@ CREATE TABLE IF NOT EXISTS signals (
 );
 CREATE INDEX IF NOT EXISTS idx_signals_status ON signals(status);
 
+CREATE TABLE IF NOT EXISTS outer_runs (
+ id TEXT PRIMARY KEY,
+ ingester TEXT NOT NULL,
+ kind TEXT NOT NULL,
+ status TEXT NOT NULL,
+ started_at TEXT NOT NULL,
+ payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outer_runs_started_at ON outer_runs(started_at);
+
 CREATE TABLE IF NOT EXISTS candidates (
 	id TEXT PRIMARY KEY,
 	status TEXT NOT NULL,
