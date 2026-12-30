@@ -255,6 +255,60 @@ func TestBoardPreservesCardsWhenConfigFails(t *testing.T) {
 	}
 }
 
+func TestBoardStatusAndOrdering(t *testing.T) {
+	s, st, _ := fixture(t)
+	ctx := context.Background()
+	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
+		return []ingester.Ingester{{Name: "test", Enabled: false, Schedule: time.Hour}}, nil
+	}
+	for _, p := range []struct {
+		ref, revision string
+		grade         domain.Grade
+	}{
+		{"old", "2026-01-01T00:00:00Z", "P1"}, {"new", "2026-01-02T00:00:00Z", "P1"}, {"ungraded", "2026-01-03T00:00:00Z", ""},
+	} {
+		v, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: "test", Source: "github", SourceRef: p.ref, Revision: p.revision, Summary: p.ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.grade != "" {
+			if _, err := st.SetGrade(ctx, v.ID, v.Revision, p.grade, "reason"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	b, err := s.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := []string{b.Columns[0].Cards[0].Title, b.Columns[0].Cards[1].Title, b.Columns[0].Cards[2].Title}; !slices.Equal(got, []string{"new", "old", "ungraded"}) {
+		t.Fatalf("order = %v", got)
+	}
+	data, err := json.Marshal(b.Ingesters[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Ingesters[0].State != "disabled" || !strings.Contains(string(data), `"next_run":null`) || !strings.Contains(string(data), `"last_run":null`) {
+		t.Fatalf("status = %s", data)
+	}
+}
+
+func TestBoardReportsInitialConfigError(t *testing.T) {
+	s, _, _ := fixture(t)
+	s.opts.LoadConfig = func() (config.Config, error) { cfg := config.Default(); cfg.Outer.RunTimeout = "1s"; return cfg, nil }
+	b, err := s.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "outer.run_timeout") {
+		t.Fatalf("board error missing validation detail: %s", data)
+	}
+}
+
 func TestScheduledRestartAndSettingsReload(t *testing.T) {
 	s, st, a := fixture(t)
 	ctx := context.Background()

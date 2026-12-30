@@ -34,6 +34,7 @@ function notice() {
  else if (offline) message = board ? 'Daemon unreachable. Showing the last board; it may be out of date.' : 'Daemon unreachable. Start mobius outer and try again.';
  else if (runMessage) message = runMessage;
  else if (!board) message = 'Loading board…';
+ else if (board.error) message = board.error;
  else if (!(board.ingesters || []).some(i => i.enabled)) message = `No ingester enabled. Edit ${settings?.config_dir || '~/.mobius'}/ingesters/github-issues/ingester.toml to enable one and configure repositories.`;
  else if (board.auto_signal_inner) message = 'Automatic handoff is enabled, but it has no effect until the inner loop is built.';
  if (message) { n.className = 'notice'; n.textContent = message; if (authCanceled) { const retry = add(n, 'button', 'auth-retry', 'Enter token'); retry.addEventListener('click', () => { authCanceled = false; askToken(); }); } } else n.className = '';

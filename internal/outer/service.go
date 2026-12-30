@@ -202,7 +202,13 @@ func (s *Service) load() ([]ingester.Ingester, config.Config, string, error) {
 		return nil, config.Config{}, "", errors.New("invalid configuration; fix mobius.toml")
 	}
 	if err = cfg.Validate(); err != nil {
-		return nil, config.Config{}, "", errors.New("invalid configuration; fix mobius.toml")
+		// Validation may include user-supplied values. Only expose fixed messages.
+		switch err.Error() {
+		case "outer.run_timeout must be a duration between 10s and 30m; edit mobius.toml", "outer.max_runs_per_hour must be at least 1; edit mobius.toml":
+			return nil, config.Config{}, "", err
+		default:
+			return nil, config.Config{}, "", errors.New("invalid configuration; fix mobius.toml")
+		}
 	}
 	list, err := s.opts.LoadIngesters(s.opts.Home)
 	if err != nil {
@@ -362,6 +368,7 @@ func (s *Service) execute(in ingester.Ingester, cfg config.Config, rules string,
 
 type Board struct {
 	AutoSignalInner bool             `json:"auto_signal_inner"`
+	Error           string           `json:"error"`
 	Columns         []Column         `json:"columns"`
 	Ingesters       []IngesterStatus `json:"ingesters"`
 }
@@ -386,8 +393,8 @@ type IngesterStatus struct {
 	Name    string     `json:"name"`
 	Enabled bool       `json:"enabled"`
 	State   string     `json:"state"`
-	NextRun *time.Time `json:"next_run,omitempty"`
-	LastRun *LastRun   `json:"last_run,omitempty"`
+	NextRun *time.Time `json:"next_run"`
+	LastRun *LastRun   `json:"last_run"`
 	Error   string     `json:"error"`
 }
 type LastRun struct {
@@ -395,6 +402,7 @@ type LastRun struct {
 	Found      int        `json:"found"`
 	CostUSD    float64    `json:"cost_usd"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	Error      string     `json:"error"`
 }
 
 func (s *Service) Snapshot(ctx context.Context) (Board, error) {
@@ -412,7 +420,7 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error) {
 		messages[k] = v
 	}
 	s.mu.Unlock()
-	b := Board{AutoSignalInner: cfg.Outer.AutoSignalInner, Columns: []Column{}, Ingesters: []IngesterStatus{}}
+	b := Board{AutoSignalInner: cfg.Outer.AutoSignalInner, Error: loadErr, Columns: []Column{}, Ingesters: []IngesterStatus{}}
 	for _, x := range [][2]string{{"outer", "Outer"}, {"todo", "TODO"}, {"in_progress", "In progress"}, {"in_review", "In review"}, {"ready", "Ready"}, {"done", "Done"}} {
 		b.Columns = append(b.Columns, Column{ID: x[0], Title: x[1], Cards: []Card{}})
 	}
@@ -429,6 +437,9 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error) {
 	}
 	sort.SliceStable(b.Columns[0].Cards, func(i, j int) bool {
 		a, c := b.Columns[0].Cards[i].Grade, b.Columns[0].Cards[j].Grade
+		if a == c {
+			return b.Columns[0].Cards[i].UpdatedAt.After(b.Columns[0].Cards[j].UpdatedAt)
+		}
 		if a == "" {
 			return false
 		}
@@ -460,13 +471,17 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error) {
 		if last != nil {
 			next := last.StartedAt.Add(in.Schedule)
 			item.NextRun = &next
-			item.LastRun = &LastRun{last.Status, last.Found, last.CostUSD, last.FinishedAt}
+			item.LastRun = &LastRun{last.Status, last.Found, last.CostUSD, last.FinishedAt, last.Error}
 			if last.Status == "failed" && item.State == "waiting" {
 				item.State = "failed"
 				if item.Error == "" {
 					item.Error = last.Error
 				}
 			}
+		}
+		if !in.Enabled && in.Err == nil && states[in.Name] == "" {
+			item.State = "disabled"
+			item.NextRun = nil
 		}
 		b.Ingesters = append(b.Ingesters, item)
 	}
