@@ -1,7 +1,7 @@
 # Outer Loop Prototype — Design
 
 **Date:** 2026-12-30
-**Status:** In brainstorming. Sections 1–3 approved; section 4 not yet reviewed.
+**Status:** Approved
 **Branch:** `feat/outer-loop-prototype`
 
 ---
@@ -35,7 +35,7 @@ Mobius is a framework to adapt, not a finished product. It provides the clock, t
 | **P0** | Security; user-impacting issue with high severity that blocks a flow |
 | **P1** | Feature request or bug with high impact |
 | **P2** | Improvement feature, performance, logging, monitoring |
-| **P3** | Non-security dependency bump, nit feedback, AI agent local skill update, documentation / KB |
+| **P3** | Non-security dependency bump, nit feedback, small tweaks to your own local AI agent skills, documentation / KB |
 
 ### Not on this branch
 Inner daemon and workers, the TODO handoff, approval screens, sources other than GitHub issues, `agy` as the outer agent.
@@ -184,6 +184,37 @@ Dragging cards, changing a grade by hand, editing settings in the browser.
 
 ---
 
-## Still to Review
+## 4. Safety and Testing (approved)
 
-4. Safety and testing
+### Safety
+Anyone can write an issue on a public repo, so issue text is untrusted.
+
+- **Fetching agent:** can only run the ingester's allowed commands and submit problems. It has no file editing, no other shell commands and none of the user's personal Claude setup.
+- **Grading agent:** has no tools. The worst a malicious issue can do there is get a wrong grade.
+- **Dashboard:** shows issue text as plain text, and only answers on the local machine.
+- **Limits:** 5 minutes per run, at most 30 runs per hour, and no grading call when nothing is new.
+
+**Scope belongs to the adopter.** Which repos to read is set by `SKILL.md` and `[settings]`. Mobius passes these to the agent but does not enforce them. So a malicious issue could persuade the agent to read another repo the CLI login can access, and that text would reach Claude and the local board. The agent has no command for posting it elsewhere. Adopters who need a hard limit can narrow `allowed_commands` or use a login with less access.
+
+### Testing
+
+| Test | Uses Claude quota |
+|---|---|
+| Automated: schedule, duplicates, overrides, failures and restarts, with a fake Claude and fake `gh`, on Linux and macOS in CI | No |
+| Sample issues for the real grader: at least one per grade, plus one that tries to trick it | A little |
+| Live run on the test repos: five cards appear, and a second run adds no duplicates | A little |
+| Dashboard: board, card details and Settings, checked with screenshots | No |
+
+The two test repos are our setup, not a product rule. Live runs only read from GitHub.
+
+### Expected grades in the live run
+
+| Issue | Grade |
+|---|---|
+| mothership #16, Hermes host support | P1 |
+| mothership #18, execution profiles | P1 |
+| mothership #19, risk-based review | P2 |
+| mothership #21, validation tests | P2 |
+| ai-agent-settings #23, per-project adjudicator profiles | P2 |
+
+A different grade is a prompt to review the rules, not an automatic failure.
