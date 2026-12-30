@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -23,6 +24,18 @@ import (
 type fakeAgent struct {
 	calls chan driver.SpawnSpec
 	run   func(context.Context, driver.SpawnSpec) (driver.ClaudeResult, error)
+}
+
+func testCommand(t *testing.T, name string) string {
+	t.Helper()
+	path, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatalf("find %s executable: %v; install it and ensure it is on PATH", name, err)
+	}
+	if len(strings.Fields(path)) != 1 {
+		t.Fatalf("%s executable path %q contains whitespace; use a PATH entry without spaces", name, path)
+	}
+	return path
 }
 
 func (a *fakeAgent) Run(ctx context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
@@ -49,12 +62,13 @@ func fixture(t *testing.T) (*Service, *store.Store, *fakeAgent) {
 }
 func TestFirstRunNoGradesAndSchedule(t *testing.T) {
 	s, st, a := fixture(t)
+	truePath := testCommand(t, "true")
 	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour, Model: "sonnet", Skill: "instructions", AllowedCommands: []string{"/bin/true"}}}, nil
+		return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour, Model: "sonnet", Skill: "instructions", AllowedCommands: []string{truePath}}}, nil
 	}
 	a.run = func(ctx context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
 		rec := httptest.NewRecorder()
-		s.ToolHandler().ServeHTTP(rec, httptest.NewRequest("POST", "/internal/outer/runs/"+spec.SessionID+"/command", strings.NewReader(`{"argv":["/bin/true"]}`)))
+		s.ToolHandler().ServeHTTP(rec, httptest.NewRequest("POST", "/internal/outer/runs/"+spec.SessionID+"/command", strings.NewReader(fmt.Sprintf(`{"argv":[%q]}`, truePath))))
 		if rec.Code != 200 {
 			t.Errorf("command: %d", rec.Code)
 		}

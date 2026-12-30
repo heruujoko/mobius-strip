@@ -16,6 +16,7 @@ import (
 )
 
 func TestLastSlotAlternatesFetchAndGrade(t *testing.T) {
+	truePath := testCommand(t, "true")
 	for _, grades := range []bool{true, false} {
 		t.Run(fmt.Sprintf("grades=%v", grades), func(t *testing.T) {
 			s, st, a := fixture(t)
@@ -23,7 +24,7 @@ func TestLastSlotAlternatesFetchAndGrade(t *testing.T) {
 			now := s.opts.Now()
 			s.opts.Now = func() time.Time { return now }
 			s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-				return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour, AllowedCommands: []string{"/bin/true"}}}, nil
+				return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour, AllowedCommands: []string{truePath}}}, nil
 			}
 			s.opts.LoadConfig = func() (config.Config, error) { c := config.Default(); c.Outer.MaxRunsPerHour = 1; return c, nil }
 			p, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: "test", Source: "github", SourceRef: "one", Revision: "1", Summary: "issue"})
@@ -32,7 +33,7 @@ func TestLastSlotAlternatesFetchAndGrade(t *testing.T) {
 			}
 			a.run = func(_ context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
 				if spec.Restricted.JSONSchema == "" {
-					s.ToolHandler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/internal/outer/runs/"+spec.SessionID+"/command", strings.NewReader(`{"argv":["/bin/true"]}`)))
+					s.ToolHandler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/internal/outer/runs/"+spec.SessionID+"/command", strings.NewReader(fmt.Sprintf(`{"argv":[%q]}`, truePath))))
 					return driver.ClaudeResult{}, nil
 				}
 				if grades {

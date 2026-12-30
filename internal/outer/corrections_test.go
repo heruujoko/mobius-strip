@@ -86,15 +86,17 @@ func TestCorrectionValidationDetails(t *testing.T) {
 }
 
 func TestCorrectionCommandOutcomes(t *testing.T) {
+	truePath := testCommand(t, "true")
+	falsePath := testCommand(t, "false")
 	for _, tc := range []struct {
 		name     string
 		commands []string
 		want     string
 		failed   bool
 	}{
-		{"success", []string{"/bin/true"}, "", false},
-		{"all failed", []string{"/bin/false"}, "every /bin/false command failed", true},
-		{"mixed", []string{"/bin/false", "/bin/true"}, "1 of 2 commands failed", false},
+		{"success", []string{truePath}, "", false},
+		{"all failed", []string{falsePath}, "every " + falsePath + " command failed", true},
+		{"mixed", []string{falsePath, truePath}, "1 of 2 commands failed", false},
 		{"missing", []string{"/no-such-mobius-program"}, "every /no-such-mobius-program command failed", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -130,9 +132,10 @@ func TestCorrectionCommandOutcomes(t *testing.T) {
 }
 func TestCorrectionDisabledFetchStoresWithoutGrading(t *testing.T) {
 	s, _, a := fixture(t)
+	truePath := testCommand(t, "true")
 	s.opts.LoadGrading = func(string) (string, bool, error) { return "", false, errors.New("unavailable") }
 	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "test", AllowedCommands: []string{"/bin/true"}}}, nil
+		return []ingester.Ingester{{Name: "test", AllowedCommands: []string{truePath}}}, nil
 	}
 	a.run = func(_ context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
 		rec := httptest.NewRecorder()
@@ -185,11 +188,12 @@ func TestCorrectionFetchOnceTimeout(t *testing.T) {
 
 func TestCorrectionCommandCounts(t *testing.T) {
 	runs := NewRunTable()
-	if err := runs.Begin(context.Background(), ActiveRun{ID: "test", Ingester: "test", WorkDir: t.TempDir(), AllowedCommands: []string{"/bin/true", "/bin/false", "/not-present-mobius"}}); err != nil {
+	commands := []string{testCommand(t, "true"), testCommand(t, "false"), "/not-present-mobius"}
+	if err := runs.Begin(context.Background(), ActiveRun{ID: "test", Ingester: "test", WorkDir: t.TempDir(), AllowedCommands: commands}); err != nil {
 		t.Fatal(err)
 	}
 	h := NewToolHandler(runs, nil, nil)
-	for _, exe := range []string{"/bin/true", "/bin/false", "/not-present-mobius"} {
+	for _, exe := range commands {
 		raw, _ := json.Marshal(map[string]any{"argv": []string{exe}})
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/internal/outer/runs/test/command", bytes.NewReader(raw)))
 	}
