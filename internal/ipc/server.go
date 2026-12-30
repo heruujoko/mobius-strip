@@ -242,6 +242,11 @@ func (s *Server) publicMux() http.Handler {
 }
 
 func (s *Server) publicMiddleware(next http.Handler) http.Handler {
+	return PublicMiddleware(next, s.apiTokenValue)
+}
+
+// PublicMiddleware applies the shared public API origin, content type, and token checks.
+func PublicMiddleware(next http.Handler, tokenValue func() string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 			u, err := url.Parse(origin)
@@ -261,7 +266,7 @@ func (s *Server) publicMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		if token := s.apiTokenValue(); token != "" {
+		if token := tokenValue(); token != "" {
 			if !hasValidBearerToken(r.Header.Get("Authorization"), token) {
 				writeError(w, http.StatusUnauthorized, errors.New("missing or invalid bearer token"))
 				return
