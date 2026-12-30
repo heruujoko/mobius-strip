@@ -274,6 +274,7 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error)
 ```json
 {
   "auto_signal_inner": false,
+  "error": "",
   "columns": [
     {"id": "outer", "title": "Outer", "cards": [
       {"id": "sig_…", "grade": "P1", "grade_reason": "…", "title": "…", "body": "…",
@@ -310,7 +311,7 @@ Settings response:
 }
 ```
 
-Every `source` is `default` or `override`. `next_run` and `last_run` are null when there is none; `last_run.status` is `running`, `succeeded` or `failed`, with `error` when failed. API errors are `{"error": "one plain sentence"}`.
+Every `source` is `default` or `override`. `next_run` and `last_run` are null when there is none; `last_run.cost_usd` includes the grading that followed. The board's `error` reports a problem that affects every ingester, such as an invalid `mobius.toml`. `last_run.status` is `running`, `succeeded` or `failed`, with `error` when failed. API errors are `{"error": "one plain sentence"}`.
 
 States: `waiting`, `fetching`, `grading`, `failed`, `disabled`. Cards sort P0 to P3, then ungraded, then newest first.
 
