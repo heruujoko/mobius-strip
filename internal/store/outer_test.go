@@ -126,3 +126,30 @@ func TestExistingDatabaseGetsOuterRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLastIngesterRunUsesStartOrderForTies(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	last, err := st.LastIngesterRun(ctx, "one")
+	if err != nil || last != nil {
+		t.Fatalf("empty: %+v %v", last, err)
+	}
+	for _, run := range []domain.OuterRun{
+		{ID: "z", Ingester: "one", Kind: "fetch", StartedAt: now},
+		{ID: "a", Ingester: "one", Kind: "grade", StartedAt: now},
+		{ID: "other", Ingester: "two", Kind: "fetch", StartedAt: now.Add(time.Hour)},
+	} {
+		if err := st.SaveOuterRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Updating a completed earlier run must not make it the most recently started.
+	if err := st.SaveOuterRun(ctx, domain.OuterRun{ID: "z", Ingester: "one", Kind: "fetch", Status: "succeeded", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	last, err = st.LastIngesterRun(ctx, "one")
+	if err != nil || last == nil || last.ID != "a" {
+		t.Fatalf("last: %+v %v", last, err)
+	}
+}

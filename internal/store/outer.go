@@ -223,6 +223,23 @@ func (s *Store) LastOuterRun(ctx context.Context, ingester, kind string) (*domai
 	return &r, nil
 }
 
+// LastIngesterRun returns the most recently started run of either kind.
+func (s *Store) LastIngesterRun(ctx context.Context, ingester string) (*domain.OuterRun, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM outer_runs WHERE ingester=? ORDER BY started_at DESC,rowid DESC LIMIT 1`, ingester).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find last ingester run: %w", err)
+	}
+	var run domain.OuterRun
+	if err = json.Unmarshal([]byte(raw), &run); err != nil {
+		return nil, fmt.Errorf("decode last ingester run: %w", err)
+	}
+	return &run, nil
+}
+
 func (s *Store) CountOuterRunsSince(ctx context.Context, t time.Time) (int, error) {
 	var n int
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM outer_runs WHERE started_at>=?`, formatTime(t)).Scan(&n); err != nil {

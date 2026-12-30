@@ -304,16 +304,41 @@ func (s *Service) runNow(name string) error {
 		s.messages[name] = ErrHourlyLimit.Error()
 		return ErrHourlyLimit
 	}
-	// Reserve the fetch record while holding the lock, so simultaneous ingesters share the limit.
-	run, err := s.reserveLocked(s.ctx, name, "fetch", cfg.Outer.MaxRunsPerHour)
+	// Choose and reserve under the same lock so ingesters share the last slot.
+	kind := "fetch"
+	var pending []domain.SignalIn
+	if n == cfg.Outer.MaxRunsPerHour-1 {
+		last, e := s.opts.Store.LastIngesterRun(s.ctx, name)
+		if e != nil {
+			return errors.New("cannot check last run; check the store")
+		}
+		if last != nil && last.Kind == "fetch" {
+			problems, e := s.opts.Store.ListProblems(s.ctx, name)
+			if e != nil {
+				return errors.New("cannot load ungraded problems; check the store")
+			}
+			for _, p := range problems {
+				if !p.Grade.Valid() {
+					pending = append(pending, p)
+				}
+			}
+			if len(pending) > 0 {
+				kind = "grade"
+			}
+		}
+	}
+	run, err := s.reserveLocked(s.ctx, name, kind, cfg.Outer.MaxRunsPerHour)
 	if err != nil {
 		return err
 	}
 	s.busy[name] = true
 	s.states[name] = "fetching"
+	if kind == "grade" {
+		s.states[name] = "grading"
+	}
 	s.messages[name] = ""
 	s.wg.Add(1)
-	go s.execute(*found, cfg, rules, run)
+	go s.execute(*found, cfg, rules, run, pending)
 	return nil
 }
 func (s *Service) reserveLocked(ctx context.Context, name, kind string, max int) (domain.OuterRun, error) {
@@ -362,11 +387,20 @@ func (s *Service) finish(run domain.OuterRun, found int, cost float64, err error
 		s.mu.Unlock()
 	}
 }
-func (s *Service) execute(in ingester.Ingester, cfg config.Config, rules string, run domain.OuterRun) {
+func (s *Service) execute(in ingester.Ingester, cfg config.Config, rules string, run domain.OuterRun, pending []domain.SignalIn) {
 	defer s.wg.Done()
 	defer func() { s.mu.Lock(); delete(s.busy, in.Name); delete(s.states, in.Name); s.mu.Unlock() }()
 	timeout, _ := time.ParseDuration(cfg.Outer.RunTimeout)
 	ctx, cancel := s.opts.WithTimeout(s.ctx, timeout)
+	if run.Kind == "grade" {
+		found, cost, err := s.gradeBatch(ctx, pending[:min(20, len(pending))], rules, cfg.Outer.GradingModel, run.ID)
+		if ctx.Err() != nil {
+			err = safeAgentError(ctx, err)
+		}
+		cancel()
+		s.finish(run, found, cost, err)
+		return
+	}
 	found, cost, err := s.fetch(ctx, in, run)
 	if ctx.Err() != nil {
 		err = safeAgentError(ctx, err)
