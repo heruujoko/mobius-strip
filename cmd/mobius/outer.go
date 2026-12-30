@@ -94,6 +94,48 @@ func outerSocket(path string) (net.Listener, error) {
 	}
 	return l, nil
 }
+
+// protectOuterDatabase ensures private SQLite files before the store opens them.
+func protectOuterDatabase(path string) error {
+	if path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return errors.New("database must be a regular file path; choose a filesystem path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return fmt.Errorf("create database directory; check its path and permissions: %w", err)
+	}
+	for i, name := range []string{path, path + "-wal", path + "-shm"} {
+		flags := os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+		if i == 0 {
+			flags |= os.O_CREATE
+		}
+		f, err := os.OpenFile(name, flags, 0600)
+		if errors.Is(err, os.ErrNotExist) && i != 0 {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("open database file safely; choose a regular file and check permissions: %w", err)
+		}
+		info, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return fmt.Errorf("inspect database file; check permissions: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			f.Close()
+			return errors.New("database path or sidecar is not a regular file; choose another path")
+		}
+		err = f.Chmod(0600)
+		closeErr := f.Close()
+		if err != nil {
+			return fmt.Errorf("protect database file; check permissions: %w", err)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close database file; check storage: %w", closeErr)
+		}
+	}
+	return nil
+}
+
 func runOuter(args []string) int {
 	fs := flag.NewFlagSet("outer", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -164,6 +206,10 @@ func runOuter(args []string) int {
 		if _, e := exec.LookPath(name); e != nil {
 			fmt.Fprintf(os.Stderr, "mobius outer: warning: %s is not on PATH; install it before running ingesters\n", name)
 		}
+	}
+	if err := protectOuterDatabase(cfg.Outer.DBPath); err != nil {
+		fmt.Fprintf(os.Stderr, "mobius outer: %v\n", err)
+		return 1
 	}
 	st, err := store.Open(cfg.Outer.DBPath)
 	if err != nil {

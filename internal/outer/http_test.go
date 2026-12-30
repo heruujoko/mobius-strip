@@ -113,3 +113,23 @@ func TestHTTPRunStatuses(t *testing.T) {
 		t.Fatalf("limit: %d", code)
 	}
 }
+
+func TestLoopbackHostAddresses(t *testing.T) {
+	h := NewHTTPHandler(nil, "127.0.0.2:7745", "")
+	for _, tc := range []struct {
+		host   string
+		status int
+	}{
+		{"127.0.0.2:7745", 200}, {"[::1]:7745", 200}, {"localhost:7745", 200}, {"127.0.0.1.evil.test:7745", 403}, {"192.0.2.1:7745", 403},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "http://localhost/healthz", nil)
+			r.Host = tc.host
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("got %d want %d", w.Code, tc.status)
+			}
+		})
+	}
+}
