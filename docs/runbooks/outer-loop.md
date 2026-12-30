@@ -62,6 +62,6 @@ Run `mobius ingester test <name>` to perform a real fetch into a temporary datab
 
 ## Access, accuracy, and cost
 
-Each run uses Claude quota. A fetch that finds ungraded problems also starts a grading run, which uses more quota. Issue text is sent to Claude for grading. An ingester can read whatever its CLI login can access, public or private. Repository settings and instructions guide the agent but are not a hard access boundary. Use a limited login and narrow allowed commands if needed.
+Each run uses Claude quota. A fetch that finds ungraded problems also starts a grading run, which uses more quota. In a live test on 2026-12-31 with `sonnet`, a first run that fetched and graded five issues was reported as about $0.18, and a run that found nothing new as about $0.02. At the default 15-minute schedule, idle checks alone would come to roughly $1.70 a day. The figures are Claude's own estimates; on a subscription, runs count towards your usage limits instead. Set a longer `schedule` to use less. Issue text is sent to Claude for grading. An ingester can read whatever its CLI login can access, public or private. Repository settings and instructions guide the agent but are not a hard access boundary. Use a limited login and narrow allowed commands if needed.
 
 Card text is copied by an agent and may be incomplete or inaccurate; the linked issue is the source of truth. Failed grading leaves a card ungraded for a later retry. A closed issue leaves the board after the next successful check.
