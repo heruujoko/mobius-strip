@@ -53,7 +53,7 @@ Inner daemon and workers, the TODO handoff, approval screens, sources other than
  1. WAKE    fresh Claude in an empty temporary folder
      │      given: the ingester's SKILL.md + problems already known
      ▼
- 2. FETCH   pulls from the source, using only that ingester's allowed commands
+ 2. FETCH   pulls from the source by asking mobius to run allowed commands
      │
      ▼
  3. SUBMIT  each new or changed problem, as SignalIn
@@ -168,7 +168,7 @@ Inspired by the Deska app window: dark only, with separate rounded panels on a n
 - **Status bar:** one line per ingester with its state (waiting, fetching, grading, failed), next run, last result, cost and **Run now**.
 - **Board:** Outer, TODO, In progress, In review, Ready, Done, in that order. Only Outer is filled on this branch; the others say the inner loop is not built yet.
 - **Cards:** grade, title, repo and issue number, sorted P0 first. New cards appear without a reload.
-- **Card details:** full issue text, the reason for the grade and a link to the source.
+- **Card details:** the issue text (up to 4,000 characters, as submitted by the agent), the reason for the grade and a link to the source.
 - **Changed issue:** graded again on the same card.
 - **Closed issue:** its card leaves Outer on the next tick.
 
@@ -189,12 +189,12 @@ Dragging cards, changing a grade by hand, editing settings in the browser.
 ### Safety
 Anyone can write an issue on a public repo, so issue text is untrusted.
 
-- **Fetching agent:** can only run the ingester's allowed commands and submit problems. It has no file editing, no other shell commands and none of the user's personal Claude setup.
+- **Fetching agent:** has no shell and no file access. It asks mobius to run a command, and mobius runs it only if it matches `allowed_commands`. It can also submit problems, and nothing else. It gets none of the user's personal Claude setup. (Tested: giving Claude its own shell with an allowed list is not enough, because it still ran `id`, which was not listed.)
 - **Grading agent:** has no tools. The worst a malicious issue can do there is get a wrong grade.
 - **Dashboard:** shows issue text as plain text, and only answers on the local machine.
 - **Limits:** 5 minutes per run, at most 30 runs per hour, and no grading call when nothing is new.
 
-**Scope belongs to the adopter.** Which repos to read is set by `SKILL.md` and `[settings]`. Mobius passes these to the agent but does not enforce them. So a malicious issue could persuade the agent to read another repo the CLI login can access, and that text would reach Claude and the local board. The agent has no command for posting it elsewhere. Adopters who need a hard limit can narrow `allowed_commands` or use a login with less access.
+**Scope belongs to the adopter.** An ingester can read whatever its CLI login can access, public or private. Which repos it should read is set by `SKILL.md` and `[settings]`. Mobius passes these to the agent but does not enforce them. So a malicious issue could persuade the agent to read another repo the CLI login can access, and that text would reach Claude and the local board. The agent has no command for posting it elsewhere. Adopters who need a hard limit can narrow `allowed_commands` or use a login with less access.
 
 ### Testing
 
