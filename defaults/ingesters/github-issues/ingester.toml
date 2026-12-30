@@ -1,0 +1,7 @@
+enabled = false
+schedule = "15m"
+model = "sonnet"
+allowed_commands = ["gh issue list", "gh issue view"]
+
+[settings]
+repos = []
