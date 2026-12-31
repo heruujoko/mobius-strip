@@ -2,6 +2,14 @@
 
 `mobius-strip` is a single-binary Go orchestration daemon, hook shim, and stdio MCP server that connects **Claude Code** and **Antigravity (`agy`)** agents in a continuous Möbius feedback loop: external signals flow into an Outer Loop, pass through a Policy Gate into an Inner Loop with quota-magazine-aware routing, execute across live coding harnesses, and close the loop back to origin channels with `DeliveryOut`.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh
+```
+
+For Linux and macOS, available once the first release is published. The daemon runs on its own, including on a server with no screen; the desktop window is optional. See the [install guide](docs/runbooks/install.md) for options, a VPS walkthrough, upgrades and uninstalling.
+
 ## Outer loop
 
 The outer loop fetches issues on a schedule, grades them with Claude, and shows them on a local board. Each run uses Claude quota.
@@ -107,6 +115,9 @@ Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-
 | `mobius init` | Guided global setup (`--yes`, `--dry-run`, `--force`, `--wire-harnesses=auto\|ask\|none`, `--uninstall-hooks`) |
 | `mobius doctor` | Read-only diagnostics + `<1s` zero-token smoke checks (`--smoke=true\|false`, `--live-llm`, `--json`) |
 | `mobius daemon` | Start local Unix socket + HTTP/WS server (auto-loads `~/.mobius/mobius.toml`; `--enable-managers` wires Outer & Inner Loop Managers) |
+| `mobius outer` | Start the outer loop daemon and dashboard |
+| `mobius service` | Run the outer loop in the background (`install`, `uninstall`, `status`) |
+| `mobius version` | Print the version |
 | `mobius hook` | Fast `PreToolUse`/`PostToolUse` shim (`--harness claude\|agy --event pre\|post`) |
 | `mobius mcp` | Stdio JSON-RPC 2.0 MCP server for worker & manager tools |
 | `mobius status` | Print daemon health, awaiting gates, work items, tasks, and deliveries |

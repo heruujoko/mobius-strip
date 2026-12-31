@@ -54,7 +54,7 @@ Also run `shellcheck install.sh` and run the script with `dash`.
 **Files:** create `.github/workflows/release.yml`, `scripts/test-install-container.sh`; modify `.github/workflows/ci.yml`
 
 **Action:**
-- Runners: `ubuntu-22.04` for both daemon Linux files and the x86-64 window; `ubuntu-22.04-arm` for the ARM64 window; `macos-latest` for the macOS files, using `clang -arch x86_64` for the Intel window.
+- Runners: `ubuntu-22.04` for the x86-64 Linux files; `ubuntu-22.04-arm` for the ARM64 ones, so each daemon's version can be checked by running it; `macos-latest` for the macOS files, using `clang -arch x86_64` for the Intel window.
 - Build every daemon with `-ldflags "-X main.version=<version>"`: the tag for a tag build, `v0.0.0-ci` for a pull request. Unpack each daemon that the runner can execute and check that `mobius version` reports it.
 - Triggers: `v*` tags, and pull requests that touch these files. The publishing job runs only for a tag, needs every build and test job, and alone has `contents: write`.
 - Add `shellcheck` and the container check to CI on Linux.
