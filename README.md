@@ -8,7 +8,7 @@
 curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh
 ```
 
-For Linux and macOS, available once the first release is published. The installer asks which UI you want: a desktop window, a [herdr](https://herdr.dev) plugin, or headless for a server with no screen. Run it again to switch. See the [install guide](docs/runbooks/install.md) for options, a VPS walkthrough, upgrades and uninstalling.
+For Linux and macOS, available once the first release is published. The installer asks which UI you want: a desktop window, a plugin for the [herdr app](https://herdr.dev/app), or headless for a server with no screen. Run it again to switch. See the [install guide](docs/runbooks/install.md) for options, a VPS walkthrough, upgrades and uninstalling.
 
 ## Outer loop
 
@@ -117,7 +117,7 @@ Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-
 | `mobius daemon` | Start local Unix socket + HTTP/WS server (auto-loads `~/.mobius/mobius.toml`; `--enable-managers` wires Outer & Inner Loop Managers) |
 | `mobius outer` | Start the outer loop daemon and dashboard |
 | `mobius board` | Show the outer loop board in the terminal |
-| `mobius herdr` | Show the board inside herdr (`install`, `uninstall`, `status`, `open`) |
+| `mobius herdr` | Show the board inside the herdr app (`install`, `uninstall`, `status`) |
 | `mobius service` | Run the outer loop in the background (`install`, `uninstall`, `status`) |
 | `mobius version` | Print the version |
 | `mobius hook` | Fast `PreToolUse`/`PostToolUse` shim (`--harness claude\|agy --event pre\|post`) |

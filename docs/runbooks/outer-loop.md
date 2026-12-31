@@ -37,7 +37,7 @@ Run `./bin/mobius outer` and open <http://127.0.0.1:7745>. The dashboard shows e
 | `Esc` | Go back; on the board, quit |
 | `q` | Quit |
 
-It connects to `outer.http_addr`, or to another loopback address with `--url`. If the daemon requires a token, the board uses `MOBIUS_API_TOKEN` or `daemon.api_token`. To open the board inside herdr, see the [install guide](install.md#the-herdr-plugin).
+It connects to `outer.http_addr`, or to another loopback address with `--url`. If the daemon requires a token, the board uses `MOBIUS_API_TOKEN` or `daemon.api_token`. For scripts, `mobius board --json` prints the board and settings, and `mobius board --run NAME` starts an ingester. To open the board inside the herdr app, see the [install guide](install.md#the-herdr-app-plugin).
 
 ## Desktop window
 
