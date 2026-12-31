@@ -752,11 +752,11 @@ case "$*" in *.mobius.old.*) echo "mv: simulated failure" >&2; exit 1 ;; esac`
 	})
 }
 
-// A signal goes to the whole process group, as Ctrl-C does. The stubs send it
+// A signal goes to the whole process group, as Ctrl-C or a closed terminal does. The stubs send it
 // themselves, so it lands at an exact point.
 func TestInstallSignals(t *testing.T) {
 	t.Parallel()
-	for name, code := range map[string]int{"INT": 130, "TERM": 143} {
+	for name, code := range map[string]int{"HUP": 129, "INT": 130, "TERM": 143} {
 		kill := "kill -s " + name + " 0"
 		undone := []string{"interrupted", "restored"}
 		// at sends the signal just before a file is moved to this name.
@@ -773,6 +773,70 @@ func TestInstallSignals(t *testing.T) {
 			{name: name + " while a window is added", seed: "mobius", args: "--ui", code: code, unchanged: true, err: undone, setup: at("mobius-desktop")},
 			{name: name + " in a first install", args: "--ui", code: code, err: undone, setup: at("mobius-desktop"),
 				check: func(e *testEnv, _ result) { e.wantPrograms("") }},
+		})
+	}
+}
+
+// After a hangup nothing may be reading the output, so any write can fail or
+// raise SIGPIPE. Restoring and cleaning up must not depend on it.
+func TestInstallHangupWithClosedOutput(t *testing.T) {
+	t.Parallel()
+	// The stub waits here until the test has closed the reader.
+	const wait = `touch "$MOBIUS_TEST_LOG.reached"
+while [ ! -e "$MOBIUS_TEST_LOG.closed" ]; do sleep 0.01; done`
+	hangupAt := func(dest string) func(*testEnv) {
+		return func(e *testEnv) {
+			e.stub("mv", mvStub("case \"$last\" in */"+dest+")\n"+wait+"\nkill -s HUP 0 ;; esac"))
+		}
+	}
+	for _, c := range []struct {
+		name, arg string
+		setup     func(*testEnv)
+		code      int
+	}{
+		{"between the replacements", "--ui", hangupAt("mobius-desktop"), 129},
+		{"while the window is removed", "--no-ui", hangupAt(".mobius-desktop.old.*"), 129},
+		// The next write raises SIGPIPE before any hangup arrives.
+		{"reader closes first, during a download", "--ui", func(e *testEnv) {
+			e.stub("curl", "#!/bin/sh\n"+wait+"\nexec "+systemTool("curl")+" \"$@\"\n")
+		}, 141},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t)
+			e.seed(true)
+			c.setup(e)
+			before := snapshot(t, e.dir)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := e.command(ctx, scriptPath(t), c.arg)
+			r, w, err := os.Pipe()
+			must(t, err)
+			defer r.Close()
+			cmd.Stdout, cmd.Stderr = w, w
+			err = cmd.Start()
+			w.Close()
+			must(t, err)
+			for ctx.Err() == nil {
+				if _, err := os.Stat(e.log + ".reached"); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			r.Close()
+			writeFile(t, e.log+".closed", "", 0o600)
+			cmd.Wait() // the exit code is checked below
+
+			if got := cmd.ProcessState.ExitCode(); got != c.code {
+				t.Errorf("exit %d, want %d (%v)", got, c.code, cmd.ProcessState)
+			}
+			if got := snapshot(t, e.dir); got != before {
+				t.Errorf("install folder changed:\nbefore:\n%s\nafter:\n%s", before, got)
+			}
+			if got := snapshot(t, e.tmp); strings.Count(got, "\n") != 1 {
+				t.Errorf("temporary files left:\n%s", got)
+			}
 		})
 	}
 }

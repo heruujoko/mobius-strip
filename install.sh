@@ -341,7 +341,8 @@ restore_program() {
 	fi
 }
 
-# undo_swap REASON PROGRAM... : restore the programs, say so and exit 1
+# undo_swap REASON PROGRAM... : restore the programs, then say so and exit 1.
+# Nothing is printed before the restore is finished: the output may be gone.
 undo_swap() {
 	reason=$1
 	shift
@@ -406,25 +407,34 @@ install_all() {
 	new_version=$("$dir/.mobius.new.$$" version </dev/null 2>/dev/null) ||
 		die "the downloaded mobius does not run on this machine; nothing was installed."
 
-	# An INT or TERM must not leave a new daemon with an old window, so it is held
-	# during the swap and then undoes it. The subshells ignore both signals, and so
-	# do the programs they run; this shell notes them. A signal that arrives before
-	# the first subshell ignores it ends that subshell with nothing replaced.
+	# A HUP, INT or TERM must not leave a new daemon with an old window, so it is
+	# held during the swap and then undoes it. The subshells ignore these signals,
+	# and so do the programs they run; this shell notes them. A signal that arrives
+	# before the first subshell ignores it ends that subshell with nothing replaced.
+	# After a hangup nothing may be reading the output, so the subshells ignore PIPE
+	# too, and a message that cannot be written does not count as a failed swap:
+	# swap_programs exits by itself when it fails.
 	held=""
+	trap 'held=129' HUP
 	trap 'held=130' INT
 	trap 'held=143' TERM
 	(
-		trap '' INT TERM
+		trap '' HUP INT TERM PIPE
 		swap_programs
+		exit 0
 	)
 	rc=$?
 	[ "$rc" = 0 ] || exit "${held:-$rc}"
 	if [ -n "$held" ]; then
-		trap '' INT TERM
-		(undo_interrupted)
+		trap '' HUP INT TERM
+		(
+			trap '' PIPE
+			undo_interrupted
+		)
 		exit "$held"
 	fi
 	swap_done=1
+	trap 'exit 129' HUP
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 	rm -f "$dir/.mobius.old.$$" "$dir/.mobius-desktop.old.$$"
@@ -592,8 +602,11 @@ uninstall_all() {
 main() {
 	parse_args "$@"
 	trap cleanup EXIT
+	trap 'exit 129' HUP
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
+	# Some shells skip the EXIT trap when a write to a closed output kills them.
+	trap 'exit 141' PIPE
 	set_install_dir
 
 	if [ "$do_uninstall" = 1 ]; then
