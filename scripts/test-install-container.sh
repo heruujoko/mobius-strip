@@ -133,8 +133,17 @@ as_user sh -c '
 	. /etc/os-release && echo "$PRETTY_NAME, user $(id -un), no screen, Go or compiler"
 ' || die "the container is not a clean test machine"
 
+step "Ask for the herdr UI without herdr"
+if out=$(run_installer -s -- --ui herdr 2>&1); then
+	die "--ui herdr succeeded without herdr: $out"
+fi
+[[ $out == *"herdr was not found on PATH"* ]] || die "unexpected error: $out"
+as_user sh -c '[ ! -e .local ] && [ ! -e .mobius ]' || die "the failed install changed something"
+
 step "Install with: sh < install.sh"
-run_installer || die "the installer failed"
+out=$(run_installer) || die "the installer failed: $out"
+printf '%s\n' "$out"
+[[ $out == *"installing headless"*"UI: headless"* ]] || die "the first install without a terminal is not headless"
 got=$(as_user .local/bin/mobius version)
 [ "$got" = "mobius $version" ] || die "expected 'mobius $version', got '$got'"
 as_user test ! -e .local/bin/mobius-desktop || die "the window was installed without a screen"

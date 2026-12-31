@@ -2,7 +2,7 @@
 # Mobius Strip installer. POSIX sh; needs curl, tar, and sha256sum or shasum.
 #
 #   curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh -s -- --ui --service
+#   curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh -s -- --ui desktop --service
 #
 # Nothing runs until the last line (main), so a cut-off download does nothing.
 # It never uses sudo, installs packages or edits shell profiles.
@@ -11,7 +11,7 @@ set -u
 
 DEFAULT_BASE="https://github.com/heruujoko/mobius-strip/releases"
 
-want_ui=""      # "", yes, no (from --ui / --no-ui)
+want_ui="" # "", desktop, herdr or headless (from --ui)
 want_service=0
 version=""
 do_uninstall=0
@@ -20,6 +20,12 @@ workdir=""
 dir=""
 swap_done=0
 svc_failed=0
+ui_error=""
+
+# Set by decide_ui.
+chosen=0  # 1 when the user chose a UI, so that the others are removed
+window=no # yes: install the desktop window
+plugin=no # yes: install the herdr plugin; kept: leave it as it is
 
 say() {
 	printf '%s\n' "$*"
@@ -44,23 +50,24 @@ usage() {
 	cat <<'EOF'
 Usage: install.sh [options]
 
-Installs the mobius daemon, and optionally the desktop window, from a GitHub
-release. Running it again upgrades. It never uses sudo, installs packages or
-edits shell profiles.
+Installs the mobius daemon from a GitHub release, with one of three UIs.
+Running it again upgrades, and can switch the UI. It never uses sudo, installs
+packages or edits shell profiles.
 
 Options:
-  --ui               Also install the desktop window (mobius-desktop).
-  --no-ui            Install the daemon only; removes an installed window.
-                     --ui and --no-ui together are an error.
+  --ui UI            Use this UI and remove the others:
+                       desktop   a window (mobius-desktop)
+                       herdr     a plugin of herdr 0.7.4 or newer
+                       headless  only the daemon, with its browser dashboard
   --service          Also run "mobius service install" (a background service).
   --version vX.Y.Z   Install that release instead of the latest.
-  --uninstall        Remove the service, mobius and mobius-desktop.
+  --uninstall        Remove the service, the herdr plugin, mobius and
+                     mobius-desktop.
                      ~/.mobius is kept.
   -h, --help         Show this help.
 
-With neither --ui nor --no-ui, an installed window is upgraded; otherwise the
-script asks (default: yes with a graphical screen). With no terminal to ask,
-the window is left out.
+Without --ui the script asks. With no terminal to ask, it keeps the installed
+UI, and a first install is headless.
 
 Environment:
   MOBIUS_INSTALL_DIR   Install folder (absolute path). Default: ~/.local/bin
@@ -84,17 +91,26 @@ cleanup() {
 	fi
 }
 
+# set_ui VALUE : handle the value of --ui
+set_ui() {
+	case $1 in
+	desktop | herdr | headless) ;;
+	*) usage_error "--ui needs one of desktop, herdr or headless" ;;
+	esac
+	if [ -n "$want_ui" ] && [ "$want_ui" != "$1" ]; then
+		usage_error "--ui was given twice; choose one of desktop, herdr or headless"
+	fi
+	want_ui=$1
+}
+
 parse_args() {
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--ui)
-			[ "$want_ui" = "no" ] && usage_error "--ui and --no-ui cannot be used together"
-			want_ui=yes
+			set_ui "${2:-}"
+			shift
 			;;
-		--no-ui)
-			[ "$want_ui" = "yes" ] && usage_error "--ui and --no-ui cannot be used together"
-			want_ui=no
-			;;
+		--ui=*) set_ui "${1#--ui=}" ;;
 		--service) want_service=1 ;;
 		--uninstall) do_uninstall=1 ;;
 		--version)
@@ -181,40 +197,138 @@ has_screen() {
 	esac
 }
 
-# Sets ui (yes or no).
+# Sets has_plugin (the herdr plugin is installed, working or not) and
+# plugin_left (there is something of it to remove).
+detect_plugin() {
+	has_plugin=no
+	plugin_left=no
+	# An older mobius has no herdr command. Its exit code for that is 1, the same
+	# as for a broken plugin, so ask for the help first.
+	[ -x "$dir/mobius" ] && "$dir/mobius" herdr help </dev/null >/dev/null 2>&1 || return 0
+	"$dir/mobius" herdr status </dev/null >/dev/null 2>&1
+	rc=$?
+	if [ "$rc" = 0 ]; then
+		has_plugin=yes
+		plugin_left=yes
+	elif [ -d "${HOME:-}/.mobius/herdr-plugin" ]; then
+		plugin_left=yes
+		# Without herdr, the status is "not installed" whatever was there before.
+		if [ "$rc" = 1 ] || ! command -v herdr >/dev/null 2>&1; then
+			has_plugin=yes
+		fi
+	fi
+}
+
+# herdr_ready : false when herdr cannot take the plugin; herdr_problem says why.
+# An unknown version passes, because herdr checks it again for the plugin.
+herdr_ready() {
+	if ! command -v herdr >/dev/null 2>&1; then
+		herdr_problem="herdr was not found on PATH"
+		return 1
+	fi
+	if ! herdr_version=$(herdr --version </dev/null 2>/dev/null); then
+		herdr_problem="'herdr --version' failed"
+		return 1
+	fi
+	too_old=$(printf '%s\n' "$herdr_version" | awk 'match($0, /[0-9]+\.[0-9]+\.[0-9]+/) {
+		v = substr($0, RSTART, RLENGTH)
+		split(v, n, ".")
+		if (n[1] + 0 == 0 && (n[2] + 0 < 7 || (n[2] + 0 == 7 && n[3] + 0 < 4))) print v
+		exit
+	}')
+	[ -n "$too_old" ] || return 0
+	herdr_problem="herdr $too_old is too old; 0.7.4 or newer is needed"
+	return 1
+}
+
+# ask_ui : sets ui from the answers on descriptor 3
+ask_ui() {
+	desktop_note=""
+	herdr_note=""
+	headless_note=""
+	[ "$has_window" = no ] || desktop_note=" (installed)"
+	[ "$has_plugin" = no ] || herdr_note=" (installed)"
+	command -v herdr >/dev/null 2>&1 || herdr_note="$herdr_note (herdr not found)"
+	if [ "$has_window" = yes ]; then
+		default=1
+	elif [ "$has_plugin" = yes ]; then
+		default=2
+	elif [ -e "$dir/mobius" ]; then
+		default=3
+		headless_note=" (installed)"
+	elif has_screen; then
+		default=1
+	elif command -v herdr >/dev/null 2>&1; then
+		default=2
+	else
+		default=3
+	fi
+	say "Which UI do you want?"
+	say "  1) Desktop window$desktop_note"
+	say "  2) Herdr plugin$herdr_note"
+	say "  3) Headless (background program and browser dashboard)$headless_note"
+	for try in 1 2 3; do
+		[ "$try" = 1 ] || say "Please answer 1, 2 or 3."
+		printf 'Choice [%s]: ' "$default"
+		read -r ans <&3 || {
+			ans=""
+			say ""
+		}
+		case $(printf '%s' "${ans:-$default}" | tr '[:upper:]' '[:lower:]') in
+		1 | desktop) ui=desktop ;;
+		2 | herdr) ui=herdr ;;
+		3 | headless) ui=headless ;;
+		*) continue ;;
+		esac
+		return
+	done
+	usage_error "no valid answer; nothing was changed. Choose with --ui desktop, --ui herdr or --ui headless."
+}
+
+# ui_name : print the UI that decide_ui settled on
+ui_name() {
+	case $window$plugin in
+	yesno) echo "desktop window" ;;
+	yes*) echo "desktop window and herdr plugin" ;;
+	nono) echo "headless" ;;
+	*) echo "herdr plugin" ;;
+	esac
+}
+
+# Sets chosen, window and plugin.
 decide_ui() {
-	if [ -n "$want_ui" ]; then
-		ui=$want_ui
-		return
-	fi
-	if [ -e "$dir/mobius-desktop" ]; then
-		ui=yes
-		say "The desktop window is already installed; it will be upgraded too (use --no-ui to remove it)."
-		return
-	fi
+	detect_plugin
+	has_window=no
+	[ ! -e "$dir/mobius-desktop" ] || has_window=yes
+	ui=$want_ui
 	# MOBIUS_INSTALL_TTY exists only so tests can supply a terminal; it is not documented.
 	tty=${MOBIUS_INSTALL_TTY:-/dev/tty}
-	if has_screen; then
-		ui_default=yes
-		ui_hint="[Y/n]"
-	else
-		ui_default=no
-		ui_hint="[y/N]"
+	if [ -z "$ui" ] && (exec 3<"$tty") 2>/dev/null; then
+		ask_ui 3<"$tty"
 	fi
-	ui=no
-	if (exec 3<"$tty") 2>/dev/null; then
-		printf 'Install the desktop window too? %s ' "$ui_hint"
-		ans=""
-		IFS= read -r ans <"$tty" 2>/dev/null || ans=""
-		case $ans in
-		y | Y | yes | YES | Yes) ui=yes ;;
-		n | N | no | NO | No) ui=no ;;
-		*) ui=$ui_default ;;
-		esac
-		say ""
-	else
-		say "No terminal to ask on; installing the daemon only (pass --ui to add the desktop window)."
-	fi
+	case $ui in
+	"")
+		window=$has_window
+		plugin=$has_plugin
+		if [ "$window$plugin" = nono ] && [ ! -e "$dir/mobius" ]; then
+			say "No terminal to ask on; installing headless. To add a UI, pass --ui desktop or --ui herdr."
+		else
+			say "No terminal to ask on; keeping the installed UI: $(ui_name). To switch, pass --ui."
+		fi
+		if [ "$plugin" = yes ] && ! herdr_ready; then
+			plugin=kept
+			warn "$herdr_problem. The herdr plugin was left as it is."
+		fi
+		return
+		;;
+	desktop) window=yes ;;
+	herdr)
+		herdr_ready ||
+			die "$herdr_problem. Install or update it (https://herdr.dev) and run again, or choose --ui desktop or --ui headless. Nothing was changed."
+		plugin=yes
+		;;
+	esac
+	chosen=1
 }
 
 # Sets base_url.
@@ -360,12 +474,13 @@ undo_swap() {
 }
 
 # swap_programs : put the staged programs in place, both or neither, and set
-# aside a window that --no-ui removes.
+# aside a window that a switch to headless removes. A switch to herdr keeps the
+# window until the plugin works; see ui_step.
 swap_programs() {
 	replace_program mobius || die "cannot replace $dir/mobius; the previous version is untouched."
-	if [ "$ui" = yes ]; then
+	if [ "$window" = yes ]; then
 		replace_program mobius-desktop || undo_swap "cannot replace $dir/mobius-desktop" mobius
-	elif [ "$want_ui" = no ] && [ -e "$dir/mobius-desktop" ]; then
+	elif [ "$chosen$plugin" = 1no ] && [ -e "$dir/mobius-desktop" ]; then
 		if [ -d "$dir/mobius-desktop" ] || ! mv -f "$dir/mobius-desktop" "$dir/.mobius-desktop.old.$$"; then
 			warn "could not remove $dir/mobius-desktop, which no longer matches mobius; delete it by hand."
 		else
@@ -376,7 +491,7 @@ swap_programs() {
 
 # undo_interrupted : undo a swap that was complete when the signal was noticed
 undo_interrupted() {
-	if [ "$ui" = yes ] || [ -e "$dir/.mobius-desktop.old.$$" ]; then
+	if [ "$window" = yes ] || [ -e "$dir/.mobius-desktop.old.$$" ]; then
 		undo_swap "interrupted" mobius mobius-desktop
 	fi
 	undo_swap "interrupted" mobius
@@ -394,13 +509,13 @@ install_all() {
 	say "Installing $version for $os/$arch into $dir"
 	fetch "$base_url/download/$version/checksums.txt" "$workdir/checksums.txt"
 	fetch_program mobius
-	if [ "$ui" = yes ]; then
+	if [ "$window" = yes ]; then
 		fetch_program mobius-desktop
 	fi
 
 	mkdir -p "$dir" || die "cannot create $dir. Set MOBIUS_INSTALL_DIR to a folder you can write to."
 	stage_program mobius
-	if [ "$ui" = yes ]; then
+	if [ "$window" = yes ]; then
 		stage_program mobius-desktop
 	fi
 
@@ -468,6 +583,39 @@ service_steps() {
 	esac
 }
 
+# ui_interrupted CODE : either UI may be there now, or both, but never neither.
+ui_interrupted() {
+	trap '' HUP INT TERM PIPE
+	printf 'install.sh: error: interrupted while changing the UI. Run this installer again to finish.\n' >&2
+	exit "$1"
+}
+
+# ui_step : install or remove the herdr plugin. The programs are final by now, so
+# a failure is reported at the end and changes nothing else.
+ui_step() {
+	[ "$plugin" = yes ] || [ "$chosen$plugin_left" = 1yes ] || return 0
+	trap 'ui_interrupted 129' HUP
+	trap 'ui_interrupted 130' INT
+	trap 'ui_interrupted 143' TERM
+	if [ "$plugin" = yes ]; then
+		say "Installing the herdr plugin..."
+		if ! "$dir/mobius" herdr install </dev/null; then
+			ui_error="installing the herdr plugin failed. Fix the error above, then run this installer again or \"mobius herdr install\"."
+			[ "$has_window" = no ] || ui_error="$ui_error The desktop window was kept."
+		elif [ "$chosen$has_window" = 1yes ]; then
+			if rm -f "$dir/mobius-desktop"; then
+				say "Removed the desktop window."
+			else
+				ui_error="could not remove $dir/mobius-desktop; delete it by hand."
+			fi
+		fi
+	else
+		say "Removing the herdr plugin..."
+		"$dir/mobius" herdr uninstall </dev/null ||
+			ui_error="removing the herdr plugin failed. Fix the error above, then run this installer again or \"mobius herdr uninstall\"."
+	fi
+}
+
 # same_file A B : also true through links. The inode number alone could match
 # across file systems, so the contents must match too.
 same_file() {
@@ -481,7 +629,7 @@ post_checks() {
 	command -v claude >/dev/null 2>&1 || warn "'claude' was not found on PATH. Install Claude Code and sign in before using the outer loop."
 	command -v gh >/dev/null 2>&1 || warn "'gh' was not found on PATH. Install the GitHub CLI and run 'gh auth login' before using GitHub sources."
 
-	if [ "$ui" = yes ] && [ "$os" = linux ] && command -v ldd >/dev/null 2>&1; then
+	if [ "$window" = yes ] && [ "$os" = linux ] && command -v ldd >/dev/null 2>&1; then
 		missing=$(ldd "$dir/mobius-desktop" </dev/null 2>&1 | awk '/not found/ { printf "%s ", $1 }')
 		if [ -n "$missing" ]; then
 			warn "the desktop window is missing libraries: $missing"
@@ -594,6 +742,12 @@ uninstall_all() {
 		say "Removing the background service..."
 		"$dir/mobius" service uninstall </dev/null ||
 			die "could not remove the background service; the programs were left in place. Fix the error above and run again."
+		detect_plugin
+		if [ "$plugin_left" = yes ]; then
+			say "Removing the herdr plugin..."
+			"$dir/mobius" herdr uninstall </dev/null ||
+				die "could not remove the herdr plugin; the programs were left in place. Fix the error above and run again."
+		fi
 	fi
 	rm -f "$dir/mobius" "$dir/mobius-desktop" || die "could not remove the programs from $dir. Check the folder's permissions."
 	say "Removed mobius and mobius-desktop from $dir. Your data in ~/.mobius was kept."
@@ -622,12 +776,22 @@ main() {
 	install_all
 	service_steps
 	post_checks
+	ui_step
 
 	if [ "$svc_failed" = 1 ]; then
 		printf 'install.sh: error: the programs are installed in %s but the background service is not. Fix the error above, then run "mobius service install".\n' "$dir" >&2
-		exit 1
 	fi
-	say "Done. Start it with 'mobius outer', or run 'mobius service install' to keep it running in the background."
+	if [ -n "$ui_error" ]; then
+		printf 'install.sh: error: %s\n' "$ui_error" >&2
+	fi
+	[ "$svc_failed" = 0 ] && [ -z "$ui_error" ] || exit 1
+
+	say "Done. UI: $(ui_name)."
+	[ "$window" = no ] || say "Open the window with 'mobius-desktop'."
+	[ "$plugin" = no ] || say "Open the board with 'mobius board', or with your herdr shortcut."
+	[ "$window$plugin" != nono ] || say "Open the dashboard in a browser: http://127.0.0.1:7745"
+	say "Start the daemon with 'mobius outer', or run 'mobius service install' to keep it running in the background."
+	say "To switch the UI, run this installer again."
 }
 
 main "$@"
