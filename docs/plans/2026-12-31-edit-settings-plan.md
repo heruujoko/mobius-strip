@@ -7,8 +7,6 @@ Status: requested 2026-12-31. Branch `feat/edit-settings`, stacked on `feat/herd
 | Setting | Key | Control | Accepted |
 |---|---|---|---|
 | Auto-send to inner loop | `outer.auto_signal_inner` | switch | true, false |
-| Run time limit | `outer.run_timeout` | text | 10s to 30m |
-| Max runs per hour | `outer.max_runs_per_hour` | number | 1 or more |
 | Grading model | `outer.grading_model` | text | a model name |
 | Source on or off | `ingester.NAME.enabled` | switch | true, false |
 | Schedule | `ingester.NAME.schedule` | text | 1m or more |
@@ -16,6 +14,8 @@ Status: requested 2026-12-31. Branch `feat/edit-settings`, stacked on `feat/herd
 | Repositories | `ingester.NAME.settings.repos` | list | `owner/repo`; only shown when the source has `repos` |
 
 **Stay read-only:** HTTP address and database (a wrong value cuts the panel off, and both need a restart), API token (a secret), allowed commands (they limit what an agent that reads public issue text may run), other source settings, and instructions.
+
+**Removed 2026-12-31, at the user's request:** the run time limit (`outer.run_timeout`) and the hourly run limit (`outer.max_runs_per_hour`). Both the settings and the limits are gone. What still bounds runs: each source runs on its own schedule (1 minute or more) and never twice at once, each command an agent runs has its own time limit, and mobius waits when Claude reports a usage limit. A Claude run that hangs keeps its source busy until the daemon restarts; other sources continue.
 
 ## `mobius settings set KEY=VALUE...`
 

@@ -192,7 +192,7 @@ Anyone can write an issue on a public repo, so issue text is untrusted.
 - **Fetching agent:** has no shell and no file access. It asks mobius to run a command, and mobius runs it only if it matches `allowed_commands`. It can also submit problems, and nothing else. It gets none of the user's personal Claude setup. (Tested: giving Claude its own shell with an allowed list is not enough, because it still ran `id`, which was not listed.)
 - **Grading agent:** has no tools. The worst a malicious issue can do there is get a wrong grade.
 - **Dashboard:** shows issue text as plain text, and only answers on the local machine.
-- **Limits:** 5 minutes per run, at most 30 runs per hour, and no grading call when nothing is new.
+- **Limits:** no grading call when nothing is new. (The 5-minute run limit and the 30 runs per hour limit were removed on 2026-12-31.)
 
 **Scope belongs to the adopter.** An ingester can read whatever its CLI login can access, public or private. Which repos it should read is set by `SKILL.md` and `[settings]`. Mobius passes these to the agent but does not enforce them. So a malicious issue could persuade the agent to read another repo the CLI login can access, and that text would reach Claude and the local board. The agent has no command for posting it elsewhere. Adopters who need a hard limit can narrow `allowed_commands` or use a login with less access.
 
