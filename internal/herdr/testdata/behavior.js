@@ -142,9 +142,9 @@ const tests = {
 
     call(view, "run-busy\u202e", "on_click");
     assert.equal(app.execs.at(-1).at(-1), "busy\u202e");
-    finish({ code: 1, stdout: '{"error":{"kind":"other","message":"hourly run limit"}}', stderr: "" });
+    finish({ code: 1, stdout: '{"error":{"kind":"other","message":"ingester is busy"}}', stderr: "" });
     await settle();
-    has(view, "Could not start busy: hourly run limit");
+    has(view, "Could not start busy: ingester is busy");
     for (const [id, disabled] of [["github-issues", false], ["busy\u202e", true], ["off", true], ["bad", false]]) {
       const button = find(draw(view), `run-${id}`);
       assert.equal(button.calls.find(([n]) => n === "disabled")[1], disabled, id);
@@ -305,10 +305,8 @@ const tests = {
     const view = start();
     await settle();
     call(view, "tab-settings", "on_click");
-    has(view, "General", "Read-only values are changed in the files under /home/u/.mobius", "Read only", "Auto-send to inner loop", "Run time limit", "Max runs per hour", "Grading model", "HTTP address", "127.0.0.1:7745", "gh issue list\ngh issue view", "Settings · Your override", '"mode": "fast"', "Ingester instructions · Default", "# Skill\n\nDo it.", "Grading instructions · Default");
-    lacks(view, "General · Read only", '"repos"');
-    assert.equal(findInput(view, "outer.run_timeout").value(), "10m");
-    assert.equal(findInput(view, "outer.max_runs_per_hour").value(), "4");
+    has(view, "General", "Read-only values are changed in the files under /home/u/.mobius", "Read only", "Auto-send to inner loop", "Grading model", "HTTP address", "127.0.0.1:7745", "gh issue list\ngh issue view", "Settings · Your override", '"mode": "fast"', "Ingester instructions · Default", "# Skill\n\nDo it.", "Grading instructions · Default");
+    lacks(view, "General · Read only", '"repos"', "Run time limit", "Max runs per hour");
     assert.equal(findInput(view, "outer.grading_model").value(), "sonnet");
     assert.equal(findInput(view, "ingester.github-issues.schedule").value(), "10m0s");
     assert.equal(find(draw(view), "save-general"), null, "save bar hidden without drafts");
@@ -330,20 +328,20 @@ const tests = {
     await settle();
     call(view, "tab-settings", "on_click");
     const countBefore = app.inputStates.length;
-    const timeoutInput = findInput(view, "outer.run_timeout");
+    const modelInput = findInput(view, "outer.grading_model");
     const busyModelInput = findInput(view, "ingester.busy\u202e.model");
-    timeoutInput.focus();
-    timeoutInput.type("2m");
+    modelInput.focus();
+    modelInput.type("opus");
     has(view, "Save", "Cancel");
 
     // Change daemon value while draft exists; draft and InputState must survive.
-    s.general.run_timeout = "20m";
-    s.general.grading_model = "opus";
+    s.general.grading_model = "haiku";
+    s.ingesters[0].model = "opus";
     await poll();
     assert.equal(app.inputStates.length, countBefore, "no InputState recreated on poll");
-    assert.equal(findInput(view, "outer.run_timeout"), timeoutInput, "same InputState instance");
-    assert.equal(timeoutInput.value(), "2m", "draft kept over poll");
-    assert.equal(findInput(view, "outer.grading_model").value(), "opus", "un-drafted field updated");
+    assert.equal(findInput(view, "outer.grading_model"), modelInput, "same InputState instance");
+    assert.equal(modelInput.value(), "opus", "draft kept over poll");
+    assert.equal(findInput(view, "ingester.busy\u202e.model").value(), "opus", "un-drafted field updated");
 
     // Edit another section using run_name.
     busyModelInput.type("sonnet");
@@ -356,7 +354,7 @@ const tests = {
     call(view, "save-general", "on_click");
     await settle();
     const generalCall = calls.filter(a => a[0] === "settings").at(-1);
-    assert.deepEqual(generalCall, ["settings", "set", "--json", "outer.run_timeout=2m"]);
+    assert.deepEqual(generalCall, ["settings", "set", "--json", "outer.grading_model=opus"]);
   },
 
   async "save errors keep draft, saving disables controls, cancel resets"() {
@@ -369,17 +367,17 @@ const tests = {
     const view = start({ exec: app.exec });
     await settle();
     call(view, "tab-settings", "on_click");
-    const timeoutInput = findInput(view, "outer.run_timeout");
-    timeoutInput.type("1s");
+    const modelInput = findInput(view, "outer.grading_model");
+    modelInput.type("-bad");
     call(view, "save-general", "on_click");
     has(view, "Saving…");
     assert.equal(isDisabled(view, "save-general"), true);
     assert.equal(isDisabled(view, "cancel-general"), true);
 
-    finishSave({ code: 1, stdout: '{"error":{"kind":"invalid","message":"outer.run_timeout must be between 10s and 30m"}}\n', stderr: "" });
+    finishSave({ code: 1, stdout: '{"error":{"kind":"invalid","message":"outer.grading_model must be a valid model name"}}\n', stderr: "" });
     await settle();
-    has(view, "outer.run_timeout must be between 10s and 30m");
-    assert.equal(timeoutInput.value(), "1s", "draft kept on error");
+    has(view, "outer.grading_model must be a valid model name");
+    assert.equal(modelInput.value(), "-bad", "draft kept on error");
     assert.equal(isDisabled(view, "save-general"), false);
 
     // Unexpected output uses explain().
@@ -387,7 +385,7 @@ const tests = {
     call(view, "save-general", "on_click");
     await settle();
     has(view, "unexpected answer");
-    assert.equal(timeoutInput.value(), "1s");
+    assert.equal(modelInput.value(), "-bad");
 
     // Exec failure uses explain().
     app.exec = async args => { if (args[0] === "settings") throw new Error("ENOENT"); return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" }; };
@@ -397,7 +395,7 @@ const tests = {
 
     // Cancel clears draft and error and resets value.
     call(view, "cancel-general", "on_click");
-    assert.equal(timeoutInput.value(), "10m");
+    assert.equal(modelInput.value(), "sonnet");
     assert.equal(find(draw(view), "save-general"), null);
     lacks(view, "Could not run /opt/mobius");
   },
@@ -491,7 +489,7 @@ const tests = {
     // Open details beside settings (wide default width renders both).
     view.select("a", cx);
     has(view, "Card details");
-    const input = findInput(view, "outer.run_timeout");
+    const input = findInput(view, "outer.grading_model");
     input.focus();
     call(view, "mobius", "on_key_down", { key: "escape" });
     assert.equal(input.blurCalls, 1);
@@ -515,9 +513,9 @@ const tests = {
     s.ingesters = [s.ingesters[0]];
     await poll();
     assert.equal(customSchedule.released, true);
-    const timeoutInput = findInput(view, "outer.run_timeout");
+    const modelInput = findInput(view, "outer.grading_model");
     call(view, "tab-loops", "on_click");
-    assert.equal(timeoutInput.released, true);
+    assert.equal(modelInput.released, true);
   },
 
   async "model helpers: durations, save parsing, loose repo validation, closeAction"() {
@@ -568,15 +566,15 @@ const tests = {
     assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "ingester.github-issues.settings.repos=a/b,c/d"]);
 
     // Text field baseline updated by daemon: typing old value "10m" and pressing Enter saves it.
-    const timeoutInput = findInput(view, "outer.run_timeout");
-    s.general.run_timeout = "20m";
+    const scheduleInput = findInput(view, "ingester.github-issues.schedule");
+    s.ingesters[0].schedule = "20m0s";
     await poll();
-    assert.equal(timeoutInput.value(), "20m");
-    timeoutInput.type("10m");
-    assert.ok(find(draw(view), "save-general"), "Save bar must appear when typing previous baseline");
-    timeoutInput.submit();
+    assert.equal(scheduleInput.value(), "20m0s");
+    scheduleInput.type("10m");
+    assert.ok(find(draw(view), "save-ingester:github-issues"), "Save bar must appear when typing previous baseline");
+    scheduleInput.submit();
     await settle();
-    assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "outer.run_timeout=10m"]);
+    assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "ingester.github-issues.schedule=10m"]);
 
     // Handlers firing after their section/field disappears must do nothing.
     const customSchedule = findInput(view, "ingester.custom.schedule");
@@ -612,33 +610,34 @@ const tests = {
     const view = start({ exec: app.exec });
     await settle();
     call(view, "tab-settings", "on_click");
-    const timeoutInput = findInput(view, "outer.run_timeout");
-    const maxRunsInput = findInput(view, "outer.max_runs_per_hour");
-    const modelInput = findInput(view, "outer.grading_model");
+    const scheduleInput = findInput(view, "ingester.github-issues.schedule");
+    const modelInput = findInput(view, "ingester.github-issues.model");
+    const repoAdd = findInput(view, "ingester:github-issues:repo-add");
 
-    timeoutInput.type("2m");
-    maxRunsInput.type("8");
-    call(view, "save-general", "on_click");
-    assert.equal(isDisabled(view, "save-general"), true);
+    scheduleInput.type("2m");
+    modelInput.type("opus");
+    call(view, "save-ingester:github-issues", "on_click");
+    assert.equal(isDisabled(view, "save-ingester:github-issues"), true);
 
     // Edit same field and another field while save is in flight.
-    timeoutInput.type("3m");
-    modelInput.type("opus");
+    scheduleInput.type("3m");
+    repoAdd.type("org/in-flight");
+    repoAdd.submit();
     finishSave({ code: 0, stdout: '{"ok":true}', stderr: "" });
     await settle();
 
-    assert.equal(timeoutInput.value(), "3m", "in-flight edit to saved field kept");
-    assert.equal(modelInput.value(), "opus", "in-flight edit to other field kept");
-    assert.equal(maxRunsInput.value(), "8", "saved value kept as pending");
-    assert.equal(isDisabled(view, "save-general"), false, "Save bar stays visible and enabled");
-    assert.equal(view.drafts.general?.["outer.max_runs_per_hour"], undefined, "saved field dropped from draft");
+    assert.equal(scheduleInput.value(), "3m", "in-flight edit to saved field kept");
+    has(view, "org/in-flight");
+    assert.equal(modelInput.value(), "opus", "saved value kept as pending");
+    assert.equal(isDisabled(view, "save-ingester:github-issues"), false, "Save bar stays visible and enabled");
+    assert.equal(view.drafts["ingester:github-issues"]?.["ingester.github-issues.model"], undefined, "saved field dropped from draft");
 
     // Saving again sends only the remaining edits.
-    call(view, "save-general", "on_click");
+    call(view, "save-ingester:github-issues", "on_click");
     finishSave({ code: 0, stdout: '{"ok":true}', stderr: "" });
     await settle();
-    assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "outer.run_timeout=3m", "outer.grading_model=opus"]);
-    assert.equal(find(draw(view), "save-general"), null, "Save bar hides once all drafts match saved");
+    assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "ingester.github-issues.schedule=3m", "ingester.github-issues.settings.repos=a/b,c/d,org/in-flight"]);
+    assert.equal(find(draw(view), "save-ingester:github-issues"), null, "Save bar hides once all drafts match saved");
 
     // Section removed while save is in flight does not leave stale draft/pending/sectionState.
     const customSchedule = findInput(view, "ingester.custom.schedule");

@@ -74,7 +74,7 @@ func newFakeAPI() *fakeAPI {
 			Ingesters: []outer.IngesterStatus{{Name: "github-issues", Enabled: true, State: "waiting", NextRun: &next,
 				LastRun: &outer.LastRun{Status: "success", Found: 3, CostUSD: 0.125, FinishedAt: &finished}}},
 		},
-		settings: outer.SettingsView{ConfigDir: "/home/a/.mobius", General: outer.GeneralSettings{RunTimeout: "5m", MaxRunsPerHour: 30},
+		settings: outer.SettingsView{ConfigDir: "/home/a/.mobius", General: outer.GeneralSettings{GradingModel: "sonnet"},
 			Ingesters: []outer.IngesterSettings{{Name: "github-issues", Enabled: true, Settings: map[string]any{"repos": []any{"acme/<app>"}}, SettingsSource: "override", Skill: "Read issues"}},
 			Grading:   outer.GradingSettings{Text: "P0 is urgent"}},
 	}
@@ -172,8 +172,11 @@ func TestSettingsPage(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 60})
 	finish(m, m.poll())
 	finish(m, press(m, "tab"))
-	wantText(t, m, "[Settings]", "Read only", "/home/a/.mobius", "Run time limit: 5m", "Max runs per hour: 30", "API token set: No",
+	wantText(t, m, "[Settings]", "Read only", "/home/a/.mobius", "Grading model: sonnet", "API token set: No",
 		"Settings · Your override", `"acme/<app>"`, "Ingester instructions · Default", "Read issues", "P0 is urgent")
+	if got := screen(t, m); strings.Contains(got, "Run time limit") || strings.Contains(got, "Max runs per hour") {
+		t.Errorf("removed limit shown in settings:\n%s", got)
+	}
 	if isQuit(press(m, "esc")) || m.page != loopsPage {
 		t.Error("esc must go back to the board")
 	}
@@ -230,9 +233,9 @@ func TestRunNow(t *testing.T) {
 	if strings.Contains(screen(t, m), "Run requested") {
 		t.Error("the message stays")
 	}
-	api.change(func() { api.runError = "hourly run\x1b[2J limit" })
+	api.change(func() { api.runError = "ingester is\x1b[2J busy" })
 	finish(m, press(m, "r"))
-	wantText(t, m, "Could not start github-issues: hourly run limit")
+	wantText(t, m, "Could not start github-issues: ingester is busy")
 }
 
 func TestRunPicker(t *testing.T) {

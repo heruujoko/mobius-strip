@@ -240,14 +240,6 @@ func (s *Store) LastIngesterRun(ctx context.Context, ingester string) (*domain.O
 	return &run, nil
 }
 
-func (s *Store) CountOuterRunsSince(ctx context.Context, t time.Time) (int, error) {
-	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM outer_runs WHERE started_at>=?`, formatTime(t)).Scan(&n); err != nil {
-		return 0, fmt.Errorf("count outer runs: %w", err)
-	}
-	return n, nil
-}
-
 func (s *Store) FailInterruptedRuns(ctx context.Context) (int, error) {
 	now := time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `UPDATE outer_runs SET status='failed',payload_json=json_set(payload_json,'$.status','failed','$.error','stopped before it finished; it will run again on schedule','$.finished_at',?) WHERE status='running'`, now.Format(time.RFC3339Nano))

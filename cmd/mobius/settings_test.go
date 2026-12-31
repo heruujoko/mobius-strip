@@ -52,9 +52,24 @@ func TestSettingsCLI(t *testing.T) {
 	}
 
 	// Plain text success and --json error kinds.
-	code, out, errOut = runSettingsTest("set", "outer.max_runs_per_hour=7")
+	code, out, errOut = runSettingsTest("set", "outer.grading_model=haiku")
 	if code != 0 || errOut != "" || !strings.Contains(out, "Saved") {
 		t.Fatalf("plain ok: exit=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Removed limit keys are rejected as invalid unknown keys.
+	for _, kv := range []string{"outer.run_timeout=2m", "outer.max_runs_per_hour=7"} {
+		code, out, errOut = runSettingsTest("set", "--json", kv)
+		if code != 1 || errOut != "" {
+			t.Fatalf("%s: exit=%d out=%q err=%q", kv, code, out, errOut)
+		}
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("bad json: %v %q", err, out)
+		}
+		errObj, _ := got["error"].(map[string]any)
+		if errObj["kind"] != "invalid" {
+			t.Fatalf("%s: want invalid kind, got %v", kv, got)
+		}
 	}
 
 	code, out, errOut = runSettingsTest("set", "--json", "daemon.api_token=never-show-this")
@@ -70,10 +85,10 @@ func TestSettingsCLI(t *testing.T) {
 	}
 
 	// Inline table produces "other" error.
-	if err := os.WriteFile(cfgPath, []byte("outer = { run_timeout = \"5m\" }\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("outer = { grading_model = \"sonnet\" }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ = runSettingsTest("set", "--json", "outer.run_timeout=2m")
+	code, out, _ = runSettingsTest("set", "--json", "outer.grading_model=opus")
 	if code != 1 {
 		t.Fatalf("inline table exit = %d, out=%q", code, out)
 	}

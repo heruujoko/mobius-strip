@@ -57,12 +57,10 @@ func TestSetAllMobiusKeysInVariousStates(t *testing.T) {
 			missing: true,
 			assign: []Assignment{
 				{Key: "outer.auto_signal_inner", Value: "true"},
-				{Key: "outer.run_timeout", Value: "2m"},
-				{Key: "outer.max_runs_per_hour", Value: "12"},
 				{Key: "outer.grading_model", Value: "opus"},
 			},
 			check: func(t *testing.T, cfg config.Config, raw string) {
-				if !cfg.Outer.AutoSignalInner || cfg.Outer.RunTimeout != "2m" || cfg.Outer.MaxRunsPerHour != 12 || cfg.Outer.GradingModel != "opus" {
+				if !cfg.Outer.AutoSignalInner || cfg.Outer.GradingModel != "opus" {
 					t.Fatalf("unexpected outer config: %+v", cfg.Outer)
 				}
 				if strings.Contains(raw, "daemon") || strings.Contains(raw, "http_addr") {
@@ -73,20 +71,20 @@ func TestSetAllMobiusKeysInVariousStates(t *testing.T) {
 		{
 			name:    "empty file",
 			initial: "",
-			assign:  []Assignment{{Key: "outer.run_timeout", Value: "10s"}},
+			assign:  []Assignment{{Key: "outer.grading_model", Value: "haiku"}},
 			check: func(t *testing.T, cfg config.Config, raw string) {
-				if cfg.Outer.RunTimeout != "10s" {
-					t.Fatalf("run_timeout = %q", cfg.Outer.RunTimeout)
+				if cfg.Outer.GradingModel != "haiku" {
+					t.Fatalf("grading_model = %q", cfg.Outer.GradingModel)
 				}
 			},
 		},
 		{
 			name:    "commented file",
 			initial: "# top comment\n# another comment\n",
-			assign:  []Assignment{{Key: "outer.max_runs_per_hour", Value: "1"}},
+			assign:  []Assignment{{Key: "outer.auto_signal_inner", Value: "true"}},
 			check: func(t *testing.T, cfg config.Config, raw string) {
-				if cfg.Outer.MaxRunsPerHour != 1 {
-					t.Fatalf("max_runs_per_hour = %d", cfg.Outer.MaxRunsPerHour)
+				if !cfg.Outer.AutoSignalInner {
+					t.Fatalf("auto_signal_inner = %v", cfg.Outer.AutoSignalInner)
 				}
 				if !strings.Contains(raw, "# top comment\n# another comment\n") {
 					t.Fatalf("comments lost:\n%s", raw)
@@ -103,8 +101,6 @@ func TestSetAllMobiusKeysInVariousStates(t *testing.T) {
 				"",
 				"[outer]",
 				"auto_signal_inner = false # keep comment",
-				`run_timeout = "5m"`,
-				"max_runs_per_hour = 30",
 				`grading_model = "sonnet"`,
 				"",
 				"[plate]",
@@ -116,7 +112,7 @@ func TestSetAllMobiusKeysInVariousStates(t *testing.T) {
 				{Key: "outer.grading_model", Value: "claude-opus-4-6[1m]"},
 			},
 			check: func(t *testing.T, cfg config.Config, raw string) {
-				if !cfg.Outer.AutoSignalInner || cfg.Outer.GradingModel != "claude-opus-4-6[1m]" || cfg.Outer.RunTimeout != "5m" || cfg.Outer.MaxRunsPerHour != 30 {
+				if !cfg.Outer.AutoSignalInner || cfg.Outer.GradingModel != "claude-opus-4-6[1m]" {
 					t.Fatalf("unexpected outer config: %+v", cfg.Outer)
 				}
 				if cfg.Daemon.APIToken != "super-secret-token" || cfg.Plate.MaxConcurrentTasks != 4 {
@@ -281,17 +277,17 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 	t.Run("dotted keys edit and sibling insert", func(t *testing.T) {
 		home := t.TempDir()
 		p := mobiusPath(home)
-		initial := "outer.grading_model = \"sonnet\" # keep\nouter.max_runs_per_hour = 5\ndaemon.max_wakes_per_hour = 10\n"
+		initial := "outer.grading_model = \"sonnet\" # keep\ndaemon.max_wakes_per_hour = 10\n"
 		writeFileMode(t, p, initial, 0o600)
 		err := Set(home, []Assignment{
 			{Key: "outer.grading_model", Value: "opus"},
-			{Key: "outer.run_timeout", Value: "3m"},
+			{Key: "outer.auto_signal_inner", Value: "true"},
 		}, Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		got := readFile(t, p)
-		want := "outer.grading_model = \"opus\" # keep\nouter.max_runs_per_hour = 5\nouter.run_timeout = \"3m\"\ndaemon.max_wakes_per_hour = 10\n"
+		want := "outer.grading_model = \"opus\" # keep\nouter.auto_signal_inner = true\ndaemon.max_wakes_per_hour = 10\n"
 		if got != want {
 			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
 		}
@@ -300,17 +296,17 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 	t.Run("quoted keys preserved", func(t *testing.T) {
 		home := t.TempDir()
 		p := mobiusPath(home)
-		initial := "[\"outer\"]\n\"run_timeout\" = '5m'\n'max_runs_per_hour' = 7\n"
+		initial := "[\"outer\"]\n\"grading_model\" = 'sonnet'\n'auto_signal_inner' = false\n"
 		writeFileMode(t, p, initial, 0o600)
 		err := Set(home, []Assignment{
-			{Key: "outer.run_timeout", Value: "1m"},
-			{Key: "outer.max_runs_per_hour", Value: "9"},
+			{Key: "outer.grading_model", Value: "opus"},
+			{Key: "outer.auto_signal_inner", Value: "true"},
 		}, Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		got := readFile(t, p)
-		want := "[\"outer\"]\n\"run_timeout\" = \"1m\"\n'max_runs_per_hour' = 9\n"
+		want := "[\"outer\"]\n\"grading_model\" = \"opus\"\n'auto_signal_inner' = true\n"
 		if got != want {
 			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
 		}
@@ -349,17 +345,17 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 	t.Run("CRLF line endings preserved", func(t *testing.T) {
 		home := t.TempDir()
 		p := mobiusPath(home)
-		initial := "# crlf\r\n[outer]\r\nrun_timeout = \"5m\"\r\n"
+		initial := "# crlf\r\n[outer]\r\ngrading_model = \"sonnet\"\r\n"
 		writeFileMode(t, p, initial, 0o600)
 		err := Set(home, []Assignment{
-			{Key: "outer.run_timeout", Value: "2m"},
-			{Key: "outer.max_runs_per_hour", Value: "8"},
+			{Key: "outer.grading_model", Value: "opus"},
+			{Key: "outer.auto_signal_inner", Value: "true"},
 		}, Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		got := readFile(t, p)
-		want := "# crlf\r\n[outer]\r\nrun_timeout = \"2m\"\r\nmax_runs_per_hour = 8\r\n"
+		want := "# crlf\r\n[outer]\r\ngrading_model = \"opus\"\r\nauto_signal_inner = true\r\n"
 		if got != want {
 			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
 		}
@@ -368,18 +364,18 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 	t.Run("no final newline preserved on edit and insert", func(t *testing.T) {
 		home := t.TempDir()
 		p := mobiusPath(home)
-		initial := "[outer]\nrun_timeout = \"5m\""
+		initial := "[outer]\ngrading_model = \"sonnet\""
 		writeFileMode(t, p, initial, 0o600)
-		if err := Set(home, []Assignment{{Key: "outer.run_timeout", Value: "4m"}}, Options{}); err != nil {
-			t.Fatal(err)
-		}
-		if got := readFile(t, p); got != "[outer]\nrun_timeout = \"4m\"" {
-			t.Fatalf("got %q", got)
-		}
 		if err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "haiku"}}, Options{}); err != nil {
 			t.Fatal(err)
 		}
-		if got := readFile(t, p); got != "[outer]\nrun_timeout = \"4m\"\ngrading_model = \"haiku\"" {
+		if got := readFile(t, p); got != "[outer]\ngrading_model = \"haiku\"" {
+			t.Fatalf("got %q", got)
+		}
+		if err := Set(home, []Assignment{{Key: "outer.auto_signal_inner", Value: "true"}}, Options{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, p); got != "[outer]\ngrading_model = \"haiku\"\nauto_signal_inner = true" {
 			t.Fatalf("got %q", got)
 		}
 	})
@@ -394,14 +390,14 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 			{
 				name:    "mobius outer inline table edit",
 				pathFn:  mobiusPath,
-				initial: "outer = { run_timeout = \"5m\" }\n",
-				assign:  Assignment{Key: "outer.run_timeout", Value: "2m"},
+				initial: "outer = { grading_model = \"sonnet\" }\n",
+				assign:  Assignment{Key: "outer.grading_model", Value: "opus"},
 			},
 			{
 				name:    "mobius outer inline table add",
 				pathFn:  mobiusPath,
-				initial: "outer = { run_timeout = \"5m\" }\n",
-				assign:  Assignment{Key: "outer.grading_model", Value: "opus"},
+				initial: "outer = { grading_model = \"sonnet\" }\n",
+				assign:  Assignment{Key: "outer.auto_signal_inner", Value: "true"},
 			},
 			{
 				name:    "ingester settings inline table",
@@ -461,9 +457,9 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 	t.Run("setting with dot inside single quoted key is not treated as table", func(t *testing.T) {
 		home := t.TempDir()
 		p := mobiusPath(home)
-		initial := "[outer]\n\"outer.run_timeout\" = \"5m\"\n"
+		initial := "[outer]\n\"outer.grading_model\" = \"sonnet\"\n"
 		writeFileMode(t, p, initial, 0o600)
-		err := Set(home, []Assignment{{Key: "outer.run_timeout", Value: "2m"}}, Options{})
+		err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{})
 		if err == nil {
 			t.Fatal("expected unknown field error from real loader")
 		}
@@ -503,10 +499,10 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 	})
 
 	t.Run("array table refused directly by editor", func(t *testing.T) {
-		_, err := editTOML([]byte("[[outer]]\nrun_timeout = \"5m\"\n"), "/x/mobius.toml", []fieldEdit{
-			{displayKey: "outer.run_timeout", table: []string{"outer"}, leaf: "run_timeout", valueTOML: "\"2m\""},
+		_, err := editTOML([]byte("[[outer]]\ngrading_model = \"sonnet\"\n"), "/x/mobius.toml", []fieldEdit{
+			{displayKey: "outer.grading_model", table: []string{"outer"}, leaf: "grading_model", valueTOML: "\"opus\""},
 		})
-		if err == nil || !strings.Contains(err.Error(), "outer.run_timeout") || !strings.Contains(err.Error(), "mobius.toml") {
+		if err == nil || !strings.Contains(err.Error(), "outer.grading_model") || !strings.Contains(err.Error(), "mobius.toml") {
 			t.Fatalf("expected array table refusal naming file and key, got: %v", err)
 		}
 	})
@@ -535,13 +531,8 @@ func TestInvalidRefusalsLeaveFileUntouchedAndHideSecrets(t *testing.T) {
 		{name: "duplicate key", assign: []Assignment{{Key: "outer.grading_model", Value: "haiku"}, {Key: "outer.grading_model", Value: "opus"}}, wantKind: "invalid"},
 		{name: "empty assignments", assign: nil, wantKind: "invalid"},
 		{name: "bad bool", assign: []Assignment{{Key: "outer.auto_signal_inner", Value: "yes"}}, wantKind: "invalid"},
-		{name: "timeout too short", assign: []Assignment{{Key: "outer.run_timeout", Value: "9s"}}, wantKind: "invalid"},
-		{name: "timeout too long", assign: []Assignment{{Key: "outer.run_timeout", Value: "31m"}}, wantKind: "invalid"},
-		{name: "timeout bad syntax", assign: []Assignment{{Key: "outer.run_timeout", Value: "fast"}}, wantKind: "invalid"},
-		{name: "max_runs zero", assign: []Assignment{{Key: "outer.max_runs_per_hour", Value: "0"}}, wantKind: "invalid"},
-		{name: "max_runs negative", assign: []Assignment{{Key: "outer.max_runs_per_hour", Value: "-3"}}, wantKind: "invalid"},
-		{name: "max_runs float", assign: []Assignment{{Key: "outer.max_runs_per_hour", Value: "2.5"}}, wantKind: "invalid"},
-		{name: "max_runs underscore", assign: []Assignment{{Key: "outer.max_runs_per_hour", Value: "1_0"}}, wantKind: "invalid"},
+		{name: "removed run_timeout", assign: []Assignment{{Key: "outer.run_timeout", Value: "2m"}}, wantKind: "invalid"},
+		{name: "removed max_runs_per_hour", assign: []Assignment{{Key: "outer.max_runs_per_hour", Value: "7"}}, wantKind: "invalid"},
 		{name: "model starts with dash", assign: []Assignment{{Key: "outer.grading_model", Value: "-opus"}}, wantKind: "invalid"},
 		{name: "model empty", assign: []Assignment{{Key: "outer.grading_model", Value: ""}}, wantKind: "invalid"},
 		{name: "model whitespace", assign: []Assignment{{Key: "outer.grading_model", Value: "opus 4"}}, wantKind: "invalid"},
@@ -596,7 +587,7 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 		home := t.TempDir()
 		realDir := t.TempDir()
 		realFile := filepath.Join(realDir, "real-mobius.toml")
-		writeFileMode(t, realFile, "[outer]\nrun_timeout = \"5m\"\n", 0o640)
+		writeFileMode(t, realFile, "[outer]\ngrading_model = \"sonnet\"\n", 0o640)
 		linkPath := mobiusPath(home)
 		if err := os.MkdirAll(filepath.Dir(linkPath), 0o700); err != nil {
 			t.Fatal(err)
@@ -604,7 +595,7 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 		if err := os.Symlink(realFile, linkPath); err != nil {
 			t.Fatal(err)
 		}
-		if err := Set(home, []Assignment{{Key: "outer.run_timeout", Value: "2m"}}, Options{}); err != nil {
+		if err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{}); err != nil {
 			t.Fatal(err)
 		}
 		linfo, err := os.Lstat(linkPath)
@@ -621,7 +612,7 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 		if rinfo.Mode().Perm() != 0o640 {
 			t.Fatalf("mode = %o, want 0640", rinfo.Mode().Perm())
 		}
-		if got := readFile(t, realFile); got != "[outer]\nrun_timeout = \"2m\"\n" {
+		if got := readFile(t, realFile); got != "[outer]\ngrading_model = \"opus\"\n" {
 			t.Fatalf("got %q", got)
 		}
 	})
@@ -636,7 +627,7 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 		if err := os.Symlink(missing, linkPath); err != nil {
 			t.Fatal(err)
 		}
-		if err := Set(home, []Assignment{{Key: "outer.run_timeout", Value: "2m"}}, Options{}); err == nil {
+		if err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{}); err == nil {
 			t.Fatal("expected error for dangling symlink")
 		}
 		if _, err := os.Stat(missing); !os.IsNotExist(err) {
@@ -647,9 +638,9 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 	t.Run("existing file changed meanwhile stops", func(t *testing.T) {
 		home := t.TempDir()
 		p := mobiusPath(home)
-		writeFileMode(t, p, "[outer]\nrun_timeout = \"5m\"\n", 0o600)
-		concurrent := "[outer]\nrun_timeout = \"10m\"\n"
-		err := Set(home, []Assignment{{Key: "outer.run_timeout", Value: "2m"}}, Options{
+		writeFileMode(t, p, "[outer]\ngrading_model = \"sonnet\"\n", 0o600)
+		concurrent := "[outer]\ngrading_model = \"haiku\"\n"
+		err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{
 			BeforeReplace: func(path string) {
 				_ = os.WriteFile(path, []byte(concurrent), 0o600)
 			},
@@ -667,8 +658,8 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 
 	t.Run("missing file created meanwhile stops", func(t *testing.T) {
 		home := t.TempDir()
-		concurrent := "[outer]\nrun_timeout = \"10m\"\n"
-		err := Set(home, []Assignment{{Key: "outer.run_timeout", Value: "2m"}}, Options{
+		concurrent := "[outer]\ngrading_model = \"haiku\"\n"
+		err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{
 			BeforeReplace: func(path string) {
 				_ = os.MkdirAll(filepath.Dir(path), 0o700)
 				_ = os.WriteFile(path, []byte(concurrent), 0o600)
@@ -688,14 +679,14 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 		}
 		home := t.TempDir()
 		p := mobiusPath(home)
-		initial := "[outer]\nrun_timeout = \"5m\"\n"
+		initial := "[outer]\ngrading_model = \"sonnet\"\n"
 		writeFileMode(t, p, initial, 0o600)
 		dir := filepath.Dir(p)
 		if err := os.Chmod(dir, 0o500); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-		err := Set(home, []Assignment{{Key: "outer.run_timeout", Value: "2m"}}, Options{})
+		err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{})
 		if err == nil {
 			t.Fatal("expected error for read-only folder")
 		}
@@ -709,9 +700,9 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 }
 
 func TestDiffCheckRejectsUnexpectedChanges(t *testing.T) {
-	oldBytes := []byte("[daemon]\napi_token = \"s3cret\"\n[outer]\nrun_timeout = \"5m\"\n")
-	tampered := []byte("[daemon]\napi_token = \"changed\"\n[outer]\nrun_timeout = \"2m\"\n")
-	parsed, err := parseAssignments([]Assignment{{Key: "outer.run_timeout", Value: "2m"}})
+	oldBytes := []byte("[daemon]\napi_token = \"s3cret\"\n[outer]\ngrading_model = \"sonnet\"\n")
+	tampered := []byte("[daemon]\napi_token = \"changed\"\n[outer]\ngrading_model = \"opus\"\n")
+	parsed, err := parseAssignments([]Assignment{{Key: "outer.grading_model", Value: "opus"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,7 +727,7 @@ func (a *fakeOuterAgent) Run(_ context.Context, spec driver.SpawnSpec) (driver.C
 func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 	home := t.TempDir()
 	cfgPath := mobiusPath(home)
-	writeFileMode(t, cfgPath, "[outer]\nauto_signal_inner = false\nrun_timeout = \"5m\"\nmax_runs_per_hour = 5\ngrading_model = \"sonnet\"\n", 0o600)
+	writeFileMode(t, cfgPath, "[outer]\nauto_signal_inner = false\ngrading_model = \"sonnet\"\n", 0o600)
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "outer.db"))
 	if err != nil {
@@ -770,7 +761,7 @@ func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.General.AutoSignalInner || before.General.RunTimeout != "5m" || before.General.MaxRunsPerHour != 5 || before.General.GradingModel != "sonnet" {
+	if before.General.AutoSignalInner || before.General.GradingModel != "sonnet" {
 		t.Fatalf("unexpected initial general settings: %+v", before.General)
 	}
 	if len(before.Ingesters) != 1 || before.Ingesters[0].Enabled {
@@ -779,8 +770,6 @@ func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 
 	if err := Set(home, []Assignment{
 		{Key: "outer.auto_signal_inner", Value: "true"},
-		{Key: "outer.run_timeout", Value: "2m"},
-		{Key: "outer.max_runs_per_hour", Value: "12"},
 		{Key: "outer.grading_model", Value: "opus"},
 	}, Options{}); err != nil {
 		t.Fatal(err)
@@ -798,7 +787,7 @@ func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !after.General.AutoSignalInner || after.General.RunTimeout != "2m" || after.General.MaxRunsPerHour != 12 || after.General.GradingModel != "opus" {
+	if !after.General.AutoSignalInner || after.General.GradingModel != "opus" {
 		t.Fatalf("service did not pick up mobius.toml change: %+v", after.General)
 	}
 	if len(after.Ingesters) != 1 || !after.Ingesters[0].Enabled || after.Ingesters[0].Schedule != "5m0s" || after.Ingesters[0].Model != "haiku" {

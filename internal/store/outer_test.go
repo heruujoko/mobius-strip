@@ -83,11 +83,7 @@ func TestOuterRuns(t *testing.T) {
 	if err != nil || missing != nil {
 		t.Fatalf("missing: %+v %v", missing, err)
 	}
-	n, err := st.CountOuterRunsSince(ctx, now.Add(time.Second))
-	if err != nil || n != 1 {
-		t.Fatalf("count: %d %v", n, err)
-	}
-	n, err = st.FailInterruptedRuns(ctx)
+	n, err := st.FailInterruptedRuns(ctx)
 	if err != nil || n != 1 {
 		t.Fatalf("fail: %d %v", n, err)
 	}
@@ -98,10 +94,6 @@ func TestOuterRuns(t *testing.T) {
 	a.Status = "succeeded"
 	if err = st.SaveOuterRun(ctx, a); err != nil {
 		t.Fatal(err)
-	}
-	n, err = st.CountOuterRunsSince(ctx, now)
-	if err != nil || n != 2 {
-		t.Fatalf("upsert run: %d %v", n, err)
 	}
 }
 

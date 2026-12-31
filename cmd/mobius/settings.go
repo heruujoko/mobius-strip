@@ -20,8 +20,6 @@ One call changes one file, with all its keys or none.
 
 Allowed keys:
   outer.auto_signal_inner        true or false
-  outer.run_timeout              duration from 10s to 30m
-  outer.max_runs_per_hour        whole number of at least 1
   outer.grading_model            model name (must not start with '-')
   ingester.NAME.enabled          true or false
   ingester.NAME.schedule         duration of at least 1m

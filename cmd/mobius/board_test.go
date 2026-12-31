@@ -127,8 +127,8 @@ func TestBoardJSON(t *testing.T) {
 		case r.Method == http.MethodPost:
 			posts = append(posts, r.URL.Path)
 			if fail {
-				w.WriteHeader(http.StatusTooManyRequests)
-				w.Write([]byte(`{"error":"hourly run limit"}`))
+				w.WriteHeader(http.StatusConflict)
+				w.Write([]byte(`{"error":"ingester is busy"}`))
 			}
 		case strings.HasSuffix(r.URL.Path, "/board"):
 			w.Write([]byte(`{"columns":[{"id":"outer","cards":[{"id":"c1","title":"T"}]}],"ingesters":[{"name":"github-issues","enabled":true},{"name":"off"}]}`))
@@ -191,7 +191,7 @@ func TestBoardJSON(t *testing.T) {
 	}
 	fail = true
 	got, _ = run(1, "--json", "--run", "github-issues")
-	wantError(got, "other", "hourly run limit")
+	wantError(got, "other", "ingester is busy")
 	run(2, "--json", "--run", "")
 	run(2, "--json", "extra")
 

@@ -280,17 +280,12 @@ func TestOuterDefaultsAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := cfg.Outer
-	if o.AutoSignalInner || o.HTTPAddr != "127.0.0.1:7745" || !strings.HasSuffix(o.SocketPath, filepath.Join(".mobius", "outer.sock")) || !strings.HasSuffix(o.DBPath, filepath.Join(".mobius", "outer.db")) || o.RunTimeout != "5m" || o.MaxRunsPerHour != 30 || o.GradingModel != "sonnet" {
+	if o.AutoSignalInner || o.HTTPAddr != "127.0.0.1:7745" || !strings.HasSuffix(o.SocketPath, filepath.Join(".mobius", "outer.sock")) || !strings.HasSuffix(o.DBPath, filepath.Join(".mobius", "outer.db")) || o.GradingModel != "sonnet" {
 		t.Fatalf("defaults: %+v", o)
 	}
-	for _, v := range []string{"run_timeout = '9s'", "run_timeout = '30m1s'", "run_timeout = 'garbage'", "max_runs_per_hour = 0"} {
+	for _, v := range []string{"run_timeout = '5m'", "max_runs_per_hour = 30"} {
 		if _, err := Parse(strings.NewReader("[outer]\n" + v)); err == nil {
-			t.Errorf("accepted %s", v)
-		}
-	}
-	for _, v := range []string{"10s", "30m"} {
-		if _, err := Parse(strings.NewReader("[outer]\nrun_timeout='" + v + "'")); err != nil {
-			t.Errorf("rejected %s: %v", v, err)
+			t.Errorf("accepted removed key %s", v)
 		}
 	}
 }

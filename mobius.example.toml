@@ -16,8 +16,6 @@ auto_signal_inner = false
 http_addr = "127.0.0.1:7745"
 socket_path = "~/.mobius/outer.sock"
 db_path = "~/.mobius/outer.db"
-run_timeout = "5m"
-max_runs_per_hour = 30
 grading_model = "sonnet"
 
 [plate]

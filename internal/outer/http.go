@@ -48,8 +48,6 @@ func NewHTTPHandler(s *Service, httpAddr, apiToken string) http.Handler {
 			status = 404
 		case errors.Is(err, ErrDisabled):
 			status = 422
-		case errors.Is(err, ErrHourlyLimit):
-			status = 429
 		}
 		outerError(w, status, err.Error())
 	})

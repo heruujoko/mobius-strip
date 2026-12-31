@@ -254,7 +254,7 @@ func cleanBoard(b *outer.Board) {
 
 func cleanSettings(s *outer.SettingsView) {
 	g := &s.General
-	cleanAll(&s.ConfigDir, &g.RunTimeout, &g.GradingModel, &g.HTTPAddr, &g.DBPath, &s.Grading.Source)
+	cleanAll(&s.ConfigDir, &g.GradingModel, &g.HTTPAddr, &g.DBPath, &s.Grading.Source)
 	s.Grading.Text = termtext.Text(s.Grading.Text)
 	for i := range s.Ingesters {
 		in := &s.Ingesters[i]

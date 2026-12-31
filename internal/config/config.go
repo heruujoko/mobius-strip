@@ -7,7 +7,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -26,8 +25,6 @@ type OuterConfig struct {
 	HTTPAddr        string `toml:"http_addr"`
 	SocketPath      string `toml:"socket_path"`
 	DBPath          string `toml:"db_path"`
-	RunTimeout      string `toml:"run_timeout"`
-	MaxRunsPerHour  int    `toml:"max_runs_per_hour"`
 	GradingModel    string `toml:"grading_model"`
 }
 
@@ -81,7 +78,7 @@ func Default() Config {
 	home, _ := os.UserHomeDir()
 	base := filepath.Join(home, ".mobius")
 	return Config{
-		Outer: OuterConfig{HTTPAddr: "127.0.0.1:7745", SocketPath: filepath.Join(base, "outer.sock"), DBPath: filepath.Join(base, "outer.db"), RunTimeout: "5m", MaxRunsPerHour: 30, GradingModel: "sonnet"},
+		Outer: OuterConfig{HTTPAddr: "127.0.0.1:7745", SocketPath: filepath.Join(base, "outer.sock"), DBPath: filepath.Join(base, "outer.db"), GradingModel: "sonnet"},
 		Daemon: DaemonConfig{
 			SocketPath:      filepath.Join(base, "mobius.sock"),
 			HTTPAddr:        "127.0.0.1:7744",
@@ -139,13 +136,6 @@ func LoadFile(path string) (Config, error) {
 }
 
 func (c Config) Validate() error {
-	timeout, err := time.ParseDuration(c.Outer.RunTimeout)
-	if err != nil || timeout < 10*time.Second || timeout > 30*time.Minute {
-		return errors.New("outer.run_timeout must be a duration between 10s and 30m; edit mobius.toml")
-	}
-	if c.Outer.MaxRunsPerHour < 1 {
-		return errors.New("outer.max_runs_per_hour must be at least 1; edit mobius.toml")
-	}
 	if c.Daemon.HookTimeoutMs <= 0 || c.Daemon.HookTimeoutMs > 5000 {
 		return errors.New("daemon.hook_timeout_ms must be between 1 and 5000")
 	}

@@ -171,7 +171,7 @@ export function validateRepoLoose(raw) {
 
 const source = value => value === "override" ? "Your override" : "Default";
 const shown = value => value === null || value === undefined ? "—" : String(value);
-const isDurationKey = key => key === "outer.run_timeout" || key.endsWith(".schedule");
+const isDurationKey = key => key.endsWith(".schedule");
 
 export function valuesEqual(field, a, b) {
   if (field.kind === "switch") return Boolean(a) === Boolean(b);
@@ -179,7 +179,6 @@ export function valuesEqual(field, a, b) {
     const la = Array.isArray(a) ? a : [], lb = Array.isArray(b) ? b : [];
     return la.length === lb.length && la.every((v, i) => v === lb[i]);
   }
-  if (field.kind === "number") return String(a ?? "").trim() === String(b ?? "").trim();
   const sa = String(a ?? ""), sb = String(b ?? "");
   if (sa === sb) return true;
   if (isDurationKey(field.key)) {
@@ -192,7 +191,6 @@ export function valuesEqual(field, a, b) {
 export function formatAssignmentValue(field, value) {
   if (field.kind === "switch") return value ? "true" : "false";
   if (field.kind === "repos") return (Array.isArray(value) ? value : []).join(",");
-  if (field.kind === "number") return String(value ?? "").trim();
   return String(value ?? "");
 }
 
@@ -206,8 +204,6 @@ export function settingsSections(settings, board) {
     intro: `Change editable settings below. Read-only values are changed in the files under ${dir}. Saved changes apply on the next tick.`,
     editable: [
       { key: "outer.auto_signal_inner", label: "Auto-send to inner loop", kind: "switch", value: Boolean(g.auto_signal_inner), hint: "No effect until the inner loop is built." },
-      { key: "outer.run_timeout", label: "Run time limit", kind: "text", value: g.run_timeout ?? "", placeholder: "10s to 30m" },
-      { key: "outer.max_runs_per_hour", label: "Max runs per hour", kind: "number", value: g.max_runs_per_hour === null || g.max_runs_per_hour === undefined ? "" : String(g.max_runs_per_hour), placeholder: "1 or more" },
       { key: "outer.grading_model", label: "Grading model", kind: "text", value: g.grading_model ?? "", placeholder: "model name" },
     ],
     readOnlyTitle: "Read only",

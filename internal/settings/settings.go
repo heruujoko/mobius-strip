@@ -52,9 +52,8 @@ func ErrorKind(err error) string {
 }
 
 var (
-	validDigits = regexp.MustCompile(`^[0-9]+$`)
-	validModel  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$`)
-	validRepo   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+	validModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$`)
+	validRepo  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 )
 
 type parsedAssignment struct {
@@ -63,7 +62,6 @@ type parsedAssignment struct {
 	table        []string
 	leaf         string
 	boolVal      bool
-	intVal       int
 	strVal       string
 	listVal      []string
 	tomlValue    string
@@ -174,17 +172,6 @@ func parseOne(a Assignment) (parsedAssignment, error) {
 			return parsedAssignment{}, err
 		}
 		return parsedAssignment{key: a.Key, table: []string{"outer"}, leaf: "auto_signal_inner", boolVal: b, tomlValue: strconv.FormatBool(b)}, nil
-	case "outer.run_timeout":
-		if err := validateDuration(a.Key, a.Value, 10*time.Second, 30*time.Minute); err != nil {
-			return parsedAssignment{}, err
-		}
-		return parsedAssignment{key: a.Key, table: []string{"outer"}, leaf: "run_timeout", strVal: a.Value, tomlValue: strconv.Quote(a.Value)}, nil
-	case "outer.max_runs_per_hour":
-		n, err := parsePositiveInt(a.Key, a.Value)
-		if err != nil {
-			return parsedAssignment{}, err
-		}
-		return parsedAssignment{key: a.Key, table: []string{"outer"}, leaf: "max_runs_per_hour", intVal: n, tomlValue: strconv.Itoa(n)}, nil
 	case "outer.grading_model":
 		if !validModel.MatchString(a.Value) {
 			return parsedAssignment{}, invalidf("%s must be a valid model name and must not start with '-'", a.Key)
@@ -235,17 +222,6 @@ func parseBool(key, val string) (bool, error) {
 	default:
 		return false, invalidf("%s must be true or false", key)
 	}
-}
-
-func parsePositiveInt(key, val string) (int, error) {
-	if !validDigits.MatchString(val) {
-		return 0, invalidf("%s must be a whole number of at least 1", key)
-	}
-	n, err := strconv.Atoi(val)
-	if err != nil || n < 1 {
-		return 0, invalidf("%s must be a whole number of at least 1", key)
-	}
-	return n, nil
 }
 
 func validateDuration(key, val string, min, max time.Duration) error {
@@ -320,10 +296,6 @@ func validateMobius(path string, oldBytes []byte, oldExisted bool, newBytes []by
 		switch p.key {
 		case "outer.auto_signal_inner":
 			expected.Outer.AutoSignalInner = p.boolVal
-		case "outer.run_timeout":
-			expected.Outer.RunTimeout = p.strVal
-		case "outer.max_runs_per_hour":
-			expected.Outer.MaxRunsPerHour = p.intVal
 		case "outer.grading_model":
 			expected.Outer.GradingModel = p.strVal
 		}

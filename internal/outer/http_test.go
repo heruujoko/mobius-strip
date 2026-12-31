@@ -103,14 +103,14 @@ func TestHTTPRunStatuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s3.Stop()
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 35; i++ {
 		if err := st.SaveOuterRun(context.Background(), domain.OuterRun{ID: fmt.Sprint(i), Ingester: "test", Kind: "fetch", Status: "succeeded", StartedAt: s3.opts.Now()}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	h = NewHTTPHandler(s3, "127.0.0.1:7745", "")
-	if code := post("test"); code != 429 {
-		t.Fatalf("limit: %d", code)
+	if code := post("test"); code != 202 {
+		t.Fatalf("after 35 runs: %d, want 202", code)
 	}
 }
 

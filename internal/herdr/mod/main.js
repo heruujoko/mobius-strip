@@ -218,7 +218,7 @@ export default class Mobius extends View {
       const sectionId = section.id;
       for (const field of section.editable) {
         const fieldKey = field.key;
-        if (field.kind === "text" || field.kind === "number") {
+        if (field.kind === "text") {
           const id = fieldKey;
           active.add(id);
           const value = String(effectiveValue(sectionId, field, this.drafts, this.pending) ?? "");
@@ -436,7 +436,7 @@ export default class Mobius extends View {
       this.inputValues[addId] = "";
     }
     for (const field of section.editable) {
-      if (field.kind !== "text" && field.kind !== "number") continue;
+      if (field.kind !== "text") continue;
       const state = this.inputs[field.key];
       if (!state) continue;
       const value = String(effectiveValue(sectionId, field, this.drafts, this.pending) ?? "");

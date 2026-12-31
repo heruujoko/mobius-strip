@@ -163,21 +163,18 @@ func TestCorrectionTOMLErrorsDoNotExposeValues(t *testing.T) {
 	}
 }
 
-func TestCorrectionFetchOnceTimeout(t *testing.T) {
+func TestCorrectionFetchOnceCancel(t *testing.T) {
 	s, st, a := fixture(t)
-	deadline := &controlledDeadline{Context: context.Background(), done: make(chan struct{})}
-	s.opts.WithTimeout = func(_ context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-		if d != 5*time.Minute {
-			t.Errorf("timeout %v", d)
+	ctx, cancel := context.WithCancel(context.Background())
+	a.run = func(runCtx context.Context, _ driver.SpawnSpec) (driver.ClaudeResult, error) {
+		if dl, ok := runCtx.Deadline(); ok {
+			t.Errorf("FetchOnce context unexpectedly has deadline %v", dl)
 		}
-		return deadline, func() {}
+		cancel()
+		return driver.ClaudeResult{}, runCtx.Err()
 	}
-	a.run = func(ctx context.Context, _ driver.SpawnSpec) (driver.ClaudeResult, error) {
-		close(deadline.done)
-		return driver.ClaudeResult{}, ctx.Err()
-	}
-	_, err := s.FetchOnce(context.Background(), "test")
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
+	_, err := s.FetchOnce(ctx, "test")
+	if err == nil || !strings.Contains(err.Error(), "stopped before it finished") {
 		t.Fatalf("error %v", err)
 	}
 	runs, err := st.ListOuterRuns(context.Background(), 0)
@@ -207,7 +204,7 @@ func TestStoppedRunAndLifecycleLogging(t *testing.T) {
 	s, st, _ := fixture(t)
 	var logs bytes.Buffer
 	s.opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
-	run, err := s.reserveLocked(context.Background(), "test", "fetch", 30)
+	run, err := s.reserveLocked(context.Background(), "test", "fetch")
 	if err != nil {
 		t.Fatal(err)
 	}
