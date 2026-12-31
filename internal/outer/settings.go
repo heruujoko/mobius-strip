@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/heruujoko/mobius-strip/internal/domain"
 	"github.com/heruujoko/mobius-strip/internal/ingester"
@@ -20,8 +19,6 @@ type SettingsView struct {
 }
 type GeneralSettings struct {
 	AutoSignalInner bool   `json:"auto_signal_inner"`
-	RunTimeout      string `json:"run_timeout"`
-	MaxRunsPerHour  int    `json:"max_runs_per_hour"`
 	GradingModel    string `json:"grading_model"`
 	HTTPAddr        string `json:"http_addr"`
 	DBPath          string `json:"db_path"`
@@ -66,7 +63,7 @@ func (s *Service) Settings() (SettingsView, error) {
 	if db == "" {
 		db = cfg.Outer.DBPath
 	}
-	v := SettingsView{ConfigDir: filepath.Join(s.opts.Home, ".mobius"), General: GeneralSettings{cfg.Outer.AutoSignalInner, cfg.Outer.RunTimeout, cfg.Outer.MaxRunsPerHour, cfg.Outer.GradingModel, addr, db, s.opts.APITokenSet || cfg.Daemon.APIToken != ""}, Ingesters: []IngesterSettings{}, Grading: GradingSettings{rules, source(overridden)}}
+	v := SettingsView{ConfigDir: filepath.Join(s.opts.Home, ".mobius"), General: GeneralSettings{cfg.Outer.AutoSignalInner, cfg.Outer.GradingModel, addr, db, s.opts.APITokenSet || cfg.Daemon.APIToken != ""}, Ingesters: []IngesterSettings{}, Grading: GradingSettings{rules, source(overridden)}}
 	for _, in := range list {
 		v.Ingesters = append(v.Ingesters, IngesterSettings{in.Name, in.Enabled, in.Schedule.String(), in.Model, in.AllowedCommands, in.Settings, source(in.SettingsOverridden), in.Skill, source(in.SkillOverridden), cleanError(in.Err)})
 	}
@@ -116,7 +113,7 @@ func (s *Service) FetchOnce(ctx context.Context, name string) ([]domain.SignalIn
 	if ctx == nil || s.opts.Store == nil {
 		return nil, errors.New("store and context required; configure the service")
 	}
-	list, cfg, err := s.loadBasic()
+	list, _, err := s.loadBasic()
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +135,7 @@ func (s *Service) FetchOnce(ctx context.Context, name string) ([]domain.SignalIn
 		s.mu.Unlock()
 		return nil, ErrBusy
 	}
-	run, err := s.reserveLocked(ctx, name, "fetch", cfg.Outer.MaxRunsPerHour)
+	run, err := s.reserveLocked(ctx, name, "fetch")
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -146,13 +143,10 @@ func (s *Service) FetchOnce(ctx context.Context, name string) ([]domain.SignalIn
 	s.busy[name] = true
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.busy, name); s.mu.Unlock() }()
-	timeout, _ := time.ParseDuration(cfg.Outer.RunTimeout)
-	runCtx, cancel := s.opts.WithTimeout(ctx, timeout)
-	found, cost, runErr := s.fetch(runCtx, *in, run)
-	if runCtx.Err() != nil {
-		runErr = safeAgentError(runCtx, runErr)
+	found, cost, runErr := s.fetch(ctx, *in, run)
+	if ctx.Err() != nil {
+		runErr = safeAgentError(ctx, runErr)
 	}
-	cancel()
 	s.finish(run, found, cost, runErr)
 	if runErr != nil {
 		return nil, runErr

@@ -23,10 +23,9 @@ import (
 )
 
 var (
-	ErrBusy        = errors.New("ingester is busy; wait for its current run")
-	ErrUnknown     = errors.New("unknown ingester; check its name")
-	ErrDisabled    = errors.New("ingester is disabled or invalid; fix its settings")
-	ErrHourlyLimit = errors.New("hourly run limit reached; wait or change max_runs_per_hour")
+	ErrBusy     = errors.New("ingester is busy; wait for its current run")
+	ErrUnknown  = errors.New("unknown ingester; check its name")
+	ErrDisabled = errors.New("ingester is disabled or invalid; fix its settings")
 )
 
 type Agent interface {
@@ -95,7 +94,6 @@ type Options struct {
 	LoadGrading   func(string) (string, bool, error)
 	Now           func() time.Time
 	Tick          <-chan time.Time
-	WithTimeout   func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 type Service struct {
 	opts      Options
@@ -130,9 +128,6 @@ func New(o Options) *Service {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
-	}
-	if o.WithTimeout == nil {
-		o.WithTimeout = context.WithTimeout
 	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -317,15 +312,6 @@ func (s *Service) runNow(name string) error {
 		s.messages[name] = rateLimitError{s.reset}.Error()
 		return errors.New(s.messages[name])
 	}
-	n, err := s.opts.Store.CountOuterRunsSince(s.ctx, s.opts.Now().Add(-time.Hour))
-	if err != nil {
-		return errors.New("cannot check run limit; check the store")
-	}
-	if n >= cfg.Outer.MaxRunsPerHour {
-		s.messages[name] = ErrHourlyLimit.Error()
-		return ErrHourlyLimit
-	}
-	// Choose and reserve under the same lock so ingesters share the hourly limit.
 	kind := "fetch"
 	var pending []domain.SignalIn
 	last, e := s.opts.Store.LastIngesterRun(s.ctx, name)
@@ -346,7 +332,7 @@ func (s *Service) runNow(name string) error {
 			kind = "grade"
 		}
 	}
-	run, err := s.reserveLocked(s.ctx, name, kind, cfg.Outer.MaxRunsPerHour)
+	run, err := s.reserveLocked(s.ctx, name, kind)
 	if err != nil {
 		return err
 	}
@@ -360,23 +346,16 @@ func (s *Service) runNow(name string) error {
 	go s.execute(*found, cfg, rules, run, pending)
 	return nil
 }
-func (s *Service) reserveLocked(ctx context.Context, name, kind string, max int) (domain.OuterRun, error) {
+func (s *Service) reserveLocked(ctx context.Context, name, kind string) (domain.OuterRun, error) {
 	if s.opts.Now().Before(s.reset) {
 		return domain.OuterRun{}, rateLimitError{s.reset}
 	}
-	n, err := s.opts.Store.CountOuterRunsSince(ctx, s.opts.Now().Add(-time.Hour))
-	if err != nil {
-		return domain.OuterRun{}, errors.New("cannot check run limit; check the store")
-	}
-	if n >= max {
-		return domain.OuterRun{}, ErrHourlyLimit
-	}
 	var id [16]byte
-	if _, err = rand.Read(id[:]); err != nil {
+	if _, err := rand.Read(id[:]); err != nil {
 		return domain.OuterRun{}, errors.New("cannot create run ID; retry")
 	}
 	run := domain.OuterRun{ID: fmt.Sprintf("outer_%x", id), Ingester: name, Kind: kind, Status: "running", StartedAt: s.opts.Now().UTC()}
-	if err = s.opts.Store.SaveOuterRun(ctx, run); err != nil {
+	if err := s.opts.Store.SaveOuterRun(ctx, run); err != nil {
 		return domain.OuterRun{}, errors.New("cannot save run; check the store")
 	}
 	s.opts.Logger.Info("outer run started", "ingester", run.Ingester, "kind", run.Kind)
@@ -409,22 +388,18 @@ func (s *Service) finish(run domain.OuterRun, found int, cost float64, err error
 func (s *Service) execute(in ingester.Ingester, cfg config.Config, rules string, run domain.OuterRun, pending []domain.SignalIn) {
 	defer s.wg.Done()
 	defer func() { s.mu.Lock(); delete(s.busy, in.Name); delete(s.states, in.Name); s.mu.Unlock() }()
-	timeout, _ := time.ParseDuration(cfg.Outer.RunTimeout)
-	ctx, cancel := s.opts.WithTimeout(s.ctx, timeout)
 	if run.Kind == "grade" {
-		found, cost, err := s.gradeBatch(ctx, pending[:min(20, len(pending))], rules, cfg.Outer.GradingModel, run.ID)
-		if ctx.Err() != nil {
-			err = safeAgentError(ctx, err)
+		found, cost, err := s.gradeBatch(s.ctx, pending[:min(20, len(pending))], rules, cfg.Outer.GradingModel, run.ID)
+		if s.ctx.Err() != nil {
+			err = safeAgentError(s.ctx, err)
 		}
-		cancel()
 		s.finish(run, found, cost, err)
 		return
 	}
-	found, cost, err := s.fetch(ctx, in, run)
-	if ctx.Err() != nil {
-		err = safeAgentError(ctx, err)
+	found, cost, err := s.fetch(s.ctx, in, run)
+	if s.ctx.Err() != nil {
+		err = safeAgentError(s.ctx, err)
 	}
-	cancel()
 	s.finish(run, found, cost, err)
 	if s.ctx.Err() != nil {
 		return

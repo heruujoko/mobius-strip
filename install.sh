@@ -359,10 +359,10 @@ resolve_version() {
 	valid_version "$version" || die "latest release name '$version' is not a version like v1.2.3. Pass --version vX.Y.Z."
 }
 
-# fetch URL DEST
+# fetch URL DEST [EXTRA]
 fetch() {
 	run_curl -fsSL --retry 2 -o "$2" "$1" ||
-		die "download failed: $1. Check your network and that release $version has this file."
+		die "download failed: $1. Check your network and that release $version has this file.${3:+ $3}"
 }
 
 # verify_checksum SUMS NAME FILE
@@ -407,8 +407,10 @@ extract_program() {
 # fetch_program PROGRAM : download, verify and extract into $workdir/x-PROGRAM
 fetch_program() {
 	name=$1_${os}_${arch}.tar.gz
+	hint=""
+	[ "$os" != darwin ] || hint="Releases have no macOS programs yet; build from source instead (see the README)."
 	say "Downloading $name ($version)..."
-	fetch "$base_url/download/$version/$name" "$workdir/$name"
+	fetch "$base_url/download/$version/$name" "$workdir/$name" "$hint"
 	verify_checksum "$workdir/checksums.txt" "$name" "$workdir/$name"
 	extract_program "$workdir/$name" "$1" "$workdir/x-$1"
 }

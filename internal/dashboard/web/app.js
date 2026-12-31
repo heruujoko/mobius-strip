@@ -89,7 +89,7 @@ function source(value) { return value === 'override' ? 'Your override' : 'Defaul
 function renderSettings() {
  const s = $('settings-content'); s.replaceChildren(); add(s, 'h2', '', 'General · Read only'); add(s, 'p', '', `Edit files in ${settings.config_dir || '~/.mobius'} to change settings. Changes apply on the next tick.`);
  const g = settings.general || {}; setting(s, 'Auto-send to inner loop', g.auto_signal_inner ? 'On · no effect until the inner loop is built' : 'Off');
- for (const [key, label] of [['run_timeout','Run time limit'],['max_runs_per_hour','Max runs per hour'],['grading_model','Grading model'],['http_addr','HTTP address'],['db_path','Database'],['api_token_set','API token set']]) setting(s, label, key === 'api_token_set' ? (g[key] ? 'Yes' : 'No') : g[key]);
+ for (const [key, label] of [['grading_model','Grading model'],['http_addr','HTTP address'],['db_path','Database'],['api_token_set','API token set']]) setting(s, label, key === 'api_token_set' ? (g[key] ? 'Yes' : 'No') : g[key]);
  for (const ing of settings.ingesters || []) { add(s, 'h2', '', ing.name); setting(s, 'Enabled', ing.enabled ? 'Yes' : 'No'); setting(s, 'Schedule', ing.schedule); setting(s, 'Model', ing.model); setting(s, 'Allowed commands', (ing.allowed_commands || []).join('\n')); setting(s, `Settings · ${source(ing.settings_source)}`, JSON.stringify(ing.settings || {}, null, 2)); if (ing.error) setting(s, 'Error', ing.error); add(s, 'h3', '', `Ingester instructions · ${source(ing.skill_source)}`); add(s, 'pre', '', ing.skill || ''); }
  add(s, 'h2', '', `Grading instructions · ${source(settings.grading?.source)}`); add(s, 'pre', '', settings.grading?.text || '');
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/heruujoko/mobius-strip/internal/config"
 	"github.com/heruujoko/mobius-strip/internal/domain"
@@ -48,16 +47,13 @@ func (s *Service) grade(ctx context.Context, in ingester.Ingester, cfg config.Co
 		batch := pending[:n]
 		pending = pending[n:]
 		s.mu.Lock()
-		run, e := s.reserveLocked(ctx, in.Name, "grade", cfg.Outer.MaxRunsPerHour)
+		run, e := s.reserveLocked(ctx, in.Name, "grade")
 		s.mu.Unlock()
 		if e != nil {
 			s.setMessage(in.Name, cleanError(e))
 			return
 		}
-		timeout, _ := time.ParseDuration(cfg.Outer.RunTimeout)
-		runCtx, cancel := s.opts.WithTimeout(ctx, timeout)
-		count, cost, e := s.gradeBatch(runCtx, batch, rules, cfg.Outer.GradingModel, run.ID)
-		cancel()
+		count, cost, e := s.gradeBatch(ctx, batch, rules, cfg.Outer.GradingModel, run.ID)
 		s.finish(run, count, cost, e)
 		if e != nil {
 			return

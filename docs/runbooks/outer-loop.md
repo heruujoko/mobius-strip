@@ -61,14 +61,27 @@ auto_signal_inner = false
 http_addr = "127.0.0.1:7745"
 socket_path = "~/.mobius/outer.sock"
 db_path = "~/.mobius/outer.db"
-run_timeout = "5m"
-max_runs_per_hour = 30
 grading_model = "sonnet"
 ```
 
-The hourly limit counts fetch and grade runs. When the limit is tight, the least recently run source goes first. After a fetch, a source with ungraded problems is graded before it fetches again. Settings are reloaded before the next scheduling decision. The dashboard's Settings page shows the effective values and whether instructions are defaults or overrides.
+There is no time limit on a run and no limit on runs per hour. Each source runs on its own `schedule`, one run at a time, and mobius waits when Claude reports a usage limit. If a Claude run hangs, its source stays busy until you restart the daemon; other sources continue. After a fetch, a source with ungraded problems is graded before it fetches again. Settings are reloaded before the next scheduling decision. The dashboard's Settings page shows the effective values and whether instructions are defaults or overrides.
 
 Built-in defaults ship in the binary. To change the GitHub ingester, add keys to `~/.mobius/ingesters/github-issues/ingester.toml`; omitted keys keep their defaults. Replace its instructions by creating `~/.mobius/ingesters/github-issues/SKILL.md`. Replace the grading rules for all ingesters by creating `~/.mobius/grading.md`. Each Markdown override replaces the whole built-in file. The built-in grading rules classify security and severe blocking issues as P0, high-impact features or bugs as P1, improvements as P2, and small tweaks or documentation as P3.
+
+## Change settings without editing files
+
+The **Settings** tab of the herdr app panel can change the general settings, and turn a source on or off, set its schedule and model, and edit its repositories. Changes apply after **Save**, without a restart. The browser, desktop and terminal pages show settings but do not change them.
+
+In a terminal, use `mobius settings set`. One call changes one file, with all its values or none:
+
+```sh
+mobius settings set outer.grading_model=opus outer.auto_signal_inner=false
+mobius settings set ingester.github-issues.settings.repos=owner/one,owner/two ingester.github-issues.enabled=true
+```
+
+Run `mobius settings --help` for all keys. A value that mobius cannot use is refused and the file stays as it was. Comments and other settings are kept, except comments inside a repository list that you change.
+
+The HTTP address, database, API token and allowed commands can only be changed in the files. Allowed commands limit what an agent that reads public issue text may run.
 
 ## Create an ingester
 

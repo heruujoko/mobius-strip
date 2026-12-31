@@ -54,7 +54,6 @@ func fixture(t *testing.T) (*Service, *store.Store, *fakeAgent) {
 	t.Cleanup(func() { st.Close() })
 	a := &fakeAgent{calls: make(chan driver.SpawnSpec, 50)}
 	cfg := config.Default()
-	cfg.Outer.MaxRunsPerHour = 10
 	s := New(Options{Tick: make(chan time.Time), Store: st, Agent: a, Home: t.TempDir(), MobiusBinary: "mobius", SocketPath: "/tmp/test.sock", Now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }, LoadConfig: func() (config.Config, error) { return cfg, nil }, LoadIngesters: func(string) ([]ingester.Ingester, error) {
 		return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour, Model: "sonnet", Skill: "instructions", AllowedCommands: []string{"gh issue list"}}}, nil
 	}})
@@ -227,11 +226,10 @@ func TestFailureStillGradesAndCleansFolders(t *testing.T) {
 		}
 	}
 }
-func TestRunLimitAndRateLimit(t *testing.T) {
+func TestRateLimitPausesRuns(t *testing.T) {
 	s, st, a := fixture(t)
 	ctx := context.Background()
 	now := s.opts.Now()
-	s.opts.LoadConfig = func() (config.Config, error) { c := config.Default(); c.Outer.MaxRunsPerHour = 1; return c, nil }
 	if err := st.SaveOuterRun(ctx, domain.OuterRun{ID: "old", Ingester: "test", Kind: "grade", Status: "succeeded", StartedAt: now.Add(-time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
@@ -239,13 +237,6 @@ func TestRunLimitAndRateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Stop()
-	if err := s.RunNow("test"); !errors.Is(err, ErrHourlyLimit) {
-		t.Fatalf("expected limit: %v", err)
-	}
-	if len(a.calls) != 0 {
-		t.Fatal("ran past hourly limit")
-	}
-	s.opts.LoadConfig = func() (config.Config, error) { c := config.Default(); return c, nil }
 	a.run = func(context.Context, driver.SpawnSpec) (driver.ClaudeResult, error) {
 		return driver.ClaudeResult{}, rateLimitError{now.Add(time.Hour)}
 	}
@@ -321,7 +312,7 @@ func TestBoardStatusAndOrdering(t *testing.T) {
 
 func TestBoardReportsInitialConfigError(t *testing.T) {
 	s, _, _ := fixture(t)
-	s.opts.LoadConfig = func() (config.Config, error) { cfg := config.Default(); cfg.Outer.RunTimeout = "1s"; return cfg, nil }
+	s.opts.LoadConfig = func() (config.Config, error) { cfg := config.Default(); cfg.Daemon.HookTimeoutMs = 0; return cfg, nil }
 	b, err := s.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -330,7 +321,7 @@ func TestBoardReportsInitialConfigError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "outer.run_timeout") {
+	if !strings.Contains(string(data), "daemon.hook_timeout_ms") {
 		t.Fatalf("board error missing validation detail: %s", data)
 	}
 }
@@ -369,10 +360,16 @@ func TestScheduledRestartAndSettingsReload(t *testing.T) {
 	}
 	<-a.calls
 	cfg := config.Default()
-	cfg.Outer.MaxRunsPerHour = 1
+	cfg.Outer.AutoSignalInner = true
+	cfg.Outer.GradingModel = "opus"
 	s2.opts.LoadConfig = func() (config.Config, error) { return cfg, nil }
-	if err := s2.RunNow("test"); !errors.Is(err, ErrHourlyLimit) {
-		t.Fatalf("new limit not applied: %v", err)
+	board, err := s2.Snapshot(ctx)
+	if err != nil || !board.AutoSignalInner {
+		t.Fatalf("reloaded board: %+v %v", board, err)
+	}
+	sv, err := s2.Settings()
+	if err != nil || sv.General.GradingModel != "opus" {
+		t.Fatalf("reloaded settings: %+v %v", sv.General, err)
 	}
 	runs, err := st.ListOuterRuns(ctx, 0)
 	if err != nil || len(runs) != 2 {
@@ -380,29 +377,51 @@ func TestScheduledRestartAndSettingsReload(t *testing.T) {
 	}
 }
 
-type controlledDeadline struct {
-	context.Context
-	done chan struct{}
-}
-
-func (c *controlledDeadline) Done() <-chan struct{} { return c.done }
-func (c *controlledDeadline) Err() error {
-	select {
-	case <-c.done:
-		return context.DeadlineExceeded
-	default:
-		return nil
+func TestMoreThanThirtyRunsInOneHourAllowed(t *testing.T) {
+	s, st, a := fixture(t)
+	ctx := context.Background()
+	now := s.opts.Now()
+	s.opts.Now = func() time.Time { return now }
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	const total = 35
+	for i := 0; i < total; i++ {
+		if err := s.RunNow("test"); err != nil {
+			t.Fatalf("run %d failed: %v", i+1, err)
+		}
+		s.waitIdle()
+		<-a.calls
+		now = now.Add(time.Minute)
+	}
+	runs, err := st.ListOuterRuns(ctx, 0)
+	if err != nil || len(runs) != total {
+		t.Fatalf("runs = %d, want %d (err=%v)", len(runs), total, err)
 	}
 }
 
-func TestDeadlineMarksFailureAndCleans(t *testing.T) {
+func TestAgentContextHasNoDeadline(t *testing.T) {
 	s, st, a := fixture(t)
 	ctx := context.Background()
-	deadline := &controlledDeadline{Context: ctx, done: make(chan struct{})}
-	s.opts.WithTimeout = func(context.Context, time.Duration) (context.Context, context.CancelFunc) { return deadline, func() {} }
-	a.run = func(ctx context.Context, _ driver.SpawnSpec) (driver.ClaudeResult, error) {
-		close(deadline.done)
-		return driver.ClaudeResult{}, ctx.Err()
+	if _, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: "test", Source: "github", SourceRef: "one", Revision: "1", Summary: "issue"}); err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	a.run = func(runCtx context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
+		if dl, ok := runCtx.Deadline(); ok {
+			t.Errorf("agent context unexpectedly has deadline %v", dl)
+		}
+		checked++
+		if spec.Restricted.JSONSchema != "" {
+			return driver.ClaudeResult{StructuredOutput: []byte(`{"grades":[]}`)}, nil
+		}
+		rec := httptest.NewRecorder()
+		s.ToolHandler().ServeHTTP(rec, httptest.NewRequest("POST", "/internal/outer/runs/"+spec.SessionID+"/submit", strings.NewReader(`{"problems":[{"source":"test","source_ref":"one","revision":"1","summary":"issue"}]}`)))
+		if rec.Code != 200 {
+			t.Errorf("submit: %d", rec.Code)
+		}
+		return driver.ClaudeResult{}, nil
 	}
 	if err := s.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -412,13 +431,48 @@ func TestDeadlineMarksFailureAndCleans(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.waitIdle()
+	if checked != 2 {
+		t.Fatalf("checked %d calls (fetch + grade), want 2", checked)
+	}
+	if _, err := s.FetchOnce(ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if checked != 3 {
+		t.Fatalf("checked %d calls (including FetchOnce), want 3", checked)
+	}
+}
+
+func TestStopCancelsRunningAgentAndCleans(t *testing.T) {
+	s, st, a := fixture(t)
+	ctx := context.Background()
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	a.run = func(runCtx context.Context, _ driver.SpawnSpec) (driver.ClaudeResult, error) {
+		close(entered)
+		<-runCtx.Done()
+		close(cancelled)
+		return driver.ClaudeResult{}, runCtx.Err()
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RunNow("test"); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	s.Stop()
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("Stop() returned before agent context was cancelled")
+	}
 	spec := <-a.calls
 	if _, err := os.Stat(spec.WorkDir); !os.IsNotExist(err) {
-		t.Fatal("timed out folder remains")
+		t.Fatal("stopped folder remains")
 	}
 	runs, err := st.ListOuterRuns(ctx, 0)
-	if err != nil || len(runs) != 1 || runs[0].Status != "failed" || !strings.Contains(runs[0].Error, "timed out") {
-		t.Fatalf("deadline runs: %+v %v", runs, err)
+	if err != nil || len(runs) != 1 || runs[0].Status != "failed" || !strings.Contains(runs[0].Error, "stopped before it finished") {
+		t.Fatalf("stopped runs: %+v %v", runs, err)
 	}
 }
 

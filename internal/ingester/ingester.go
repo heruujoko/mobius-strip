@@ -29,7 +29,9 @@ type Ingester struct {
 	Err                                 error
 }
 
-type settingsFile struct {
+// SettingsFile is the decoded contents of an ingester.toml merged onto built-in
+// defaults, without semantic validation.
+type SettingsFile struct {
 	Enabled         bool           `toml:"enabled"`
 	Schedule        string         `toml:"schedule"`
 	Model           string         `toml:"model"`
@@ -37,7 +39,34 @@ type settingsFile struct {
 	Settings        map[string]any `toml:"settings"`
 }
 
+// DecodeBytes decodes built-in defaults and optional ingester.toml bytes
+// without running semantic validation. It rejects invalid names, unknown keys
+// and malformed TOML.
+func DecodeBytes(name string, data []byte, hasConfig bool) (SettingsFile, error) {
+	if !validName.MatchString(name) {
+		return SettingsFile{}, fmt.Errorf("invalid ingester name %q", name)
+	}
+	var cfg SettingsFile
+	builtin := "ingesters/" + name + "/"
+	if b, err := defaults.Files.ReadFile(builtin + "ingester.toml"); err == nil {
+		if err := decode(b, &cfg); err != nil {
+			return SettingsFile{}, fmt.Errorf("decode built-in settings for %s: %w", name, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return SettingsFile{}, fmt.Errorf("read built-in settings for %s: %w", name, err)
+	}
+	if hasConfig {
+		if err := decode(data, &cfg); err != nil {
+			return SettingsFile{}, err
+		}
+	}
+	return cfg, nil
+}
+
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+// ValidName reports whether name is a safe ingester name.
+func ValidName(name string) bool { return validName.MatchString(name) }
 
 // Load reads defaults and overrides from home/.mobius. Individual errors stay on the ingester.
 func Load(home string) ([]Ingester, error) {
@@ -73,38 +102,45 @@ func Load(home string) ([]Ingester, error) {
 	return result, nil
 }
 
+// LoadBytes parses and validates an ingester using candidate ingester.toml bytes
+// instead of reading the file from disk. When hasConfig is false, only built-in
+// defaults are used.
+func LoadBytes(home, name string, data []byte, hasConfig bool) Ingester {
+	return loadOneData(filepath.Join(home, ".mobius", "ingesters"), name, data, hasConfig)
+}
+
 func loadOne(root, name string) Ingester {
+	if !validName.MatchString(name) {
+		dir := filepath.Join(root, name)
+		return Ingester{Name: name, Err: fmt.Errorf("invalid ingester name %q; rename %s using lowercase letters, digits and hyphens", name, dir)}
+	}
+	configPath := filepath.Join(root, name, "ingester.toml")
+	data, err := os.ReadFile(configPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Ingester{Name: name, Err: fmt.Errorf("read %s: %w", configPath, err)}
+	}
+	return loadOneData(root, name, data, err == nil)
+}
+
+func loadOneData(root, name string, configData []byte, hasConfig bool) Ingester {
 	out := Ingester{Name: name}
 	dir := filepath.Join(root, name)
 	if !validName.MatchString(name) {
 		out.Err = fmt.Errorf("invalid ingester name %q; rename %s using lowercase letters, digits and hyphens", name, dir)
 		return out
 	}
-	var cfg settingsFile
 	builtin := "ingesters/" + name + "/"
-	if data, err := defaults.Files.ReadFile(builtin + "ingester.toml"); err == nil {
-		if err := decode(data, &cfg); err != nil {
-			out.Err = fmt.Errorf("decode built-in settings for %s: %w", name, err)
-			return out
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		out.Err = fmt.Errorf("read built-in settings for %s: %w", name, err)
+	configPath := filepath.Join(dir, "ingester.toml")
+	cfg, err := DecodeBytes(name, configData, hasConfig)
+	if err != nil {
+		out.Err = fmt.Errorf("invalid settings in %s; correct the TOML: %w", configPath, err)
 		return out
 	}
-	configPath := filepath.Join(dir, "ingester.toml")
-	data, err := os.ReadFile(configPath)
-	if err == nil {
+	if hasConfig {
 		out.SettingsOverridden = true
-		if err := decode(data, &cfg); err != nil {
-			out.Err = fmt.Errorf("invalid settings in %s; correct the TOML: %w", configPath, err)
-			return out
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		out.Err = fmt.Errorf("read %s: %w", configPath, err)
-		return out
 	}
 	skillPath := filepath.Join(dir, "SKILL.md")
-	data, err = os.ReadFile(skillPath)
+	data, err := os.ReadFile(skillPath)
 	if err == nil {
 		out.SkillOverridden = true
 	} else if errors.Is(err, fs.ErrNotExist) {
@@ -141,14 +177,14 @@ func loadOne(root, name string) Ingester {
 	return out
 }
 
-func decode(data []byte, cfg *settingsFile) error {
+func decode(data []byte, cfg *SettingsFile) error {
 	dec := toml.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	return dec.Decode(cfg)
 }
 
 // validateGitHubIssues is the only source-specific validation.
-func validateGitHubIssues(name string, cfg settingsFile, path string) error {
+func validateGitHubIssues(name string, cfg SettingsFile, path string) error {
 	if name != "github-issues" || !cfg.Enabled {
 		return nil
 	}

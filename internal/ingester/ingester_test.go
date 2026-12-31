@@ -100,3 +100,31 @@ func TestInvalidIngesters(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadBytesAndValidName(t *testing.T) {
+	if !ValidName("github-issues") || !ValidName("a1-b2") || ValidName("BAD") || ValidName("../x") || ValidName("") {
+		t.Fatal("ValidName returned unexpected result")
+	}
+	home := t.TempDir()
+	// Candidate bytes are checked without writing ingester.toml.
+	cfgPath := filepath.Join(home, ".mobius", "ingesters", "github-issues", "ingester.toml")
+	got := LoadBytes(home, "github-issues", nil, false)
+	if got.Err != nil || got.Enabled || got.SettingsOverridden || got.Schedule != 15*time.Minute {
+		t.Fatalf("defaults via LoadBytes: %+v", got)
+	}
+	got = LoadBytes(home, "github-issues", []byte("enabled = true\n"), true)
+	if got.Err == nil || !strings.Contains(got.Err.Error(), "repository") {
+		t.Fatalf("expected repo error, got %+v", got)
+	}
+	got = LoadBytes(home, "github-issues", []byte("enabled = true\n[settings]\nrepos = [\"owner/repo\"]\n"), true)
+	if got.Err != nil || !got.Enabled || !got.SettingsOverridden {
+		t.Fatalf("valid candidate via LoadBytes: %+v", got)
+	}
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatalf("LoadBytes must not write %s (stat err=%v)", cfgPath, err)
+	}
+	got = LoadBytes(home, "unknown-source", []byte("schedule = \"5m\"\n"), true)
+	if got.Err == nil {
+		t.Fatal("expected error for unknown source without SKILL.md")
+	}
+}

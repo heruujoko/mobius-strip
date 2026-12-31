@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -396,8 +395,6 @@ func (m *Model) settingsLines() []string {
 		handoff = "On · no effect until the inner loop is built"
 	}
 	setting("Auto-send to inner loop", handoff)
-	setting("Run time limit", g.RunTimeout)
-	setting("Max runs per hour", strconv.Itoa(g.MaxRunsPerHour))
 	setting("Grading model", g.GradingModel)
 	setting("HTTP address", g.HTTPAddr)
 	setting("Database", g.DBPath)

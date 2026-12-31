@@ -71,6 +71,8 @@ func run(args []string) int {
 		return runBoard(args[1:])
 	case "herdr":
 		return runHerdr(args[1:])
+	case "settings":
+		return runSettings(args[1:])
 	case "hook":
 		return runHook(args[1:])
 	case "mcp":
@@ -110,6 +112,7 @@ Commands:
   service  Install, remove or check the background service that runs "mobius outer"
   board    Show the outer loop board in the terminal
   herdr    Install, remove or check the board in the herdr app
+  settings Change allowed settings in mobius.toml or ingester.toml
   hook     Execute the fast PreToolUse / PostToolUse hook shim for Claude Code or agy
   mcp      Run the stdio JSON-RPC 2.0 MCP server bridging agents to mobiusd
   ingester List, create, or test an ingester

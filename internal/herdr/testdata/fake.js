@@ -1,6 +1,10 @@
 // Stand-ins for gpui-kit, gpui-base and herdr. An element is a list of the
 // calls that built it.
-export const app = { window: { visible: true }, props: null, checking: false, exec: null, execs: [], timers: [], notified: 0, opened: [], closed: [], commands: [], focused: 0, panes: [], tab: "t", runs: [] };
+export const app = {
+  window: { visible: true }, props: null, checking: false, exec: null, execs: [],
+  timers: [], notified: 0, opened: [], closed: [], commands: [], focused: 0,
+  panes: [], tab: "t", focusedPane: undefined, runs: [], inputStates: [],
+};
 
 function element(kind, id) {
   const calls = [];
@@ -19,6 +23,35 @@ function element(kind, id) {
 export class View {}
 export const div = () => element("div"), h_flex = div, v_flex = div;
 export const Button = { new: id => element("button", id) };
+export const Switch = { new: id => element("switch", id) };
+export const InputState = {
+  new(opts = {}) {
+    let text = String(opts.value ?? "");
+    const listeners = {};
+    const state = {
+      placeholder: opts.placeholder ?? "",
+      released: false,
+      focusCalls: 0,
+      blurCalls: 0,
+      setValues: [],
+      range: { start: text.length, end: text.length },
+      value: () => text,
+      set_value(next) { text = String(next); state.setValues.push(text); },
+      selected_range: () => ({ ...state.range }),
+      set_selected_range(r) { state.range = { ...r }; },
+      focus() { state.focusCalls++; listeners.focus?.({}, cx); },
+      blur() { state.blurCalls++; listeners.blur?.({}, cx); },
+      release() { state.released = true; return true; },
+      on(event, fn) { listeners[event] = fn; return true; },
+      // Test helpers to simulate typing and pressing Enter.
+      type(next) { text = String(next); listeners.change?.({}, cx); },
+      submit() { listeners.submit?.({}, cx); },
+    };
+    app.inputStates.push(state);
+    return state;
+  },
+};
+export const Input = { new: state => element("input").state(state) };
 export const ScrollHandle = { new: () => ({}) };
 export const Scrollbar = { vertical: () => element("bar"), horizontal: () => element("bar") };
 
@@ -27,7 +60,7 @@ export const window = () => app.window;
 export const props = () => app.props;
 export const settings = () => ({ zoom: app.zoom ?? 1 });
 export const panes = () => app.panes;
-export const focused = () => app.tab && { tab: app.tab };
+export const focused = () => app.focusedPane !== undefined ? app.focusedPane : (app.tab && { tab: app.tab });
 export const run = (command, args) => { app.runs.push([command, args]); };
 const stored = new Map();
 globalThis.localStorage = {

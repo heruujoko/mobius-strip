@@ -1,6 +1,6 @@
 # Install mobius
 
-The installer supports Linux and macOS, on x86-64 and ARM64. It puts the programs in `~/.local/bin` and never uses `sudo`.
+The installer supports Linux on x86-64 and ARM64. Releases have no macOS programs yet, so on a Mac [build from source](outer-loop.md#first-setup). It puts the programs in `~/.local/bin` and never uses `sudo`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh
@@ -97,7 +97,7 @@ To open it beside the terminal with a key, add this line to the `global` section
 "ctrl-shift-m": {"command": "pane.split", "args": {"direction": "right", "mod": "mobius", "props": {"beside": true}}},
 ```
 
-Each use opens another board. Colours follow your herdr theme.
+Each use opens another board. Colours follow your herdr theme. The × in the board's header closes only the board.
 
 | Command | Effect |
 |---|---|
@@ -137,4 +137,4 @@ This also removes the herdr app plugin. The rest of `~/.mobius` stays, including
 ## Limits
 
 - Checksums catch damaged downloads. They come from the same place as the programs, so they do not protect against a compromised release.
-- The macOS programs are not notarized. Use the install command rather than a browser download, which macOS may block.
+- Releases have no macOS programs, and CI no longer runs on macOS. The code still supports it, but nothing checks that automatically.

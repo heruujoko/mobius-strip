@@ -24,11 +24,11 @@ func TestOuterConfigReloadAndHome(t *testing.T) {
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(path, []byte("[outer]\nmax_runs_per_hour=7\n"), 0600); err != nil {
+	if err = os.WriteFile(path, []byte("[outer]\ngrading_model=\"opus\"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err = load()
-	if err != nil || cfg.Outer.MaxRunsPerHour != 7 {
+	if err != nil || cfg.Outer.GradingModel != "opus" {
 		t.Fatalf("%+v %v", cfg.Outer, err)
 	}
 }
