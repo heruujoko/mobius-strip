@@ -2,6 +2,8 @@
 
 **Status:** approved by the maintainer on 2026-12-31, including publishing prebuilt files on GitHub Releases. Items marked *(added)* were settled while writing this document.
 
+> **Changed 2026-12-31, at the user's request:** CI and releases use Linux only. Pull requests run the tests and Linux builds; the release workflow runs only for a version tag such as `v1.0.0` or `v1.0.0-rc.1`. Releases have no `darwin` files, so on macOS mobius is built from source. The macOS code stays, but CI does not check it.
+
 ## Goal
 
 One command installs mobius on Linux or macOS. The daemon is enough on its own, so a VPS with no screen needs no Go, build tools or graphics libraries. The desktop window is an optional extra.

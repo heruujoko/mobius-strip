@@ -8,7 +8,7 @@
 curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh
 ```
 
-For Linux and macOS, available once the first release is published. The installer asks which UI you want: a desktop window, a plugin for the [herdr app](https://herdr.dev/app), or headless for a server with no screen. Run it again to switch. See the [install guide](docs/runbooks/install.md) for options, a VPS walkthrough, upgrades and uninstalling.
+For Linux, available once the first release is published. On macOS, build from source with the steps below. The installer asks which UI you want: a desktop window, a plugin for the [herdr app](https://herdr.dev/app), or headless for a server with no screen. Run it again to switch. See the [install guide](docs/runbooks/install.md) for options, a VPS walkthrough, upgrades and uninstalling.
 
 ## Outer loop
 

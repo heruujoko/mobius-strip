@@ -990,6 +990,35 @@ func TestInstallSupportedSystems(t *testing.T) {
 	runScenarios(t, cases)
 }
 
+func TestInstallMissingMacOSArchive(t *testing.T) {
+	t.Parallel()
+	linuxOnly := func(e *testEnv) {
+		rel := newRelease(e.t, testVersion)
+		for name := range rel.files {
+			if strings.Contains(name, "_darwin_") {
+				delete(rel.files, name)
+			}
+		}
+		rel.sums()
+		e.serve(testVersion, rel)
+	}
+	missingLinux := func(e *testEnv) {
+		rel := newRelease(e.t, testVersion)
+		delete(rel.files, linuxMobius)
+		rel.sums()
+		e.serve(testVersion, rel)
+	}
+	runScenarios(t, []scenario{
+		{name: "darwin with linux-only release", args: "--ui headless",
+			vars: map[string]string{"FAKE_UNAME_S": "Darwin", "FAKE_UNAME_M": "arm64"},
+			setup: linuxOnly, code: 1, unchanged: true,
+			err: []string{"download failed", "no macOS programs yet", "build from source", "README"}},
+		{name: "linux missing archive does not mention macOS", args: "--ui headless",
+			setup: missingLinux, code: 1, unchanged: true,
+			err: []string{"download failed"}, not: []string{"macOS"}},
+	})
+}
+
 func TestInstallExtractsOnlyTheProgram(t *testing.T) {
 	t.Parallel()
 	pack := func(entries ...tar.Header) func(e *testEnv) {
