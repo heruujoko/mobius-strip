@@ -93,14 +93,16 @@ func Set(home string, assignments []Assignment, opts Options) error {
 		return err
 	}
 
-	// Check the existing file with the real loader before editing so broken
-	// files fail cleanly without modifying disk.
+	// Check the existing file before editing so broken TOML fails cleanly
+	// without modifying disk. Valid TOML that fails ingester validation (such
+	// as enabled = true with repos = []) is allowed here so it can be repaired;
+	// validateIngester still requires the new content to load cleanly.
 	if ingesterName == "" {
 		if _, err := parseMobiusSafe(oldBytes, existed, realPath); err != nil {
 			return err
 		}
 	} else {
-		if err := checkIngesterSafe(home, ingesterName, oldBytes, existed, realPath); err != nil {
+		if err := checkIngesterSafe(ingesterName, oldBytes, existed, realPath); err != nil {
 			return err
 		}
 	}
@@ -332,29 +334,30 @@ func validateMobius(path string, oldBytes []byte, oldExisted bool, newBytes []by
 	return nil
 }
 
-func checkIngesterSafe(home, name string, data []byte, existed bool, path string) error {
-	in := ingester.LoadBytes(home, name, data, existed)
-	if in.Err != nil {
-		return invalidError{sanitizeTOMLError(in.Err, path, false)}
+func checkIngesterSafe(name string, data []byte, existed bool, path string) error {
+	if _, err := ingester.DecodeBytes(name, data, existed); err != nil {
+		return invalidError{sanitizeTOMLError(err, path, false)}
 	}
 	return nil
 }
 
 func validateIngester(home, name, path string, oldBytes []byte, oldExisted bool, newBytes []byte, parsed []parsedAssignment) error {
-	oldIn := ingester.LoadBytes(home, name, oldBytes, oldExisted)
-	if oldIn.Err != nil {
-		return invalidError{sanitizeTOMLError(oldIn.Err, path, false)}
+	oldCfg, err := ingester.DecodeBytes(name, oldBytes, oldExisted)
+	if err != nil {
+		return invalidError{sanitizeTOMLError(err, path, false)}
+	}
+	newCfg, err := ingester.DecodeBytes(name, newBytes, true)
+	if err != nil {
+		return invalidError{sanitizeTOMLError(err, path, false)}
 	}
 	newIn := ingester.LoadBytes(home, name, newBytes, true)
 	if newIn.Err != nil {
 		return invalidError{sanitizeTOMLError(newIn.Err, path, false)}
 	}
-	expected := oldIn
-	// Creating a previously missing ingester.toml flips SettingsOverridden.
-	expected.SettingsOverridden = newIn.SettingsOverridden
-	if oldIn.Settings != nil {
-		expected.Settings = make(map[string]any, len(oldIn.Settings))
-		for k, v := range oldIn.Settings {
+	expected := oldCfg
+	if oldCfg.Settings != nil {
+		expected.Settings = make(map[string]any, len(oldCfg.Settings))
+		for k, v := range oldCfg.Settings {
 			expected.Settings[k] = v
 		}
 	}
@@ -363,8 +366,7 @@ func validateIngester(home, name, path string, oldBytes []byte, oldExisted bool,
 		case "enabled":
 			expected.Enabled = p.boolVal
 		case "schedule":
-			d, _ := time.ParseDuration(p.strVal)
-			expected.Schedule = d
+			expected.Schedule = p.strVal
 		case "model":
 			expected.Model = p.strVal
 		case "repos":
@@ -378,7 +380,7 @@ func validateIngester(home, name, path string, oldBytes []byte, oldExisted bool,
 			expected.Settings["repos"] = vals
 		}
 	}
-	if !reflect.DeepEqual(newIn, expected) {
+	if !reflect.DeepEqual(newCfg, expected) {
 		return fmt.Errorf("refused to write %s: edit would change unexpected settings", path)
 	}
 	return nil

@@ -822,3 +822,111 @@ func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 		t.Fatal("running service did not trigger newly enabled ingester on tick")
 	}
 }
+
+func TestRepairInvalidIngesterFile(t *testing.T) {
+	t.Run("enabling with empty repos can be repaired by adding repo", func(t *testing.T) {
+		home := t.TempDir()
+		p := ingesterPath(home, "github-issues")
+		writeFileMode(t, p, "enabled = true\nschedule = \"5m\"\n[settings]\nrepos = []\n", 0o600)
+		if err := Set(home, []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "owner/repo"}}, Options{}); err != nil {
+			t.Fatalf("expected repair to succeed, got: %v", err)
+		}
+		got := readFile(t, p)
+		want := "enabled = true\nschedule = \"5m\"\n[settings]\nrepos = [\"owner/repo\"]\n"
+		if got != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("enabling with empty repos can be repaired by disabling", func(t *testing.T) {
+		home := t.TempDir()
+		p := ingesterPath(home, "github-issues")
+		writeFileMode(t, p, "enabled = true\n[settings]\nrepos = []\n", 0o600)
+		if err := Set(home, []Assignment{{Key: "ingester.github-issues.enabled", Value: "false"}}, Options{}); err != nil {
+			t.Fatalf("expected repair to succeed, got: %v", err)
+		}
+		if got := readFile(t, p); got != "enabled = false\n[settings]\nrepos = []\n" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("invalid schedule can be repaired", func(t *testing.T) {
+		home := t.TempDir()
+		p := ingesterPath(home, "github-issues")
+		writeFileMode(t, p, "enabled = false\nschedule = \"10s\"\n", 0o600)
+		if err := Set(home, []Assignment{{Key: "ingester.github-issues.schedule", Value: "5m"}}, Options{}); err != nil {
+			t.Fatalf("expected repair to succeed, got: %v", err)
+		}
+		if got := readFile(t, p); got != "enabled = false\nschedule = \"5m\"\n" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("enabled without allowed_commands can be repaired by disabling", func(t *testing.T) {
+		home := t.TempDir()
+		p := ingesterPath(home, "github-issues")
+		writeFileMode(t, p, "enabled = true\nallowed_commands = []\n[settings]\nrepos = [\"owner/repo\"]\n", 0o600)
+		if err := Set(home, []Assignment{{Key: "ingester.github-issues.enabled", Value: "false"}}, Options{}); err != nil {
+			t.Fatalf("expected repair to succeed, got: %v", err)
+		}
+		if got := readFile(t, p); got != "enabled = false\nallowed_commands = []\n[settings]\nrepos = [\"owner/repo\"]\n" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("still refused when edit does not fix invalid file", func(t *testing.T) {
+		home := t.TempDir()
+		p := ingesterPath(home, "github-issues")
+		initial := "enabled = true\n[settings]\nrepos = []\n"
+		writeFileMode(t, p, initial, 0o600)
+		err := Set(home, []Assignment{{Key: "ingester.github-issues.model", Value: "opus"}}, Options{})
+		if err == nil {
+			t.Fatal("expected refusal when new file is still invalid")
+		}
+		if ErrorKind(err) != "invalid" {
+			t.Fatalf("kind = %q, want invalid (%v)", ErrorKind(err), err)
+		}
+		if got := readFile(t, p); got != initial {
+			t.Fatalf("file was modified: %q", got)
+		}
+	})
+
+	t.Run("still refused when old file has unknown field or broken TOML", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			initial string
+		}{
+			{name: "unknown field", initial: "enabled = true\nunknown = 1\n[settings]\nrepos = []\n"},
+			{name: "broken syntax", initial: "enabled = [true\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				p := ingesterPath(home, "github-issues")
+				writeFileMode(t, p, tc.initial, 0o600)
+				if err := Set(home, []Assignment{{Key: "ingester.github-issues.enabled", Value: "false"}}, Options{}); err == nil {
+					t.Fatal("expected refusal for undecodable file")
+				}
+				if got := readFile(t, p); got != tc.initial {
+					t.Fatalf("file was modified: %q", got)
+				}
+			})
+		}
+	})
+
+	t.Run("diff check rejects unexpected change when repairing invalid file", func(t *testing.T) {
+		home := t.TempDir()
+		oldBytes := []byte("enabled = true\nschedule = \"10s\"\nmodel = \"sonnet\"\n[settings]\nrepos = []\n")
+		tampered := []byte("enabled = true\nschedule = \"5m\"\nmodel = \"haiku\"\n[settings]\nrepos = [\"owner/repo\"]\n")
+		parsed, err := parseAssignments([]Assignment{
+			{Key: "ingester.github-issues.schedule", Value: "5m"},
+			{Key: "ingester.github-issues.settings.repos", Value: "owner/repo"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = validateIngester(home, "github-issues", ingesterPath(home, "github-issues"), oldBytes, true, tampered, parsed)
+		if err == nil {
+			t.Fatal("expected diff check to reject unexpected model change")
+		}
+	})
+}
