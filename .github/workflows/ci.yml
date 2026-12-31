@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # release.yml runs these checks before it publishes
 
 permissions:
   contents: read
@@ -67,3 +68,59 @@ jobs:
         env:
           CGO_LDFLAGS: -framework UniformTypeIdentifiers
         run: go build -tags desktop,production -o mobius-desktop .
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check all shell scripts
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
+
+  install-container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install in a clean Debian container
+        run: scripts/test-install-container.sh
+
+  service:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Start a systemd user session
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          deadline=$((SECONDS + 30))
+          until systemctl --user show-environment >/dev/null; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::No systemd user session after 30 s"
+              loginctl user-status "$(id -un)" --no-pager || true
+              exit 1
+            fi
+            sleep 0.5
+          done
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >>"$GITHUB_ENV"
+
+      - name: Install, crash, reinstall and remove the service
+        run: scripts/test-service.sh
