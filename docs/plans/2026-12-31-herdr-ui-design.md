@@ -2,6 +2,26 @@
 
 Status: approved 2026-12-31. Builds on the [installer design](2026-12-31-installer-design.md).
 
+> **Changed the same day.** The first version put the board in the terminal herdr (TUI) as a plugin. The maintainer uses the **herdr app**, a separate desktop program, so the plugin is replaced by a native mod. This revision wins over the sections below where they differ.
+>
+> **Facts, checked against herdr-app 0.1.21**
+>
+> - The app loads JavaScript mods from `~/.config/herdr-app/mods/<name>/` (or `$HERDR_APP_HOME`) and reloads them live. They draw native elements; there is no web view.
+> - A mod can be a tab, pane or overlay. `mod.json` can add an entry to the command palette, so no key or layout file has to change.
+> - `exec` runs a program with the user's environment. `cx.open_url` opens a link.
+> - `herdr-app check <folder>` loads a mod once and reports errors.
+> - The app and the terminal herdr have separate programs, settings and plugins.
+>
+> **Mod.** The same screen as the dashboard: a sidebar with Loops and Settings, ingester status with Run now, six columns, card details. It uses the app's theme colours. It opens as a tab from the command palette ("mobius board") or a key that the user adds.
+>
+> **Data.** The mod runs `mobius board --json` and `mobius board --run NAME` instead of calling the API. The program already knows the address and token and cleans untrusted text, so the mod holds no secrets and repeats none of that.
+>
+> **`mobius herdr install|uninstall|status`.** Install writes the mod's files, which are embedded in `mobius`, with the absolute path of `mobius` and a marker file. It never touches a `mods/mobius` folder without the marker, nor the user's keys, layouts or settings. `open` is removed.
+>
+> **Installer.** `--ui herdr` means the app. The plugin is installed when the marker exists, so the installer detects and removes it without running `mobius`. That also works when `mobius` is old, broken or missing.
+>
+> `mobius board` stays: it is useful over SSH.
+
 ## Goal
 
 Show the outer loop board inside [herdr](https://herdr.dev), and let the installer set up one of three UIs: the herdr plugin, the desktop window, or none (headless). Running the installer again switches between them.

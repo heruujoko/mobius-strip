@@ -54,3 +54,18 @@ Design: [2026-12-31-herdr-ui-design.md](2026-12-31-herdr-ui-design.md). Branch `
 ## 5. Review and PR
 
 Main reviews the diff (two rounds at most), runs every check, then opens a PR onto `feat/installer` and requests a pod review. Stops there: no merge, tag or release.
+
+## 6. Native mod for the herdr app (replaces the terminal plugin)
+
+See the change note in the design.
+
+| # | Criterion | Evidence |
+|---|---|---|
+| 11 | The mod shows status, cards, details and settings, and starts a run | `herdr-app check` in several states; the real app |
+| 12 | A stopped daemon, a missing `mobius` and bad output each give a clear message and recover | Check with stub programs; the real app |
+| 13 | Install, repeat, repair and uninstall touch only our folder; a folder that is not ours is refused | Go tests |
+| 14 | The six UI switches and all failure cases still hold, also with a missing or older `mobius` | Installer tests |
+
+**Files:** `internal/herdr/` (rewritten, with `mod/` embedded), `cmd/mobius/{herdr,board}.go`, `internal/board/`, `install.sh`, tests, docs.
+
+**Also fix the review findings on #6:** use a real terminal check instead of "any character device", and do not print a fixed dashboard address when `outer.http_addr` differs. The third finding, stale plugin detection, goes away with the marker.
