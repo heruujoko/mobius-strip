@@ -39,6 +39,9 @@ type settingsFile struct {
 
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
+// ValidName reports whether name is a safe ingester name.
+func ValidName(name string) bool { return validName.MatchString(name) }
+
 // Load reads defaults and overrides from home/.mobius. Individual errors stay on the ingester.
 func Load(home string) ([]Ingester, error) {
 	root := filepath.Join(home, ".mobius", "ingesters")
@@ -73,7 +76,27 @@ func Load(home string) ([]Ingester, error) {
 	return result, nil
 }
 
+// LoadBytes parses and validates an ingester using candidate ingester.toml bytes
+// instead of reading the file from disk. When hasConfig is false, only built-in
+// defaults are used.
+func LoadBytes(home, name string, data []byte, hasConfig bool) Ingester {
+	return loadOneData(filepath.Join(home, ".mobius", "ingesters"), name, data, hasConfig)
+}
+
 func loadOne(root, name string) Ingester {
+	if !validName.MatchString(name) {
+		dir := filepath.Join(root, name)
+		return Ingester{Name: name, Err: fmt.Errorf("invalid ingester name %q; rename %s using lowercase letters, digits and hyphens", name, dir)}
+	}
+	configPath := filepath.Join(root, name, "ingester.toml")
+	data, err := os.ReadFile(configPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Ingester{Name: name, Err: fmt.Errorf("read %s: %w", configPath, err)}
+	}
+	return loadOneData(root, name, data, err == nil)
+}
+
+func loadOneData(root, name string, configData []byte, hasConfig bool) Ingester {
 	out := Ingester{Name: name}
 	dir := filepath.Join(root, name)
 	if !validName.MatchString(name) {
@@ -92,19 +115,15 @@ func loadOne(root, name string) Ingester {
 		return out
 	}
 	configPath := filepath.Join(dir, "ingester.toml")
-	data, err := os.ReadFile(configPath)
-	if err == nil {
+	if hasConfig {
 		out.SettingsOverridden = true
-		if err := decode(data, &cfg); err != nil {
+		if err := decode(configData, &cfg); err != nil {
 			out.Err = fmt.Errorf("invalid settings in %s; correct the TOML: %w", configPath, err)
 			return out
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		out.Err = fmt.Errorf("read %s: %w", configPath, err)
-		return out
 	}
 	skillPath := filepath.Join(dir, "SKILL.md")
-	data, err = os.ReadFile(skillPath)
+	data, err := os.ReadFile(skillPath)
 	if err == nil {
 		out.SkillOverridden = true
 	} else if errors.Is(err, fs.ErrNotExist) {
