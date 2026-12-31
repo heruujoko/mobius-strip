@@ -69,3 +69,13 @@ See the change note in the design.
 **Files:** `internal/herdr/` (rewritten, with `mod/` embedded), `cmd/mobius/{herdr,board}.go`, `internal/board/`, `install.sh`, tests, docs.
 
 **Also fix the review findings on #6:** use a real terminal check instead of "any character device", and do not print a fixed dashboard address when `outer.http_addr` differs. The third finding, stale plugin detection, goes away with the marker.
+
+## 7. Compact view and placement
+
+| # | Criterion | Evidence |
+|---|---|---|
+| 15 | A narrow board shows one list grouped by grade, lane counts, details and settings without sideways scrolling | `herdr-app check` states at several widths; the real app |
+| 16 | The palette opens the board beside the terminal, about 400 px wide, and as a tab | The real app |
+| 17 | A width that the user sets afterwards stays | The real app |
+
+**Files:** `internal/herdr/mod/`, its tests, `internal/herdr/herdr.go` (printed shortcut), docs.

@@ -21,6 +21,8 @@ Status: approved 2026-12-31. Builds on the [installer design](2026-12-31-install
 > **Installer.** `--ui herdr` means the app. The plugin is installed when the marker exists, so the installer detects and removes it without running `mobius`. That also works when `mobius` is old, broken or missing.
 >
 > `mobius board` stays: it is useful over SSH.
+>
+> **Placement, after trying it.** The maintainer wants the board level with the terminals, not floating. The command palette offers two entries: beside the terminal (a split pane) and as a tab. Below about 640 px the lanes become one list grouped by grade, with the lane counts in a line at the bottom. The floating overlay is dropped as an entry. A fixed column in the window would need a personal copy of herdr's layout, so it is left to the user.
 
 ## Goal
 
