@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/heruujoko/mobius-strip/internal/config"
@@ -44,5 +47,44 @@ func TestLoadDaemonConfig(t *testing.T) {
 	badDefaultPath := filepath.Join(regularFile, "mobius.toml")
 	if _, err := loadDaemonConfig("", badDefaultPath); err == nil {
 		t.Fatalf("expected error for non-ENOENT stat failure on %s, got nil", badDefaultPath)
+	}
+}
+
+// captureStdout runs fn with os.Stdout redirected and returns what it wrote.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	fn()
+	_ = w.Close()
+	data, _ := io.ReadAll(r)
+	return string(data)
+}
+
+func TestVersionCommand(t *testing.T) {
+	old := version
+	version = "v1.2.3"
+	defer func() { version = old }()
+	for _, arg := range []string{"version", "--version"} {
+		code := 0
+		out := captureStdout(t, func() { code = run([]string{arg}) })
+		if code != 0 || out != "mobius v1.2.3\n" {
+			t.Errorf("%s: code=%d out=%q", arg, code, out)
+		}
+	}
+}
+
+func TestRootUsageListsVersionAndService(t *testing.T) {
+	var buf bytes.Buffer
+	printRootUsage(&buf)
+	for _, want := range []string{"version", "service"} {
+		if !strings.Contains(buf.String(), "  "+want) {
+			t.Errorf("root usage missing %q", want)
+		}
 	}
 }

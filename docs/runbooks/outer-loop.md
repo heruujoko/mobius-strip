@@ -4,7 +4,7 @@ The outer loop runs Claude to fetch issues, grade them P0–P3, and show them on
 
 ## First setup
 
-Install Go 1.26 or later, Claude Code, and the GitHub CLI (`gh`). Sign in to Claude Code and run `gh auth login` with an account that can read the repositories you choose. Build the daemon:
+The [installer](install.md) is the simplest way to get mobius, and the way to run it in the background or on a server. To build it yourself, install Go 1.26 or later, Claude Code, and the GitHub CLI (`gh`). Sign in to Claude Code and run `gh auth login` with an account that can read the repositories you choose. Build the daemon:
 
 ```sh
 go build -o ./bin/mobius ./cmd/mobius

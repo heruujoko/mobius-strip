@@ -37,6 +37,9 @@ import (
 
 const defaultHTTPURL = "http://127.0.0.1:7744"
 
+// version is set for releases with -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -51,6 +54,9 @@ func run(args []string) int {
 	case "-h", "--help", "help":
 		printRootUsage(os.Stdout)
 		return 0
+	case "version", "--version":
+		fmt.Printf("mobius %s\n", version)
+		return 0
 	case "init":
 		return runInit(args[1:])
 	case "doctor":
@@ -59,6 +65,8 @@ func run(args []string) int {
 		return runDaemon(args[1:])
 	case "outer":
 		return runOuter(args[1:])
+	case "service":
+		return runService(args[1:])
 	case "hook":
 		return runHook(args[1:])
 	case "mcp":
@@ -95,6 +103,7 @@ Commands:
   doctor   Read-only diagnostics, zero-token smoke checks, and optional --live-llm probe
   daemon   Start the local mobiusd daemon (Unix socket + HTTP/WS API + optional managers)
   outer    Start the outer loop daemon and dashboard
+  service  Install, remove or check the background service that runs "mobius outer"
   hook     Execute the fast PreToolUse / PostToolUse hook shim for Claude Code or agy
   mcp      Run the stdio JSON-RPC 2.0 MCP server bridging agents to mobiusd
   ingester List, create, or test an ingester
@@ -104,6 +113,7 @@ Commands:
   gate     Inspect or decide human-in-the-loop Policy Gate candidates
   signal   Push unified SignalIn payloads into mobiusd
   mock     Run built-in multi-source mock scenarios via the reference Outer Adapter kit
+  version  Print the version
 
 Run "mobius <command> --help" for command-specific flags.`)
 }
