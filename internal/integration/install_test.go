@@ -44,8 +44,8 @@ const (
 
 // stubMobius has the installed program's fixed interface. It logs service and
 // herdr calls, the latter with its version and whether the window is there,
-// captures standard input, and remembers whether the plugin is installed.
-// MOBIUS_TEST_HERDR_DO runs before the plugin changes.
+// captures standard input, and installs a plugin that is only a marker file.
+// MOBIUS_TEST_HERDR_DO runs before that.
 func stubMobius(version string) string {
 	return `#!/bin/sh
 cat >>"$MOBIUS_TEST_LOG.stdin"
@@ -62,23 +62,13 @@ service)
 herdr)
 	# Like the real one, an older mobius exits 1 for a command it does not know.
 	[ -z "${MOBIUS_TEST_NO_HERDR:-}" ] || exit 1
-	[ "$2" != help ] || exit 0
 	window="no window"
 	[ ! -e "${0%/*}/mobius-desktop" ] || window=window
 	echo "herdr $2, ` + version + `, $window" >>"$MOBIUS_TEST_LOG"
-	linked=$MOBIUS_TEST_LOG.plugin
-	case "$2" in
-	status)
-		[ -z "${MOBIUS_TEST_HERDR_STATUS:-}" ] || exit "$MOBIUS_TEST_HERDR_STATUS"
-		[ -e "$linked" ] || exit 4
-		exit 0
-		;;
-	esac
+	plugin=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods/mobius
 	eval "${MOBIUS_TEST_HERDR_DO:-}"
-	case "$2" in
-	install) echo "add this shortcut"; : >"$linked" ;;
-	uninstall) rm -f "$linked" ;;
-	esac
+	echo "add this shortcut"
+	mkdir -p "$plugin" && echo v1 >"$plugin/.mobius-mod"
 	;;
 esac
 `
@@ -90,6 +80,14 @@ func stubDesktop(version string) string { return "#!/bin/sh\necho desktop " + ve
 func mvStub(before string) string {
 	return "#!/bin/sh\nfor last in \"$@\"; do :; done\n" + before + "\nexec /bin/mv \"$@\"\n"
 }
+
+// logRemoval makes mv log the version of mobius, and whether the window is
+// there, when the script removes the plugin.
+const logRemoval = `case "$last" in */.mobius-removed)
+	window="no window"
+	[ ! -e "$MOBIUS_INSTALL_DIR/mobius-desktop" ] || window=window
+	echo "plugin removed, $("$MOBIUS_INSTALL_DIR/mobius" version </dev/null), $window" >>"$MOBIUS_TEST_LOG" ;;
+esac`
 
 func must(t *testing.T, err error) {
 	t.Helper()
@@ -196,7 +194,7 @@ func (r *release) editSums(edit func(all, line string) string) {
 type testEnv struct {
 	t                           *testing.T
 	root, home, dir, tmp, stubs string
-	log                         string
+	log, app                    string            // app is the folder of the herdr app; it need not exist
 	vars                        map[string]string // an empty value means unset
 	requests                    atomic.Int64
 }
@@ -233,10 +231,10 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	root := t.TempDir()
 	at := func(name string) string { return filepath.Join(root, name) }
-	e := &testEnv{t: t, root: root, home: at("home"), dir: at("install"), tmp: at("tmp"), stubs: at("stubs"), log: at("calls.log")}
+	e := &testEnv{t: t, root: root, home: at("home"), dir: at("install"), tmp: at("tmp"), stubs: at("stubs"), log: at("calls.log"), app: at("herdr-app")}
 	e.vars = map[string]string{
 		"HOME": e.home, "PATH": e.stubs, "TMPDIR": e.tmp, "LC_ALL": "C",
-		"MOBIUS_TEST_LOG": e.log, "MOBIUS_INSTALL_DIR": e.dir, "MOBIUS_INSTALL_TTY": at("no-such-terminal"),
+		"MOBIUS_TEST_LOG": e.log, "MOBIUS_INSTALL_DIR": e.dir, "HERDR_APP_HOME": e.app, "MOBIUS_INSTALL_TTY": at("no-such-terminal"),
 	}
 	for _, d := range []string{e.home, e.tmp, e.stubs} {
 		must(t, os.MkdirAll(d, 0o700))
@@ -263,7 +261,7 @@ esac
 	e.stub("ldd", `#!/bin/sh
 [ -z "${FAKE_LDD_MISSING:-}" ] || echo "	libwebkit2gtk-4.1.so.0 => not found"
 `)
-	e.stub("herdr", "#!/bin/sh\ncat >>\"$MOBIUS_TEST_LOG.stdin\"\necho \"${FAKE_HERDR_VERSION:-herdr 0.7.4}\"\n")
+	e.stub("herdr-app", "#!/bin/sh\n")
 	writeFile(t, filepath.Join(e.home, ".mobius", "mobius.toml"), "secret = \"x\"\n", 0o600)
 	writeFile(t, filepath.Join(e.home, ".mobius", "logs", "outer.log"), "log\n", 0o600)
 	e.serve(testVersion, newRelease(t, testVersion))
@@ -323,7 +321,7 @@ func (e *testEnv) seed(withDesktop bool) {
 // installed is the UI in place: "headless", "desktop", "herdr" or "desktop+herdr".
 func (e *testEnv) installed() string {
 	var uis []string
-	for ui, path := range map[string]string{"desktop": filepath.Join(e.dir, "mobius-desktop"), "herdr": e.log + ".plugin"} {
+	for ui, path := range map[string]string{"desktop": filepath.Join(e.dir, "mobius-desktop"), "herdr": e.marker()} {
 		if _, err := os.Stat(path); err == nil {
 			uis = append(uis, ui)
 		}
@@ -339,14 +337,12 @@ func (e *testEnv) installed() string {
 func (e *testEnv) seedUI(ui string) {
 	e.seed(strings.Contains(ui, "desktop"))
 	if strings.Contains(ui, "herdr") {
-		writeFile(e.t, e.log+".plugin", "", 0o600)
+		writeFile(e.t, e.marker(), "v1\n", 0o600)
+		writeFile(e.t, filepath.Join(e.app, "mods", "mobius", "main.js"), "x", 0o600)
 	}
 }
 
-// pluginDir makes the folder that holds the generated plugin.
-func (e *testEnv) pluginDir() {
-	must(e.t, os.MkdirAll(filepath.Join(e.home, ".mobius", "herdr-plugin"), 0o700))
-}
+func (e *testEnv) marker() string { return filepath.Join(e.app, "mods", "mobius", ".mobius-mod") }
 
 func (e *testEnv) command(ctx context.Context, args ...string) *exec.Cmd {
 	shell := os.Getenv("INSTALL_TEST_SHELL")
@@ -506,7 +502,7 @@ func runScenarios(t *testing.T, cases []scenario) {
 			if c.setup != nil {
 				c.setup(e)
 			}
-			before, home := snapshot(t, e.dir), snapshot(t, e.home)
+			before, home, app := snapshot(t, e.dir), snapshot(t, e.home), snapshot(t, e.app)
 
 			r := e.run(strings.Fields(c.args)...)
 
@@ -532,7 +528,10 @@ func runScenarios(t *testing.T, cases []scenario) {
 				if got := snapshot(t, e.dir); got != before {
 					t.Errorf("install folder changed:\nbefore:\n%s\nafter:\n%s", before, got)
 				}
-				lacks(t, "calls", e.calls(), "service", "herdr install", "herdr uninstall")
+				if got := snapshot(t, e.app); got != app {
+					t.Errorf("herdr app folder changed:\nbefore:\n%s\nafter:\n%s", app, got)
+				}
+				lacks(t, "calls", e.calls(), "service", "herdr")
 			case c.check == nil:
 				version, names := testVersion, []string{"mobius"}
 				if c.version != "" {
@@ -607,7 +606,7 @@ func TestInstallFirstUI(t *testing.T) {
 	x11 := map[string]string{"DISPLAY": ":0"}
 	mac := map[string]string{"FAKE_UNAME_S": "Darwin", "FAKE_UNAME_M": "arm64"}
 	macSSH := map[string]string{"FAKE_UNAME_S": "Darwin", "FAKE_UNAME_M": "arm64", "SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22"}
-	noHerdr := func(e *testEnv) { e.unstub("herdr") }
+	noHerdr := func(e *testEnv) { e.unstub("herdr-app") }
 	is := func(ui string) func(*testEnv, result) {
 		return func(e *testEnv, _ result) {
 			if got := e.installed(); got != ui {
@@ -621,12 +620,12 @@ func TestInstallFirstUI(t *testing.T) {
 		}
 	}
 	cases := []scenario{
-		{name: "headless", args: "--ui headless", check: is("headless"), notCalls: []string{"herdr install", "herdr uninstall"},
-			out: []string{"mobius " + testVersion, "UI: headless", "http://127.0.0.1:7745", "run this installer again"}, not: []string{"mobius-desktop", "mobius board"}},
+		{name: "headless", args: "--ui headless", check: is("headless"), notCalls: []string{"herdr"},
+			out: []string{"mobius " + testVersion, "UI: headless", "it prints the dashboard address (default http://127.0.0.1:7745)", "service install", "run this installer again"}, not: []string{"mobius-desktop", "mobius board"}},
 		{name: "desktop", args: "--ui desktop", check: is("desktop"),
 			out: []string{"UI: desktop window", "'mobius-desktop'", "run this installer again"}, not: []string{"mobius board", "7745"}},
 		{name: "herdr", args: "--ui herdr", check: is("herdr"), calls: []string{"herdr install, " + testVersion + ", no window"},
-			out: []string{"add this shortcut", "UI: herdr plugin", "'mobius board'", "run this installer again"}, not: []string{"mobius-desktop", "7745"}},
+			out: []string{"add this shortcut", "UI: herdr app plugin", "ctrl-shift-p", "\"mobius board\"", "run this installer again"}, not: []string{"mobius-desktop", "7745"}},
 		{name: "no terminal is headless", vars: x11, out: []string{"--ui desktop", "--ui herdr"}, not: []string{question}, check: is("headless")},
 		{name: "option beats the terminal", args: "--ui headless", not: []string{question}, setup: func(e *testEnv) { e.answer("1\n") }, check: is("headless")},
 		{name: "asked, three bad answers", setup: func(e *testEnv) { e.answer("4\nwindow\ny\n1\n") }, code: 2,
@@ -664,7 +663,7 @@ func TestInstallFirstUI(t *testing.T) {
 			},
 			out: []string{question, "Choice [" + c.def + "]: "}}
 		if c.setup != nil {
-			s.out = append(s.out, "2) Herdr plugin (herdr not found)\n")
+			s.out = append(s.out, "2) Herdr app plugin (herdr app not found)\n")
 		} else {
 			s.not = append(s.not, "not found")
 		}
@@ -677,7 +676,7 @@ func TestInstallFirstUI(t *testing.T) {
 func TestInstallSwitchUI(t *testing.T) {
 	t.Parallel()
 	uis := []string{"desktop", "herdr", "headless"}
-	lines := map[string]string{"desktop": "1) Desktop window", "herdr": "2) Herdr plugin", "headless": "3) Headless (background program and browser dashboard)"}
+	lines := map[string]string{"desktop": "1) Desktop window", "herdr": "2) Herdr app plugin", "headless": "3) Headless (background program and browser dashboard)"}
 	var cases []scenario
 	for _, from := range append(uis, "desktop+herdr") {
 		// ends checks the result, and the new mobius's plugin calls with what they found.
@@ -696,7 +695,7 @@ func TestInstallSwitchUI(t *testing.T) {
 				if to == "desktop" {
 					window = "window"
 				}
-				want = []string{"herdr uninstall, " + testVersion + ", " + window}
+				want = []string{"plugin removed, mobius " + testVersion + ", " + window}
 			}
 			return func(e *testEnv, _ result) {
 				if got := e.installed(); got != to {
@@ -704,7 +703,7 @@ func TestInstallSwitchUI(t *testing.T) {
 				}
 				var got []string
 				for _, line := range strings.Split(e.calls(), "\n") {
-					if strings.HasPrefix(line, "herdr install") || strings.HasPrefix(line, "herdr uninstall") {
+					if strings.HasPrefix(line, "herdr") || strings.HasPrefix(line, "plugin removed") {
 						got = append(got, line)
 					}
 				}
@@ -718,7 +717,7 @@ func TestInstallSwitchUI(t *testing.T) {
 				e.wantPrograms(testVersion, names...)
 			}
 		}
-		seed := func(e *testEnv) { e.seedUI(from) }
+		seed := func(e *testEnv) { e.seedUI(from); e.stub("mv", mvStub(logRemoval)) }
 		for i, to := range uis {
 			cases = append(cases,
 				scenario{name: from + " to " + to, args: "--ui " + to, setup: seed, check: ends(to), not: []string{question}},
@@ -748,70 +747,129 @@ func TestInstallSwitchUI(t *testing.T) {
 func TestInstallHerdrState(t *testing.T) {
 	t.Parallel()
 	const refreshed = "herdr install, " + testVersion
-	noHerdr := func(e *testEnv) { e.seedUI("herdr"); e.pluginDir(); e.unstub("herdr") }
-	gone := map[string]string{"MOBIUS_TEST_HERDR_STATUS": "4"} // what mobius says without herdr
-	old := map[string]string{"FAKE_HERDR_VERSION": "herdr 0.7.3"}
-	keepsWindow := func(e *testEnv, _ result) {
-		if got := e.installed(); got != "desktop" {
-			e.t.Errorf("UI = %s, want desktop", got)
+	noApp := func(e *testEnv) { e.unstub("herdr-app") }
+	is := func(ui string) func(*testEnv, result) {
+		return func(e *testEnv, _ result) {
+			if got := e.installed(); got != ui {
+				e.t.Errorf("UI = %s, want %s", got, ui)
+			}
+			if _, err := os.Stat(filepath.Join(e.app, "mods", ".mobius-removed")); err == nil {
+				e.t.Error("the removed plugin is still there")
+			}
 		}
 	}
-	changes := []string{"herdr install", "herdr uninstall"}
-	runScenarios(t, []scenario{
-		{name: "broken plugin is refreshed", seed: "mobius", vars: map[string]string{"MOBIUS_TEST_HERDR_STATUS": "1"},
-			setup: func(e *testEnv) { e.pluginDir() }, calls: []string{refreshed}},
-		{name: "broken plugin is removed", seed: "mobius", args: "--ui headless", vars: map[string]string{"MOBIUS_TEST_HERDR_STATUS": "1"},
-			setup: func(e *testEnv) { e.pluginDir() }, calls: []string{"herdr uninstall, " + testVersion}},
-		{name: "error without a plugin", seed: "mobius", vars: map[string]string{"MOBIUS_TEST_HERDR_STATUS": "1"}, notCalls: changes},
-		// Left by an install that failed.
-		{name: "leftover files are not a plugin", seed: "both", vars: gone, window: true, setup: func(e *testEnv) { e.pluginDir() }, notCalls: changes},
-		{name: "leftover files are removed", seed: "both", args: "--ui desktop", vars: gone, window: true,
-			setup: func(e *testEnv) { e.pluginDir() }, calls: []string{"herdr uninstall"}},
-		{name: "older mobius without the command", seed: "mobius", vars: map[string]string{"MOBIUS_TEST_NO_HERDR": "1"},
-			setup: func(e *testEnv) { e.pluginDir(); e.answer("\n") }, out: []string{"Choice [3]"}, notCalls: changes},
+	// foreign makes something at the plugin's place that is not ours.
+	foreign := func(create func(e *testEnv, plugin string)) func(*testEnv) {
+		return func(e *testEnv) {
+			e.seed(true)
+			must(e.t, os.MkdirAll(filepath.Join(e.app, "mods"), 0o755))
+			create(e, filepath.Join(e.app, "mods", "mobius"))
+		}
+	}
+	unmarked := foreign(func(e *testEnv, plugin string) { writeFile(e.t, filepath.Join(plugin, "main.js"), "theirs", 0o600) })
+	linked := foreign(func(e *testEnv, plugin string) {
+		writeFile(e.t, filepath.Join(e.app, "theirs", ".mobius-mod"), "v1\n", 0o600)
+		must(e.t, os.Symlink(filepath.Join(e.app, "theirs"), plugin))
+	})
+	linkedMarker := foreign(func(e *testEnv, plugin string) {
+		writeFile(e.t, filepath.Join(e.app, "keys.json"), "{}", 0o600)
+		must(e.t, os.MkdirAll(plugin, 0o755))
+		must(e.t, os.Symlink(filepath.Join(e.app, "keys.json"), filepath.Join(plugin, ".mobius-mod")))
+	})
+	cannotRemove := func(ui string) func(*testEnv) {
+		return func(e *testEnv) {
+			e.seedUI(ui)
+			e.stub("mv", mvStub(`case "$last" in */.mobius-removed) exit 1 ;; esac`))
+		}
+	}
+	notFound := []string{"the herdr app was not found", "https://herdr.dev/app", "Nothing was changed"}
+	fails := map[string]string{"MOBIUS_TEST_HERDR_DO": "exit 1"}
+	cases := []scenario{
+		// The marker alone decides, whatever mobius can do.
+		{name: "older mobius, kept", setup: func(e *testEnv) {
+			e.seedUI("herdr")
+			writeFile(e.t, filepath.Join(e.dir, "mobius"), "#!/bin/sh\nexit 1\n", 0o755)
+		}, out: []string{"keeping the installed UI: herdr app plugin"}, calls: []string{refreshed}, check: is("herdr")},
+		{name: "broken mobius, removed", args: "--ui headless", setup: func(e *testEnv) {
+			e.seedUI("herdr")
+			writeFile(e.t, filepath.Join(e.dir, "mobius"), "junk", 0o644)
+		}, out: []string{"Removed the herdr app plugin."}, notCalls: []string{"herdr"}, check: is("headless")},
+		{name: "missing mobius, removed", args: "--ui desktop", setup: func(e *testEnv) {
+			e.seedUI("herdr")
+			must(e.t, os.RemoveAll(e.dir))
+		}, notCalls: []string{"herdr"}, check: is("desktop")},
+		{name: "new mobius without the command, removed", args: "--ui headless", vars: map[string]string{"MOBIUS_TEST_NO_HERDR": "1"},
+			setup: func(e *testEnv) { e.seedUI("herdr") }, check: is("headless")},
+		{name: "left by an interrupted removal", args: "--ui headless", setup: func(e *testEnv) {
+			e.seedUI("herdr")
+			writeFile(e.t, filepath.Join(e.app, "mods", ".mobius-removed", "main.js"), "x", 0o600)
+		}, check: is("headless")},
 
-		{name: "herdr missing", seed: "both", args: "--ui herdr", setup: func(e *testEnv) { e.unstub("herdr") },
-			code: 1, err: []string{"herdr was not found", "Nothing was changed"}, unchanged: true, offline: true},
-		{name: "herdr missing on a first install", args: "--ui herdr", setup: func(e *testEnv) { e.unstub("herdr") },
-			code: 1, err: []string{"herdr was not found"}, unchanged: true, offline: true},
-		{name: "herdr missing, asked", seed: "both", setup: func(e *testEnv) { e.unstub("herdr"); e.answer("2\n") },
-			code: 1, err: []string{"herdr was not found"}, unchanged: true, offline: true},
-		{name: "herdr too old", seed: "both", args: "--ui herdr", vars: old,
-			code: 1, err: []string{"0.7.3 is too old", "0.7.4"}, unchanged: true, offline: true},
-		{name: "herdr does not run", seed: "both", args: "--ui herdr", setup: func(e *testEnv) { e.stub("herdr", "#!/bin/sh\nexit 1\n") },
-			code: 1, err: []string{"herdr --version"}, unchanged: true, offline: true},
-		{name: "herdr 0.10.0 is newer", args: "--ui herdr", vars: map[string]string{"FAKE_HERDR_VERSION": "herdr 0.10.0"}, calls: []string{refreshed}},
-		{name: "herdr 1.0.0 is newer", args: "--ui herdr", vars: map[string]string{"FAKE_HERDR_VERSION": "herdr v1.0.0-rc.1"}, calls: []string{refreshed}},
-		{name: "herdr of unknown version", args: "--ui herdr", vars: map[string]string{"FAKE_HERDR_VERSION": "herdr dev"}, calls: []string{refreshed}},
+		{name: "herdr app missing", seed: "both", args: "--ui herdr", setup: noApp, code: 1, err: notFound, unchanged: true, offline: true},
+		{name: "herdr app missing on a first install", args: "--ui herdr", setup: noApp, code: 1, err: notFound, unchanged: true, offline: true},
+		{name: "herdr app missing, asked", seed: "both", setup: func(e *testEnv) { noApp(e); e.answer("2\n") }, code: 1, err: notFound, unchanged: true, offline: true},
+		{name: "only the terminal herdr", args: "--ui herdr", setup: func(e *testEnv) { noApp(e); e.stub("herdr", "#!/bin/sh\n") },
+			code: 1, err: notFound, unchanged: true, offline: true},
+		{name: "relative app folder", args: "--ui herdr", vars: map[string]string{"HERDR_APP_HOME": "app"},
+			code: 1, err: []string{"HERDR_APP_HOME", "absolute"}, unchanged: true, offline: true},
+		{name: "relative app folder, other UI", args: "--ui headless", vars: map[string]string{"HERDR_APP_HOME": "app"}},
+		{name: "app folder is enough", args: "--ui herdr", setup: func(e *testEnv) { noApp(e); must(e.t, os.MkdirAll(e.app, 0o755)) },
+			calls: []string{refreshed}, check: is("herdr")},
 
-		{name: "kept plugin, herdr is gone", setup: noHerdr, vars: gone, err: []string{"herdr was not found", "left as it is"},
-			out: []string{"UI: herdr plugin"}, notCalls: changes},
-		{name: "kept plugin, herdr is gone, marked in the menu", setup: func(e *testEnv) { noHerdr(e); e.answer("3\n") }, vars: gone,
-			out: []string{"2) Herdr plugin (installed) (herdr not found)\n", "Choice [2]"}, calls: []string{"herdr uninstall"}},
-		{name: "kept plugin, herdr is too old", setup: func(e *testEnv) { e.seedUI("herdr") }, vars: old, err: []string{"0.7.3 is too old"}, notCalls: changes},
-
-		{name: "plugin install fails", seed: "both", args: "--ui herdr --service", vars: map[string]string{"MOBIUS_TEST_HERDR_DO": "exit 1"},
+		{name: "plugin install fails", seed: "both", args: "--ui herdr --service", vars: fails,
 			code: 1, err: []string{"mobius herdr install", "run this installer again", "window was kept"}, not: []string{"Done."},
-			calls: []string{"service install"}, check: keepsWindow},
-		{name: "plugin install fails without a window", args: "--ui herdr", vars: map[string]string{"MOBIUS_TEST_HERDR_DO": "exit 1"},
+			calls: []string{"service install"}, check: is("desktop")},
+		{name: "plugin install fails without a window", args: "--ui herdr", vars: fails,
 			code: 1, err: []string{"mobius herdr install"}, not: []string{"window was kept"}},
-		{name: "plugin refresh fails", setup: func(e *testEnv) { e.seedUI("desktop+herdr") }, vars: map[string]string{"MOBIUS_TEST_HERDR_DO": "exit 1"},
-			code: 1, err: []string{"mobius herdr install"}, window: true},
-		{name: "plugin removal fails, to desktop", setup: func(e *testEnv) { e.seedUI("herdr") }, args: "--ui desktop",
-			vars: map[string]string{"MOBIUS_TEST_HERDR_DO": "exit 1"}, code: 1, err: []string{"mobius herdr uninstall"}, window: true},
-		{name: "plugin removal fails, to headless", setup: func(e *testEnv) { e.seedUI("herdr") }, args: "--ui headless",
-			vars: map[string]string{"MOBIUS_TEST_HERDR_DO": "exit 1"}, code: 1, err: []string{"mobius herdr uninstall"}},
+		{name: "plugin refresh fails", setup: func(e *testEnv) { e.seedUI("desktop+herdr") }, vars: fails,
+			code: 1, err: []string{"mobius herdr install"}, check: is("desktop+herdr")},
+		{name: "plugin removal fails, to desktop", setup: cannotRemove("herdr"), args: "--ui desktop",
+			code: 1, err: []string{"mobius herdr uninstall"}, not: []string{"Done."}, check: is("desktop+herdr")},
+		{name: "plugin removal fails, to headless", setup: cannotRemove("herdr"), args: "--ui headless",
+			code: 1, err: []string{"mobius herdr uninstall"}, check: is("herdr")},
 		{name: "service fails, the plugin is installed", seed: "both", args: "--ui herdr --service", vars: map[string]string{"MOBIUS_TEST_INSTALL_RC": "1"},
-			code: 1, err: []string{"service is not"}, calls: []string{refreshed}},
+			code: 1, err: []string{"service is not"}, calls: []string{refreshed}, check: is("herdr")},
 		{name: "service and plugin fail", seed: "both", args: "--ui herdr --service",
 			vars: map[string]string{"MOBIUS_TEST_INSTALL_RC": "1", "MOBIUS_TEST_HERDR_DO": "exit 1"},
-			code: 1, err: []string{"service is not", "mobius herdr install"}, check: keepsWindow},
+			code: 1, err: []string{"service is not", "mobius herdr install"}, check: is("desktop")},
 		{name: "window cannot be removed after the plugin works", seed: "mobius", args: "--ui herdr",
 			setup: func(e *testEnv) { writeFile(e.t, filepath.Join(e.dir, "mobius-desktop", "file"), "x", 0o644) },
 			code:  1, err: []string{"mobius-desktop", "by hand"}, check: func(*testEnv, result) {}},
 		// The programs are replaced first, so their failure leaves the plugin alone.
 		{name: "download fails", setup: func(e *testEnv) { e.seedUI("herdr"); e.serve(testVersion) }, args: "--ui desktop",
 			code: 1, unchanged: true},
+	}
+	for name, setup := range map[string]func(*testEnv){"unmarked folder": unmarked, "linked folder": linked, "linked marker": linkedMarker} {
+		var app string
+		same := func(e *testEnv, _ result) {
+			if got := snapshot(e.t, e.app); got != app {
+				e.t.Errorf("changed:\n%s\nbefore:\n%s", got, app)
+			}
+		}
+		cases = append(cases, scenario{name: name + " is not ours", args: "--ui headless",
+			setup: func(e *testEnv) { setup(e); app = snapshot(e.t, e.app) }, not: []string{"herdr app plugin"}, check: same})
+	}
+	runScenarios(t, cases)
+
+	t.Run("default app folder", func(t *testing.T) {
+		t.Parallel()
+		e := newTestEnv(t)
+		e.vars["HERDR_APP_HOME"] = ""
+		e.app = filepath.Join(e.home, ".config", "herdr-app")
+		e.unstub("herdr-app")
+		if r := e.run("--ui", "herdr"); r.code != 1 {
+			t.Fatalf("exit %d without the app", r.code)
+		}
+		// PATH may lack the folder that the app installs itself into.
+		writeFile(t, filepath.Join(e.home, ".local", "bin", "herdr-app"), "#!/bin/sh\n", 0o755)
+		for _, ui := range []string{"herdr", "headless", "herdr"} {
+			if r := e.run("--ui", ui); r.code != 0 || e.installed() != ui {
+				t.Fatalf("exit %d, UI = %s, want %s: %s", r.code, e.installed(), ui, r.err)
+			}
+		}
+		if r := e.run("--uninstall"); r.code != 0 || e.installed() != "headless" {
+			t.Errorf("uninstall: exit %d, UI = %s: %s", r.code, e.installed(), r.err)
+		}
 	})
 }
 
@@ -1022,13 +1080,14 @@ func TestInstallSignals(t *testing.T) {
 		// The programs are final by the plugin step. A UI is left, and the next run finishes.
 		for _, c := range []struct{ from, to, during, left string }{
 			{"desktop", "herdr", "", "desktop"},
-			{"desktop", "herdr", `: >"$linked"; `, "desktop+herdr"},
-			{"herdr", "desktop", "", "desktop+herdr"},
-			{"herdr", "headless", "", "herdr"},
+			{"desktop", "herdr", `mkdir -p "$plugin"; : >"$plugin/.mobius-mod"; `, "desktop+herdr"},
+			// A removal that has begun is finished first.
+			{"herdr", "desktop", "", "desktop"},
+			{"herdr", "headless", "", "headless"},
 		} {
 			runScenarios(t, []scenario{{name: name + " during the plugin step, " + c.from + " to " + c.to + ", leaves " + c.left,
 				args: "--ui " + c.to, vars: map[string]string{"MOBIUS_TEST_HERDR_DO": c.during + kill + "; exit 1"},
-				setup: func(e *testEnv) { e.seedUI(c.from) },
+				setup: func(e *testEnv) { e.seedUI(c.from); at(".mobius-removed")(e) },
 				code:  code, err: []string{"interrupted", "again"}, not: []string{"Done."},
 				check: func(e *testEnv, _ result) {
 					if got := e.installed(); got != c.left {
@@ -1160,6 +1219,12 @@ func TestInstallHTTPSOnlyUnlessOverridden(t *testing.T) {
 func TestInstallUninstall(t *testing.T) {
 	t.Parallel()
 	gone := func(e *testEnv, _ result) { e.wantPrograms("") }
+	noUI := func(e *testEnv, r result) {
+		gone(e, r)
+		if entries, _ := os.ReadDir(filepath.Join(e.app, "mods")); len(entries) != 0 {
+			e.t.Errorf("left in the app: %v", entries)
+		}
+	}
 	runScenarios(t, []scenario{
 		{name: "both programs", seed: "both", args: "--uninstall", calls: []string{"service uninstall"}, out: []string{"~/.mobius"}, check: gone},
 		{name: "without a window", seed: "mobius", args: "--uninstall", calls: []string{"service uninstall"}, check: gone},
@@ -1174,15 +1239,26 @@ func TestInstallUninstall(t *testing.T) {
 			code: 1, err: []string{"service"}, version: oldVersion, window: true},
 
 		{name: "with the plugin", args: "--uninstall", setup: func(e *testEnv) { e.seedUI("desktop+herdr") },
-			calls: []string{"service uninstall", "herdr uninstall, " + oldVersion + ", window"}, check: gone},
-		{name: "without the plugin", seed: "mobius", args: "--uninstall", notCalls: []string{"herdr uninstall"}, check: gone},
-		{name: "older mobius without the herdr command", seed: "mobius", args: "--uninstall", vars: map[string]string{"MOBIUS_TEST_NO_HERDR": "1"},
-			setup: func(e *testEnv) { e.pluginDir() }, check: gone},
-		{name: "plugin files without herdr", seed: "mobius", args: "--uninstall", vars: map[string]string{"MOBIUS_TEST_HERDR_STATUS": "4"},
-			setup: func(e *testEnv) { e.pluginDir(); e.unstub("herdr") }, calls: []string{"herdr uninstall"}, check: gone},
-		{name: "plugin cannot be removed", args: "--uninstall", setup: func(e *testEnv) { e.seedUI("desktop+herdr") },
-			vars: map[string]string{"MOBIUS_TEST_HERDR_DO": "exit 1"}, code: 1, err: []string{"herdr plugin", "left in place"},
-			version: oldVersion, window: true},
+			calls: []string{"service uninstall"}, notCalls: []string{"herdr"}, out: []string{"Removed the herdr app plugin."}, check: noUI},
+		{name: "without the plugin", seed: "mobius", args: "--uninstall", not: []string{"herdr"}, check: gone},
+		{name: "plugin without mobius", args: "--uninstall", setup: func(e *testEnv) { e.seedUI("herdr"); must(e.t, os.RemoveAll(e.dir)) },
+			out: []string{"Removed the herdr app plugin."}, not: []string{"Nothing to remove", "mobius-desktop"}, check: noUI},
+		{name: "plugin with a broken mobius", args: "--uninstall", setup: func(e *testEnv) {
+			e.seedUI("herdr")
+			writeFile(e.t, filepath.Join(e.dir, "mobius"), "junk", 0o644)
+		}, code: 1, err: []string{"background service", "left in place"}, check: func(e *testEnv, _ result) {
+			if e.installed() != "headless" { // the service stops the removal, but not that of the plugin
+				e.t.Error("the plugin was kept")
+			}
+		}},
+		{name: "older mobius without the herdr command", args: "--uninstall", vars: map[string]string{"MOBIUS_TEST_NO_HERDR": "1"},
+			setup: func(e *testEnv) { e.seedUI("herdr") }, check: noUI},
+		{name: "folder that is not ours", args: "--uninstall", out: []string{"Nothing to remove"}, unchanged: true,
+			setup: func(e *testEnv) { writeFile(e.t, filepath.Join(e.app, "mods", "mobius", "main.js"), "theirs", 0o600) }},
+		{name: "plugin cannot be removed", args: "--uninstall", setup: func(e *testEnv) {
+			e.seedUI("desktop+herdr")
+			e.stub("mv", mvStub(`case "$last" in */.mobius-removed) exit 1 ;; esac`))
+		}, code: 1, err: []string{"herdr app plugin", "left in place"}, unchanged: true},
 	})
 }
 

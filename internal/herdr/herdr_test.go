@@ -5,323 +5,316 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
-
-	"github.com/pelletier/go-toml/v2"
+	"time"
 )
 
-// fakeHerdr keeps one linked plugin, like herdr's own list.
-type fakeHerdr struct {
-	version  string
-	root     string
-	disabled bool
-	warnings []string
-	program  string
-	fail     map[string]string // command prefix to standard error
-	calls    []string
+type fakeApp struct {
+	calls  []string
+	stderr string
+	err    error
 }
 
-func (f *fakeHerdr) Run(ctx context.Context, name string, args ...string) (string, string, error) {
-	call := strings.Join(args, " ")
-	f.calls = append(f.calls, call)
+func (f *fakeApp) Run(ctx context.Context, name string, args ...string) (string, string, error) {
+	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
 	if _, ok := ctx.Deadline(); !ok {
 		return "", "", errors.New("no timeout")
 	}
-	for prefix, stderr := range f.fail {
-		if strings.HasPrefix(call, prefix) {
-			return "", stderr, errors.New("exit status 1")
-		}
-	}
-	switch {
-	case call == "--version":
-		return "herdr " + f.version + "\n", "", nil
-	case strings.HasPrefix(call, "plugin link "):
-		f.root, f.disabled, f.warnings = args[2], false, nil
-	case call == "plugin uninstall mobius":
-		f.root = ""
-	case call == "plugin list --json":
-		plugins := []any{map[string]any{"plugin_id": "other", "plugin_root": "/other", "enabled": true}}
-		if f.root != "" {
-			plugins = append(plugins, map[string]any{"plugin_id": "mobius", "plugin_root": f.root, "enabled": !f.disabled, "warnings": f.warnings,
-				"actions": []any{map[string]any{"command": []string{f.program, "herdr", "open"}}}})
-		}
-		out, _ := json.Marshal(map[string]any{"result": map[string]any{"plugins": plugins}})
-		return string(out), "", nil
-	}
-	return "", "", nil
+	return "", f.stderr, f.err
 }
 
-func setup(t *testing.T) (*Manager, *fakeHerdr, *bytes.Buffer) {
+func must(t *testing.T, err error) {
 	t.Helper()
-	home := t.TempDir()
-	exe := filepath.Join(home, `my "bin"`, "mobius")
-	if err := os.Mkdir(filepath.Dir(exe), 0o755); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	f := &fakeHerdr{version: "0.9.5", program: exe, fail: map[string]string{}}
-	out := &bytes.Buffer{}
-	return &Manager{Home: home, Herdr: "/usr/bin/herdr", Exe: exe, Version: "v1.2.3", Runner: f, Out: out}, f, out
 }
 
-func exists(path string) bool { _, err := os.Lstat(path); return err == nil }
+func write(t *testing.T, path, text string, mode os.FileMode) {
+	t.Helper()
+	must(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	must(t, os.WriteFile(path, []byte(text), mode))
+}
+
+// setup returns a manager for an app folder that exists, with a mobius in a
+// folder whose name needs escaping.
+func setup(t *testing.T) (*Manager, *fakeApp, *bytes.Buffer) {
+	t.Helper()
+	root := t.TempDir()
+	exe := filepath.Join(root, "my \"bin\" \\ ${x}`</script>\u2028\n'", "mobius")
+	write(t, exe, "#!/bin/sh\n", 0o755)
+	write(t, filepath.Join(root, "app", "keys.json"), "{}", 0o600)
+	f, out := &fakeApp{}, &bytes.Buffer{}
+	return &Manager{AppDir: filepath.Join(root, "app"), HerdrApp: "/usr/bin/herdr-app", Exe: exe, Version: "v1.2.3", Runner: f, Out: out}, f, out
+}
+
+// snapshot describes everything below root, with the time and inode of each
+// file, so that a file written again with the same content shows.
+func snapshot(t *testing.T, root string) string {
+	t.Helper()
+	var b strings.Builder
+	must(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		b.WriteString(strings.TrimPrefix(path, root) + " " + info.Mode().String())
+		if !d.IsDir() {
+			b.WriteString(" " + info.ModTime().String())
+		}
+		b.WriteString("\n")
+		return nil
+	}))
+	return b.String()
+}
 
 func wantState(t *testing.T, m *Manager, want State) {
 	t.Helper()
-	if got, err := m.Status(context.Background()); err != nil || got != want {
+	if got, err := m.Status(); err != nil || got != want {
 		t.Fatalf("status %v, %v; want %v", got, err, want)
 	}
 }
 
-func wantError(t *testing.T, err error, parts ...string) {
+func wantBroken(t *testing.T, m *Manager, text string) {
 	t.Helper()
-	if err == nil {
-		t.Fatalf("no error; want %q", parts)
-	}
-	for _, p := range parts {
-		if !strings.Contains(err.Error(), p) {
-			t.Errorf("error %q lacks %q", err, p)
-		}
-	}
-	if strings.ContainsAny(err.Error(), "\x1b\n") {
-		t.Errorf("error %q is not clean", err)
+	if got, err := m.Status(); got != StateUnknown || err == nil || !strings.Contains(err.Error(), text) || !strings.Contains(err.Error(), "mobius herdr install") {
+		t.Fatalf("status %v, %v; want an error with %q", got, err, text)
 	}
 }
 
-func TestInstallStatusUninstall(t *testing.T) {
-	m, f, out := setup(t)
+func TestInstallAndUninstall(t *testing.T) {
+	m, app, out := setup(t)
 	ctx := context.Background()
+	before := snapshot(t, m.AppDir)
 	wantState(t, m, StateNotInstalled)
-	for range 2 {
-		if err := m.Install(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, want := range []string{"[[keys.command]]", `key = "prefix+m"`, `type = "plugin_action"`, `command = "mobius.open"`, "herdr server reload-config"} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("output lacks %q", want)
-		}
-	}
+	must(t, m.Install(ctx))
 	wantState(t, m, StateInstalled)
-	if info, _ := os.Stat(m.Dir()); info.Mode().Perm() != 0o700 {
-		t.Errorf("folder mode %v", info.Mode())
+	if want := "/usr/bin/herdr-app check " + m.Dir(); len(app.calls) != 1 || app.calls[0] != want {
+		t.Errorf("ran %q, want %q", app.calls, want)
 	}
-	if files, _ := os.ReadDir(m.Dir()); len(files) != 1 {
-		t.Errorf("left files behind: %v", files)
-	}
-	if exists(filepath.Join(m.Home, ".config")) {
-		t.Error("touched herdr's configuration")
-	}
-	for range 2 {
-		if err := m.Uninstall(ctx); err != nil {
-			t.Fatal(err)
+	for _, text := range []string{"ctrl-shift-p", `"mobius"`, `"ctrl-shift-m": "mod.open:mobius"`, "keys.json"} {
+		if !strings.Contains(out.String(), text) {
+			t.Errorf("no %q in %q", text, out)
 		}
 	}
-	if exists(m.Dir()) || f.root != "" || !strings.Contains(out.String(), "nothing to remove") {
-		t.Errorf("folder left: %v, linked: %q, output %q", exists(m.Dir()), f.root, out)
+
+	first := snapshot(t, m.AppDir)
+	time.Sleep(10 * time.Millisecond)
+	must(t, m.Install(ctx))
+	if got := snapshot(t, m.AppDir); got != first {
+		t.Errorf("a repeated install wrote something:\n%s\nbefore:\n%s", got, first)
 	}
+
+	// The app adds its own files.
+	write(t, filepath.Join(m.Dir(), "gpui-kit.d.ts"), "x", 0o600)
+	must(t, m.Uninstall())
 	wantState(t, m, StateNotInstalled)
+	must(t, os.Remove(filepath.Join(m.AppDir, "mods"))) // empty
+	if got := snapshot(t, m.AppDir); got != before {
+		t.Errorf("uninstall left:\n%s\nbefore:\n%s", got, before)
+	}
+	out.Reset()
+	must(t, m.Uninstall())
+	if !strings.Contains(out.String(), "nothing to remove") {
+		t.Errorf("got %q", out)
+	}
 }
 
-func TestManifest(t *testing.T) {
+func TestInstallRepairsAndRemovesOldFiles(t *testing.T) {
 	m, _, _ := setup(t)
-	if err := m.Install(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(m.Dir(), "herdr-plugin.toml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got manifest
-	if err := toml.Unmarshal(data, &got); err != nil {
-		t.Fatalf("%v in\n%s", err, data)
-	}
-	if got.ID != "mobius" || got.Version != "1.2.3" || got.MinHerdrVersion != "0.7.4" || !slices.Equal(got.Platforms, []string{"linux", "macos"}) {
-		t.Errorf("manifest %+v", got)
-	}
-	if len(got.Actions) != 2 || got.Actions[0].ID != "open" || !slices.Equal(got.Actions[0].Command, []string{m.Exe, "herdr", "open"}) ||
-		got.Actions[1].ID != "open-tab" || !slices.Equal(got.Actions[1].Command, []string{m.Exe, "herdr", "open", "--tab"}) {
-		t.Errorf("actions %+v", got.Actions)
-	}
-	if len(got.Panes) != 1 {
-		t.Fatalf("panes %+v", got.Panes)
-	}
-	if p := got.Panes[0]; p.ID != "board" || p.Placement != "popup" || p.Width != "90%" || p.Height != "90%" || !slices.Equal(p.Command, []string{m.Exe, "board"}) {
-		t.Errorf("pane %+v", p)
-	}
-	for version, want := range map[string]string{"dev": "0.0.0", "": "0.0.0", "v2.0.0-rc.1": "2.0.0-rc.1", "1.0.0": "1.0.0"} {
-		if got := pluginVersion(version); got != want {
-			t.Errorf("version %q became %q", version, got)
-		}
-	}
-}
-
-func TestInstallFailures(t *testing.T) {
 	ctx := context.Background()
-	m, f, _ := setup(t)
-	m.Herdr = ""
-	wantError(t, m.Install(ctx), "herdr was not found", "https://herdr.dev")
-	m.Herdr = "/usr/bin/herdr"
-	f.version = "0.7.3"
-	wantError(t, m.Install(ctx), "0.7.3", "too old", "0.7.4")
-	if exists(m.Dir()) {
-		t.Error("wrote the plugin for an unusable herdr")
-	}
-	f.version = "0.10.0"
-	f.fail["plugin link"] = "Error: \x1b[31mbad\nthing " + strings.Repeat("x", 5000)
-	err := m.Install(ctx)
-	wantError(t, err, "Error: bad thing", "again")
-	if len(err.Error()) > 1000 {
-		t.Errorf("message of %d bytes", len(err.Error()))
-	}
-	delete(f.fail, "plugin link")
-	if err := m.Install(ctx); err != nil {
-		t.Errorf("a repeat must work: %v", err)
-	}
-	m.Exe = "mobius"
-	wantError(t, m.Install(ctx), "absolute")
-}
+	must(t, m.Install(ctx))
+	at := func(name string) string { return filepath.Join(m.Dir(), name) }
 
-func TestStatusProblems(t *testing.T) {
-	m, f, _ := setup(t)
-	ctx := context.Background()
-	if err := m.Install(ctx); err != nil {
-		t.Fatal(err)
-	}
-	problem := func(parts ...string) {
-		t.Helper()
-		_, err := m.Status(ctx)
-		wantError(t, err, parts...)
-	}
-	f.disabled = true
-	problem("disabled")
-	f.disabled = false
-	f.warnings = []string{"manifest unavailable:\n\x1b[31mgone"}
-	problem("manifest unavailable: gone")
-	f.warnings = nil
-	f.program = "/gone/mobius"
-	problem("/gone/mobius", "no longer exists")
-	f.fail["plugin list"] = `{"error":{"code":"x","message":"server is \u001b[31mbusy"}}`
-	problem("server is busy")
-	m.Herdr = ""
-	wantState(t, m, StateNotInstalled)
-}
-
-func TestUnexpectedList(t *testing.T) {
-	m, _, _ := setup(t)
-	for _, answer := range []string{"", "text", "{}"} {
-		m.Runner = runnerFunc(func() (string, string, error) { return answer, "", nil })
-		if _, err := m.Status(context.Background()); err == nil {
-			t.Errorf("answer %q is not an error", answer)
-		}
-	}
-}
-
-type runnerFunc func() (string, string, error)
-
-func (f runnerFunc) Run(context.Context, string, ...string) (string, string, error) { return f() }
-
-func TestUninstallKeepsFilesOnFailure(t *testing.T) {
-	for _, step := range []string{"plugin list", "plugin uninstall"} {
-		m, f, _ := setup(t)
-		ctx := context.Background()
-		if err := m.Install(ctx); err != nil {
-			t.Fatal(err)
-		}
-		f.fail[step] = "broken"
-		wantError(t, m.Uninstall(ctx), "broken")
-		if !exists(m.Dir()) {
-			t.Errorf("%s failed, but the folder is gone", step)
-		}
-		delete(f.fail, step)
-		if err := m.Uninstall(ctx); err != nil || exists(m.Dir()) {
-			t.Errorf("repeat after %s: %v", step, err)
-		}
-	}
-}
-
-func TestUninstallWithoutHerdr(t *testing.T) {
-	m, _, out := setup(t)
-	if err := m.Install(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	m.Herdr = ""
-	if err := m.Uninstall(context.Background()); err != nil || exists(m.Dir()) || !strings.Contains(out.String(), "herdr was not found") {
-		t.Errorf("%v, folder left %v, output %q", err, exists(m.Dir()), out)
-	}
-}
-
-func TestPluginFromAnotherFolderStays(t *testing.T) {
-	m, f, out := setup(t)
-	f.root = t.TempDir()
-	wantState(t, m, StateNotInstalled)
-	if err := m.Uninstall(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if f.root == "" || !strings.Contains(out.String(), "left alone") {
-		t.Errorf("removed a foreign plugin; output %q", out)
-	}
-}
-
-func TestSymbolicLinksAreResolved(t *testing.T) {
-	m, f, _ := setup(t)
-	real := m.Home
-	m.Home = filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(real, m.Home); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Install(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	f.root = filepath.Join(real, ".mobius", "herdr-plugin")
+	write(t, at("main.js"), "old", 0o644)
+	wantBroken(t, m, "main.js")
+	must(t, m.Install(ctx))
 	wantState(t, m, StateInstalled)
-	// herdr still lists a plugin whose folder was deleted by hand.
-	os.RemoveAll(m.Dir())
-	if err := m.Uninstall(context.Background()); err != nil || f.root != "" {
-		t.Errorf("%v, still linked: %q", err, f.root)
+	must(t, os.Remove(at("model.js")))
+	wantBroken(t, m, "model.js")
+	must(t, os.Remove(at(configName)))
+	must(t, m.Install(ctx))
+	write(t, at(configName), "export const MOBIUS = nonsense;\n", 0o644)
+	wantBroken(t, m, configName)
+	must(t, m.Install(ctx))
+
+	// A link in our folder is replaced, never written through.
+	target := filepath.Join(m.AppDir, "target")
+	write(t, target, "theirs", 0o600)
+	must(t, os.Remove(at("mod.json")))
+	must(t, os.Symlink(target, at("mod.json")))
+	must(t, m.Install(ctx))
+	wantState(t, m, StateInstalled)
+
+	// An older version had a file that this one lacks. Other names in the
+	// marker, and files that are not in it, are not ours to remove.
+	write(t, at(markerName), "v0.9.0\nmain.js\ngone.js\n../../target\n..\n", 0o644)
+	write(t, at("gone.js"), "x", 0o644)
+	write(t, at("notes.txt"), "x", 0o644)
+	must(t, m.Install(ctx))
+	if _, err := os.Stat(at("gone.js")); err == nil {
+		t.Error("gone.js is still there")
 	}
+	for _, path := range []string{target, at("notes.txt")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Error(err)
+		}
+	}
+	if data, _ := os.ReadFile(target); string(data) != "theirs" {
+		t.Errorf("wrote through a link: %q", data)
+	}
+	if data, _ := os.ReadFile(at(markerName)); !strings.HasPrefix(string(data), "v1.2.3\n") || strings.Contains(string(data), "gone.js") {
+		t.Errorf("marker %q", data)
+	}
+
+	must(t, os.Chmod(m.Exe, 0o644))
+	wantBroken(t, m, "cannot run")
+	must(t, os.Remove(m.Exe))
+	wantBroken(t, m, "no longer exists")
 }
 
-func TestOpen(t *testing.T) {
-	m, f, _ := setup(t)
-	ctx := context.Background()
-	if err := errors.Join(m.Open(ctx, false), m.Open(ctx, true)); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"plugin pane open --plugin mobius --entrypoint board", "plugin pane open --plugin mobius --entrypoint board --placement tab --focus"}
-	if !slices.Equal(f.calls, want) {
-		t.Errorf("calls %q", f.calls)
-	}
-	f.fail["plugin pane"] = `{"id":"cli:plugin","error":{"code":"server_not_running","message":"no herdr server is running"}}`
-	wantError(t, m.Open(ctx, false), "no herdr server is running")
-	m.Herdr = ""
-	wantError(t, m.Open(ctx, false), "herdr was not found")
-}
-
-func TestFind(t *testing.T) {
-	look := func(known ...string) func(string) (string, error) {
-		return func(name string) (string, error) {
-			if slices.Contains(known, name) {
-				return "/found/" + filepath.Base(name), nil
+func TestForeignFolderIsLeftAlone(t *testing.T) {
+	for name, create := range map[string]func(t *testing.T, m *Manager){
+		"folder":       func(t *testing.T, m *Manager) { write(t, filepath.Join(m.Dir(), "main.js"), "theirs", 0o644) },
+		"empty folder": func(t *testing.T, m *Manager) { must(t, os.MkdirAll(m.Dir(), 0o755)) },
+		"file":         func(t *testing.T, m *Manager) { write(t, m.Dir(), "theirs", 0o644) },
+		"link to a marked folder": func(t *testing.T, m *Manager) {
+			real := filepath.Join(m.AppDir, "real")
+			write(t, filepath.Join(real, markerName), "v1\n", 0o644)
+			must(t, os.MkdirAll(filepath.Dir(m.Dir()), 0o755))
+			must(t, os.Symlink(real, m.Dir()))
+		},
+		"marker is a link": func(t *testing.T, m *Manager) {
+			must(t, os.MkdirAll(m.Dir(), 0o755))
+			must(t, os.Symlink(filepath.Join(m.AppDir, "keys.json"), filepath.Join(m.Dir(), markerName)))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, app, out := setup(t)
+			create(t, m)
+			before := snapshot(t, m.AppDir)
+			if err := m.Install(context.Background()); err == nil || !strings.Contains(err.Error(), m.Dir()) {
+				t.Errorf("install: %v", err)
 			}
-			return "", errors.New("missing")
+			wantState(t, m, StateNotInstalled)
+			if !m.Foreign() {
+				t.Error("not reported as foreign")
+			}
+			must(t, m.Uninstall())
+			if !strings.Contains(out.String(), "left alone") {
+				t.Errorf("uninstall said %q", out)
+			}
+			if got := snapshot(t, m.AppDir); got != before || len(app.calls) != 0 {
+				t.Errorf("changed:\n%s\nbefore:\n%s\ncalls %q", got, before, app.calls)
+			}
+		})
+	}
+}
+
+func TestInstallNeedsTheApp(t *testing.T) {
+	m, app, _ := setup(t)
+	ctx := context.Background()
+	exe := m.Exe
+	for _, bad := range []string{"mobius", "/x/\xff/mobius"} {
+		m.Exe = bad
+		if err := m.Install(ctx); err == nil || !strings.Contains(err.Error(), "path") {
+			t.Errorf("%q: %v", bad, err)
 		}
 	}
-	env := func(string) string { return "/opt/herdr-1" }
-	none := func(string) string { return "" }
-	if got := Find(env, look("/opt/herdr-1", "herdr")); got != "/found/herdr-1" {
-		t.Errorf("HERDR_BIN_PATH: %q", got)
+	m.Exe = exe
+
+	m.HerdrApp = "" // the folder is enough, but nothing can check the mod
+	must(t, m.Install(ctx))
+	if len(app.calls) != 0 {
+		t.Errorf("ran %q", app.calls)
 	}
-	if got := Find(env, look("herdr")); got != "/found/herdr" {
-		t.Errorf("stale HERDR_BIN_PATH: %q", got)
+	m.AppDir = filepath.Join(m.AppDir, "missing")
+	if err := m.Install(ctx); err == nil || !strings.Contains(err.Error(), "https://herdr.dev/app") {
+		t.Errorf("got %v", err)
 	}
-	if got := Find(none, look()); got != "" {
-		t.Errorf("missing: %q", got)
+	if _, err := os.Stat(m.AppDir); err == nil {
+		t.Error("made a folder for a missing app")
+	}
+	m.HerdrApp = "/usr/bin/herdr-app" // installed but never started
+	must(t, m.Install(ctx))
+	wantState(t, m, StateInstalled)
+}
+
+func TestFailedCheckKeepsTheFiles(t *testing.T) {
+	m, app, _ := setup(t)
+	app.err, app.stderr = errors.New("exit status 1"), "\x1b[31munknown\nmethod "+strings.Repeat("x", 2000)
+	err := m.Install(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "check failed: unknown method xxx") || strings.Contains(err.Error(), "\x1b") || len(err.Error()) > 900 {
+		t.Errorf("got %v", err)
+	}
+	wantState(t, m, StateInstalled)
+}
+
+func TestAppDirAndFind(t *testing.T) {
+	env := ""
+	getenv := func(name string) string {
+		if name != "HERDR_APP_HOME" {
+			t.Errorf("read %s", name)
+		}
+		return env
+	}
+	for value, want := range map[string]string{"": "/home/u/.config/herdr-app", "/x/": "/x"} {
+		if env = value; true {
+			if got, err := AppDir(getenv, "/home/u"); err != nil || got != want {
+				t.Errorf("%q: got %q, %v", value, got, err)
+			}
+		}
+	}
+	env = "relative"
+	if _, err := AppDir(getenv, "/home/u"); err == nil || !strings.Contains(err.Error(), "HERDR_APP_HOME") {
+		t.Errorf("got %v", err)
+	}
+	have := map[string]bool{"/home/u/.local/bin/herdr-app": true}
+	look := func(name string) (string, error) {
+		if have[name] {
+			return "/found/" + name, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	if got := Find("/home/u", look); got != "/found//home/u/.local/bin/herdr-app" {
+		t.Errorf("got %q", got)
+	}
+	have["herdr-app"] = true
+	if got := Find("/home/u", look); got != "/found/herdr-app" {
+		t.Errorf("got %q", got)
+	}
+	have = nil
+	if got := Find("/home/u", look); got != "" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestMainIsWrittenLast(t *testing.T) {
+	files := embedded()
+	if last := files[len(files)-1].name; last != "main.js" || len(files) < 3 {
+		t.Errorf("last of %d files is %s", len(files), last)
+	}
+	var mod struct {
+		Place   string
+		Palette []struct {
+			Title, Command, Words string
+			Args                  map[string]string
+		}
+	}
+	for _, f := range files {
+		if f.name == "mod.json" {
+			must(t, json.Unmarshal(f.data, &mod))
+		}
+	}
+	if len(mod.Palette) != 1 || mod.Place != "none" || mod.Palette[0].Title != "mobius board" || mod.Palette[0].Command != "mod.open" || mod.Palette[0].Args["name"] != "mobius" {
+		t.Errorf("mod.json: %+v", mod)
 	}
 }

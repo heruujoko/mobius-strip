@@ -274,3 +274,73 @@ func TestSourceURL(t *testing.T) {
 		}
 	}
 }
+
+func TestBoardJSON(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"error":"a\u001b[2Jb","columns":[{"id":"outer"}],"ingesters":[{"name":"x/\u202ey","enabled":true,"state":"waiting"}]}`))
+	})
+	b, err := c.Board(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Error     string
+		Columns   []struct{ ID string }
+		Ingesters []struct {
+			Name, State string
+			Enabled     bool
+			RunName     string `json:"run_name"`
+		}
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Error != "ab" || len(got.Columns) != 1 || got.Columns[0].ID != "outer" || len(got.Ingesters) != 1 {
+		t.Fatalf("got %s", data)
+	}
+	if in := got.Ingesters[0]; in.Name != "x/y" || in.RunName != "x/\u202ey" || in.State != "waiting" || !in.Enabled {
+		t.Errorf("got %+v", in)
+	}
+}
+
+func TestRunEnabled(t *testing.T) {
+	var runs []string
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			runs = append(runs, r.URL.Path)
+		}
+		w.Write([]byte(`{"ingesters":[{"name":"on\u202e","enabled":true},{"name":"off"}]}`))
+	})
+	for name, want := range map[string]string{"off": "disabled", "on": "no ingester", "../x": "no ingester"} {
+		if err := c.RunEnabled(context.Background(), name); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: got %v, want %q", name, err, want)
+		}
+	}
+	if len(runs) != 0 {
+		t.Fatalf("sent %q", runs)
+	}
+	if err := c.RunEnabled(context.Background(), "on\u202e"); err != nil || len(runs) != 1 || runs[0] != "/v1/outer/ingesters/on\u202e/run" {
+		t.Errorf("sent %q, %v", runs, err)
+	}
+}
+
+func TestErrorKind(t *testing.T) {
+	status := http.StatusUnauthorized
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) })
+	_, err := c.Board(context.Background())
+	if ErrorKind(err) != "auth" {
+		t.Errorf("401 is %q", ErrorKind(err))
+	}
+	status = http.StatusInternalServerError
+	if _, err = c.Board(context.Background()); ErrorKind(err) != "other" {
+		t.Errorf("500 is %q", ErrorKind(err))
+	}
+	c.base.Host = "127.0.0.1:1"
+	if _, err = c.Board(context.Background()); ErrorKind(err) != "unreachable" {
+		t.Errorf("a closed port is %q", ErrorKind(err))
+	}
+}

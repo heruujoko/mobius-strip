@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "mobius board",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 0.9, "height": 0.88 },
+  "palette": [
+    {
+      "title": "mobius board",
+      "command": "mod.open",
+      "args": { "name": "mobius" },
+      "words": "mobius strip outer loop loops ingesters issues grades kanban dashboard settings"
+    }
+  ]
+}

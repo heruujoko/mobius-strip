@@ -109,7 +109,7 @@ Commands:
   outer    Start the outer loop daemon and dashboard
   service  Install, remove or check the background service that runs "mobius outer"
   board    Show the outer loop board in the terminal
-  herdr    Install, remove, check or open the board as a herdr plugin
+  herdr    Install, remove or check the board in the herdr app
   hook     Execute the fast PreToolUse / PostToolUse hook shim for Claude Code or agy
   mcp      Run the stdio JSON-RPC 2.0 MCP server bridging agents to mobiusd
   ingester List, create, or test an ingester

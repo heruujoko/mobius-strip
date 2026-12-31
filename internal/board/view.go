@@ -249,7 +249,7 @@ func (m *Model) statuses(limit int) []string {
 				failed = last.Error
 			}
 		}
-		if !in.Enabled {
+		if !in.Enabled && state != "Disabled" {
 			state += " (disabled)"
 		}
 		out = append(out, bold.Render(in.Name)+"  "+style.Render(state)+"  Next run: "+m.relative(in.NextRun)+"  Last: "+result)

@@ -1,0 +1,52 @@
+// The fields of the view for every state worth drawing.
+import { Problem } from "./model.js";
+
+const now = Date.now(), at = min => new Date(now + min * 60000).toISOString();
+const long = "Averylongwordwithoutanyspaces".repeat(8) + " and then **some** <b>markup</b> ";
+
+export const board = () => ({
+  auto_signal_inner: false, error: "",
+  columns: [{ id: "outer", title: "Outer", cards: [
+    { id: "a", grade: "P0", grade_reason: "Data loss", title: "Cards vanish", body: "Line one\n\n  indented\nline", source_ref: "acme/app#12", url: "https://example.com/12", updated_at: at(-7) },
+    { id: "b", grade: "P1", grade_reason: long, title: long, body: long.repeat(20), source_ref: long, url: "javascript:alert(1)", updated_at: at(-4000) },
+    { id: "c", grade: "", grade_reason: "", title: "", body: "", source_ref: "", url: "", updated_at: "0001-01-01T00:00:00Z" },
+    ...Array.from({ length: 40 }, (_, i) => ({ id: `m${i}`, grade: `P${i % 4}`, title: `Card ${i}`, source_ref: `acme/app#${i}`, updated_at: at(-i) })),
+  ] }],
+  ingesters: [
+    { name: "github-issues", run_name: "github-issues", enabled: true, state: "waiting", next_run: at(5), error: "", last_run: { status: "ok", found: 3, cost_usd: 0.0123, finished_at: at(-10), error: "" } },
+    { name: "busy", run_name: "busy\u202e", enabled: true, state: "grading", next_run: null, last_run: null, error: "" },
+    { name: "off", run_name: "off", enabled: false, state: "disabled", next_run: null, last_run: null, error: "" },
+    { name: "bad", run_name: "bad", enabled: true, state: "failed", next_run: at(1), last_run: { status: "failed", found: 0, cost_usd: 0, error: long }, error: "" },
+  ],
+});
+export const settings = () => ({
+  config_dir: "/home/u/.mobius",
+  general: { auto_signal_inner: false, run_timeout: "10m", max_runs_per_hour: 4, grading_model: "sonnet", http_addr: "127.0.0.1:7745", db_path: "/home/u/.mobius/outer.db", api_token_set: true },
+  ingesters: [{ name: "github-issues", enabled: true, schedule: "every 10m", model: "haiku", allowed_commands: ["gh issue list", "gh issue view"], settings: { repos: ["a/b"] }, settings_source: "override", skill: "# Skill\n\nDo it.", skill_source: "default", error: "bad" }],
+  grading: { text: "Grade it.\n" + long, source: "default" },
+});
+
+const data = () => ({ board: board(), settings: settings(), raw: "" });
+const problem = kind => ({ problem: new Problem(kind, "details") });
+const wide = { size: { width: 1400, height: 900 } }, narrow = { size: { width: 360, height: 600 } };
+
+export const states = {
+  loading: () => ({}),
+  board: () => ({ ...wide, data: data() }),
+  details: () => ({ ...wide, data: data(), selected: "a" }),
+  narrow: () => ({ ...narrow, data: data() }),
+  narrowDetails: () => ({ ...narrow, data: data(), selected: "b" }),
+  short: () => ({ size: { width: 700, height: 240 }, data: data(), selected: "c" }),
+  zoomed: () => ({ size: { width: 0, height: 0 }, data: data() }),
+  settings: () => ({ ...wide, data: data(), page: "settings" }),
+  narrowSettings: () => ({ ...narrow, data: data(), page: "settings", ...problem("unreachable") }),
+  offline: () => ({ data: data(), ...problem("unreachable") }),
+  unreachable: () => problem("unreachable"),
+  auth: () => problem("auth"),
+  config: () => problem("config"),
+  missing: () => problem("missing"),
+  output: () => problem("output"),
+  empty: () => ({ data: { board: { ...board(), columns: null, auto_signal_inner: true }, settings: settings() } }),
+  nothingEnabled: () => ({ data: { board: { columns: [], ingesters: null }, settings: null }, page: "settings" }),
+  odd: () => ({ data: { board: { columns: [{ id: "outer", cards: [{ id: "x", grade: "constructor" }] }], ingesters: [{ name: "x", run_name: "x" }] }, settings: {} } }),
+};

@@ -1,0 +1,350 @@
+// The outer loop board of mobius. Installed by "mobius herdr install", which
+// replaces every file here; edit a copy (mod.clone) instead.
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, Button, Scrollbar } from "gpui-base";
+import { checking, closeOverlay, exec, nextCommand, props, settings, theme, window } from "herdr";
+import { MOBIUS } from "./config.js";
+import { INNER, OUTER, Problem, explain, grade, gradeCounts, isWebAddress, notice, outerCards, parse, relative, settingsPage, status, updated } from "./model.js";
+
+const POLL = 4000;
+const GAP = 8, PAD = 12, DETAILS = 340;
+
+// Runs mobius, which knows the daemon's address and token and cleans all text.
+async function mobius(...args) {
+  let result;
+  try {
+    result = await exec(MOBIUS, ["board", "--json", ...args]);
+  } catch (error) {
+    throw new Problem("missing", String(error?.message ?? error).slice(0, 200));
+  }
+  return { ...parse(result.stdout), raw: result.stdout };
+}
+
+const asProblem = error => error instanceof Problem ? error : new Problem("other", String(error));
+
+// Theme colors are #rrggbb or #rrggbbaa.
+const tint = (color, alpha) => color.slice(0, 7) + alpha;
+
+const dot = color => div().flex_none().size(7).rounded(4).bg(color);
+
+// The scroll area and its bar are siblings: a bar inside would scroll away.
+const scrolling = (id, content) => div().flex_1().min_h(0).relative()
+  .child(div().id(id).absolute().inset_0().overflow_y_scroll().child(content))
+  .child(Scrollbar.vertical(id).absolute().inset_0());
+
+export default class Mobius extends View {
+  init(_props, cx) {
+    this.handle = cx.focus_handle();
+    this.size = { width: 1000, height: 700 }; // until the first layout
+    this.page = "loops";
+    this.data = {}; // the last good answer: { board, settings, raw }
+    this.problem = null;
+    this.message = null; // about the last "Run now"
+    this.starting = new Set();
+    this.selected = null;
+    if (props()?.overlay) this.handle.focus();
+    if (checking()) return;
+    cx.spawn(async () => {
+      for (;;) if (await nextCommand() === "focus") this.handle.focus();
+    });
+    cx.timer.every(POLL, cx => this.tick(cx));
+    this.load(cx);
+  }
+
+  tick(cx) {
+    if (window()?.visible === false) {
+      this.hidden = true; // render() loads again once the window is back
+      return;
+    }
+    this.hidden = false;
+    if (this.times() !== this.shownTimes) cx.notify();
+    this.load(cx);
+  }
+
+  // Every relative time on the screen, to redraw only when one changes.
+  times() {
+    const now = Date.now();
+    const { board } = this.data;
+    return [
+      ...(board?.ingesters ?? []).flatMap(i => [relative(i.next_run, now), relative(i.last_run?.finished_at, now)]),
+      ...outerCards(board).map(card => updated(card, now)),
+    ].join("|");
+  }
+
+  load(cx) {
+    if (this.loading) return;
+    this.loading = true;
+    cx.spawn(async cx => {
+      const before = this.problem && explain(this.problem, MOBIUS);
+      let data = this.data;
+      try {
+        data = await mobius();
+        this.problem = null;
+      } catch (error) {
+        this.problem = asProblem(error);
+      } finally {
+        this.loading = false;
+      }
+      const after = this.problem && explain(this.problem, MOBIUS);
+      if (data.raw === this.data.raw && after === before) return;
+      this.data = data;
+      if (!this.card()) this.selected = null;
+      cx.notify();
+    });
+  }
+
+  run(ingester, cx) {
+    const { name, run_name: id } = ingester;
+    if (this.starting.has(id)) return;
+    this.starting.add(id);
+    this.message = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      let message, duration;
+      try {
+        await mobius("--run", id);
+        message = { text: `Run requested for ${name}.`, bad: false };
+        duration = 5000;
+      } catch (error) {
+        const problem = asProblem(error);
+        const reason = problem.kind === "other" ? problem.message : explain(problem, MOBIUS);
+        message = { text: `Could not start ${name}: ${reason}`, bad: true };
+        duration = 15000;
+      } finally {
+        this.starting.delete(id);
+      }
+      this.message = message;
+      cx.notify();
+      cx.timer.after(duration, cx => {
+        if (this.message !== message) return; // a newer one has its own time
+        this.message = null;
+        cx.notify();
+      });
+      this.load(cx);
+    });
+  }
+
+  card() {
+    return this.selected === null ? undefined : outerCards(this.data.board).find(c => c.id === this.selected);
+  }
+
+  select(id, cx) {
+    this.selected = id;
+    this.handle.focus(); // so that Escape reaches this view
+    cx.notify();
+  }
+
+  show(page, cx) {
+    this.page = page;
+    this.selected = null; // in a narrow view the details would hide the page
+    cx.notify();
+  }
+
+  // Escape and the close button: the details first, then the overlay.
+  escape(cx) {
+    const overlay = props()?.overlay;
+    if (this.selected !== null) this.select(null, cx);
+    else if (overlay) closeOverlay(overlay);
+    else return;
+    cx.stop_propagation();
+  }
+
+  render(cx) {
+    if (this.hidden && window()?.visible !== false) {
+      this.hidden = false;
+      this.load(cx);
+    }
+    this.shownTimes = this.times();
+    const t = theme(), zoom = settings().zoom || 1, floating = Boolean(props()?.overlay);
+    const width = this.size.width / zoom, height = this.size.height / zoom;
+    const card = this.card();
+    const beside = Boolean(card) && width >= 760; // else the details take the place of the page
+    const inner = width - (beside ? DETAILS : 0);
+    const page = this.page === "settings" ? this.settings(t, inner) : this.loops(t, inner, height);
+    return v_flex().id("mobius").size_full().min_h(0).overflow_hidden().bg(floating ? t.popover : t.background)
+      .text_color(t.foreground).text_size(13).when(floating, el => el.rounded(8))
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => { if (e.key === "escape") this.escape(cx); })
+      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .child(this.header(t, width < 560, floating))
+      .child(div().flex().flex_row().items_stretch().flex_1().min_h(0)
+        .when(!card || beside, el => el.child(page))
+        .when(Boolean(card), el => el.child(this.details(t, card, beside))));
+  }
+
+  header(t, narrow, floating) {
+    const tab = (page, label) => {
+      const active = this.page === page;
+      return Button.new(`tab-${page}`).flex().items_center().flex_none().h(24).px(9).rounded(5).cursor_pointer()
+        .text_size(12).font_medium().text_color(active ? t.foreground : t.dim)
+        .when(active, el => el.bg(t.selected))
+        .when(!active, el => el.hover(s => s.text_color(t.foreground)))
+        .on_click((_e, cx) => this.show(page, cx)).child(label);
+    };
+    const counts = gradeCounts(outerCards(this.data.board));
+    const chips = () => counts.map(({ text, tone, count }) => div().flex_none().px(6).rounded(4).bg(tint(t[tone], "26"))
+      .text_size(11).line_height("18px").font_medium().text_color(text === "Ungraded" ? t.muted : t[tone]).child(`${count} ${text === "Ungraded" ? "ungraded" : text}`));
+    return v_flex().flex_none().border_b(1).border_color(t.border)
+      .child(h_flex().h(42).pl(PAD).pr(8).gap(10).items_center()
+        .child(div().flex_none().text_size(14).font_semibold().child("mobius"))
+        .child(h_flex().flex_none().p(2).gap(2).rounded(7).bg(t.background).child(tab("loops", "Loops")).child(tab("settings", "Settings")))
+        .child(div().flex_1())
+        .when(!narrow, el => el.child(h_flex().flex_none().gap(6).children(chips())))
+        .when(floating, el => el.child(this.closeButton(t, "close", "Close the board", () => closeOverlay(props().overlay)))))
+      .when(narrow && counts.length > 0, el => el.child(h_flex().flex_wrap().px(PAD).pb(8).gap(6).children(chips())));
+  }
+
+  closeButton(t, id, label, action) {
+    return Button.new(id).flex().items_center().justify_center().flex_none().size(24).rounded(6).text_size(16).text_color(t.muted)
+      .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).accessibility_label(label)
+      .on_click(action).child("×");
+  }
+
+  notice(t) {
+    const n = notice({ ...this.data, problem: this.problem, message: this.message }, MOBIUS);
+    return n && div().flex_none().px(10).py(6).rounded(6).border_1().border_color(n.bad ? t.blocked : t.border)
+      .when(n.bad, el => el.bg(tint(t.blocked, "14")))
+      .text_size(12).line_height("18px").text_color(n.bad ? t.foreground : t.muted).child(n.text);
+  }
+
+  loops(t, width, height) {
+    const { board } = this.data, line = this.notice(t);
+    const ingesters = board?.ingesters ?? [];
+    return v_flex().flex_1().min_w(0).min_h(0)
+      // As high as its rows, but many of them must leave space for the board.
+      .when(ingesters.length > 0, el => el.child(div().flex_none().relative()
+        .child(v_flex().id("ingesters").max_h(Math.max(80, height * 0.3)).overflow_y_scroll()
+          .children(ingesters.map(ing => this.strip(t, ing, width < 680))))
+        .child(Scrollbar.vertical("ingesters").absolute().inset_0())))
+      .child(v_flex().flex_1().min_h(0).p(PAD).gap(8)
+        .when(Boolean(line), el => el.child(line))
+        .when(Boolean(board), el => el
+          .child(this.board(t, width - 2 * PAD))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("Inner loop not built yet"))));
+  }
+
+  strip(t, ingester, narrow) {
+    const s = status(ingester, this.starting.has(ingester.run_name), Date.now()), color = t[s.tone];
+    const next = `Next run: ${s.next}`, last = `Last result: ${s.result}`;
+    const text = value => div().text_size(11.5).text_color(t.muted).child(value);
+    return v_flex().id(`ingester-${ingester.run_name}`).flex_none().px(PAD).py(6).gap(3).border_b(1).border_color(t.border)
+      .child(h_flex().h(24).gap(8).items_center()
+        .child(dot(color))
+        .child(div().flex_shrink(1).min_w(0).truncate().text_size(12.5).font_medium().child(s.name))
+        .child(text(s.state).flex_none().when(s.tone === "working" || s.tone === "blocked", el => el.text_color(color)))
+        .when(!narrow, el => el.child(text(next).flex_none().pl(8)).child(text(last).flex_1().min_w(0).truncate().pl(8)))
+        .when(narrow, el => el.child(div().flex_1()))
+        .child(Button.new(`run-${ingester.run_name}`).flex().items_center().justify_center().flex_none().h(22).w(68).rounded(5).text_size(11.5).font_medium()
+          .border_1().border_color(s.disabled ? t.border : t.input).text_color(s.disabled ? t.dim : t.foreground)
+          .disabled(s.disabled)
+          .when(!s.disabled, el => el.cursor_pointer().hover(h => h.bg(t.hover)))
+          .on_click((_e, cx) => this.run(ingester, cx)).child(s.button)))
+      .when(narrow, el => el.child(text(`${next} · ${last}`).w_full().truncate()))
+      .when(Boolean(s.error), el => el.child(div().w_full().max_h(34).overflow_hidden().text_size(11.5).line_height("17px").text_color(t.blocked).child(s.error)));
+  }
+
+  board(t, width) {
+    // Explicit widths: wide panes show all six lanes, others scroll sideways.
+    const outer = Math.min(Math.max(240, Math.floor(width * 0.34)), 440, Math.max(220, width - 40));
+    const inner = Math.max(104, Math.floor((width - outer) / INNER.length) - GAP);
+    const cards = outerCards(this.data.board);
+    const none = text => div().px(10).py(10).text_size(11.5).text_color(t.dim).child(text);
+    const lane = ({ title, tone }, w, count, content) => v_flex().flex_none().w(w).min_h(0).overflow_hidden()
+      .rounded(8).border_1().border_color(t.border).bg(t.background)
+      .child(h_flex().flex_none().h(32).px(10).gap(7).items_center().border_b(2).border_color(t[tone])
+        .child(dot(t[tone]))
+        .child(div().min_w(0).truncate().text_size(12.5).font_medium().child(title))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(String(count))))
+      .child(content);
+    return div().flex_1().min_h(110).relative()
+      .child(div().id("board").absolute().inset_0().overflow_x_scroll()
+        .child(div().flex().flex_row().items_stretch().h_full().w(outer + INNER.length * (inner + GAP)).gap(GAP)
+          .child(lane(OUTER, outer, cards.length, cards.length
+            ? scrolling("cards", v_flex().p(8).gap(6).children(cards.map(card => this.cardRow(t, card))))
+            : none("Nothing found yet.")))
+          .children(INNER.map(l => lane(l, inner, 0, none("None"))))))
+      .child(Scrollbar.horizontal("board").absolute().inset_0());
+  }
+
+  cardRow(t, card) {
+    const { text, tone } = grade(card), color = t[tone], age = updated(card, Date.now());
+    const open = this.selected === card.id, urgent = text === "P0";
+    const small = value => div().text_size(11).child(value);
+    return v_flex().id(`card-${card.id}`).flex_none().w_full().px(10).py(8).gap(5).rounded(7).border_1().cursor_pointer()
+      .border_color(urgent ? t.blocked : open ? t.accent : t.border)
+      .bg(urgent ? tint(t.blocked, open ? "33" : "14") : open ? t.selected : t.popover)
+      .when(!open, el => el.hover(s => s.bg(urgent ? tint(t.blocked, "26") : t.hover)))
+      .on_click((_e, cx) => this.select(card.id, cx))
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().child(card.title || "Untitled"))
+        .child(dot(color)))
+      .child(h_flex().w_full().gap(6).items_center().justify_between()
+        .child(h_flex().flex_none().gap(4).child(small(text).font_medium().text_color(text === "Ungraded" ? t.muted : color))
+          .when(Boolean(age), el => el.child(small(`· ${age}`).text_color(t.dim))))
+        .child(small(card.source_ref || "").min_w(0).truncate().text_color(t.dim)));
+  }
+
+  badge(t, card) {
+    const { text, tone } = grade(card);
+    return div().flex_none().px(6).rounded(4).bg(tint(t[tone], "26")).text_color(text === "Ungraded" ? t.muted : t[tone])
+      .text_size(11).line_height("19px").font_medium().child(text);
+  }
+
+  mono(el, size) {
+    return el.font_family(settings().font_family ?? "JetBrains Mono").text_size(size);
+  }
+
+  details(t, card, beside) {
+    const { text } = grade(card);
+    const label = value => div().pt(10).text_size(11).font_semibold().text_color(t.muted).child(value);
+    const body = value => div().w_full().text_size(12.5).line_height("19px").child(value);
+    return v_flex().min_h(0)
+      .when(beside, el => el.flex_none().w(DETAILS).border_l(1).border_color(t.border))
+      .when(!beside, el => el.flex_1().min_w(0))
+      .child(h_flex().flex_none().h(40).pl(PAD).pr(8).items_center().justify_between().border_b(1).border_color(t.border)
+        .child(div().font_medium().child("Card details"))
+        .child(this.closeButton(t, "details-close", "Close details", (_e, cx) => this.select(null, cx))))
+      // The id has the card, so another card starts at its top.
+      .child(scrolling(`details-${card.id}`, v_flex().w_full().p(PAD).gap(4)
+        .child(div().w_full().text_size(15).line_height("21px").font_semibold().child(card.title || "Untitled"))
+        .child(this.mono(div().w_full(), 11.5).text_color(t.muted).child(card.source_ref || ""))
+        .child(label("Grade"))
+        .child(h_flex().w_full().gap(8).items_start()
+          .child(this.badge(t, card))
+          .child(body(card.grade_reason || (text === "Ungraded" ? "Not graded yet." : "No reason given.")).flex_1().min_w(0)))
+        .child(label("Description"))
+        .child(body(card.body || "No description."))))
+      .when(isWebAddress(card.url), el => el.child(h_flex().flex_none().p(10).border_t(1).border_color(t.border)
+        .child(Button.new("open-source").flex().items_center().h(28).px(12).rounded(6).border_1().border_color(t.input).text_size(12).font_medium()
+          .cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            try {
+              cx.open_url(card.url);
+            } catch (error) {
+              this.message = { text: `Could not open the source: ${error?.message ?? error}`, bad: true };
+              cx.notify();
+            }
+          }).child("Open source ↗"))));
+  }
+
+  settings(t, width) {
+    const data = this.data.settings, line = this.problem && this.notice(t);
+    const stacked = width < 480;
+    const row = ([label, value]) => div().flex().w_full().gap(stacked ? 2 : 14).py(7).border_t(1).border_color(t.border).text_size(12).line_height("18px")
+      .when(stacked, el => el.flex_col()).when(!stacked, el => el.flex_row().items_start())
+      .child(div().flex_none().w(stacked ? "100%" : 190).font_medium().child(label))
+      .child(this.mono(div().min_w(0), 12).when(stacked, el => el.w_full()).when(!stacked, el => el.flex_1()).text_color(t.muted).child(value));
+    const long = text => this.mono(div().w_full(), 12).line_height("19px").text_color(t.muted).child(text);
+    const section = s => v_flex().w_full().pb(18)
+      .child(div().pb(8).font_semibold().child(s.title))
+      .when(Boolean(s.intro), el => el.child(div().w_full().pb(10).text_size(12).line_height("18px").text_color(t.muted).child(s.intro)))
+      .children(s.rows.map(row))
+      .when(Boolean(s.textTitle), el => el.child(div().pt(12).pb(6).text_size(12).font_semibold().child(s.textTitle)))
+      .when(Boolean(s.text), el => el.child(long(s.text)));
+    return v_flex().flex_1().min_w(0).min_h(0).p(PAD).gap(10)
+      .when(Boolean(line), el => el.child(line))
+      .child(data
+        ? scrolling("settings", v_flex().w_full().max_w(850).pr(10).children(settingsPage(data).map(section)))
+        : div().text_size(12).text_color(t.muted).child(line ? "" : "Loading settings…"));
+  }
+}

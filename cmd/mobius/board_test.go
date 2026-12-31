@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -91,7 +94,117 @@ func TestIsTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if isTerminal(null) || isTerminal(file) {
-		t.Error("a file is not a terminal")
+	zero, err := os.Open("/dev/zero") // a character device, like a terminal
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer zero.Close()
+	if isTerminal(null) || isTerminal(file) || isTerminal(zero) {
+		t.Error("a file or device is not a terminal")
+	}
+	if runtime.GOOS != "linux" {
+		return
+	}
+	pty, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer pty.Close()
+	if !isTerminal(pty) {
+		t.Error("a pseudo-terminal is a terminal")
+	}
+}
+
+func TestBoardJSON(t *testing.T) {
+	var posts []string
+	fail := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer s3cret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost:
+			posts = append(posts, r.URL.Path)
+			if fail {
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(`{"error":"hourly run limit"}`))
+			}
+		case strings.HasSuffix(r.URL.Path, "/board"):
+			w.Write([]byte(`{"columns":[{"id":"outer","cards":[{"id":"c1","title":"T"}]}],"ingesters":[{"name":"github-issues","enabled":true},{"name":"off"}]}`))
+		default:
+			w.Write([]byte(`{"config_dir":"/x","general":{"api_token_set":true}}`))
+		}
+	}))
+	defer server.Close()
+	config := func(token string) string {
+		return "[outer]\nhttp_addr = \"" + strings.TrimPrefix(server.URL, "http://") + "\"\n[daemon]\napi_token = \"" + token + "\"\n"
+	}
+	show := func(*board.Client) error { t.Error("started the board"); return nil }
+	run := func(want int, args ...string) (map[string]any, string) {
+		t.Helper()
+		code, out, errOut := runBoardTest(false, show, args...)
+		if code != want {
+			t.Errorf("%v: exit %d, want %d; %q %q", args, code, want, out, errOut)
+		}
+		if strings.Contains(out+errOut, "s3cret") {
+			t.Errorf("%v: the token was printed: %q %q", args, out, errOut)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(out), &got); slices.Contains(args, "--json") && want != 2 && err != nil {
+			t.Errorf("%v: %v in %q", args, err, out)
+		}
+		return got, out + errOut
+	}
+	wantError := func(got map[string]any, kind, text string) {
+		t.Helper()
+		e, _ := got["error"].(map[string]any)
+		if message, _ := e["message"].(string); e["kind"] != kind || !strings.Contains(message, text) {
+			t.Errorf("got %v, want kind %q with %q", got, kind, text)
+		}
+	}
+
+	boardHome(t, config("s3cret"))
+	got, _ := run(0, "--json")
+	b, _ := got["board"].(map[string]any)
+	s, _ := got["settings"].(map[string]any)
+	if len(got) != 2 || b["columns"] == nil || s["config_dir"] != "/x" {
+		t.Errorf("got %v", got)
+	}
+
+	run(0, "--json", "--run", "github-issues")
+	if _, text := run(0, "--run", "github-issues"); !strings.Contains(text, "Run requested for github-issues.") {
+		t.Errorf("got %q", text)
+	}
+	if len(posts) != 2 || posts[0] != "/v1/outer/ingesters/github-issues/run" {
+		t.Errorf("sent %q", posts)
+	}
+	got, _ = run(1, "--json", "--run", "off")
+	wantError(got, "other", "disabled")
+	got, _ = run(1, "--json", "--run", "--json")
+	wantError(got, "other", "no ingester")
+	if _, text := run(1, "--run", "nope"); !strings.Contains(text, "mobius board: no ingester") {
+		t.Errorf("got %q", text)
+	}
+	if len(posts) != 2 {
+		t.Errorf("sent %q", posts)
+	}
+	fail = true
+	got, _ = run(1, "--json", "--run", "github-issues")
+	wantError(got, "other", "hourly run limit")
+	run(2, "--json", "--run", "")
+	run(2, "--json", "extra")
+
+	boardHome(t, config("wrong"))
+	got, _ = run(1, "--json")
+	wantError(got, "auth", "token")
+	boardHome(t, "not toml")
+	got, _ = run(1, "--json")
+	wantError(got, "config", "config")
+	boardHome(t, "[outer]\nhttp_addr = \"192.168.1.5:7745\"\n")
+	got, _ = run(1, "--json")
+	wantError(got, "config", "loopback")
+	boardHome(t, "[outer]\nhttp_addr = \"127.0.0.1:1\"\n")
+	got, _ = run(1, "--json")
+	wantError(got, "unreachable", "mobius outer")
 }

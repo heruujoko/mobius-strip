@@ -2,8 +2,9 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,7 +23,7 @@ func runHerdrTest(m *herdr.Manager, err error, args ...string) (int, string, str
 }
 
 func TestHerdrArguments(t *testing.T) {
-	for _, args := range [][]string{{}, {"bogus"}, {"install", "extra"}, {"status", "--tab"}, {"open", "--nope"}, {"open", "--tab", "x"}, {"--tab"}} {
+	for _, args := range [][]string{{}, {"bogus"}, {"install", "extra"}, {"status", "--json"}, {"open"}} {
 		if code, _, errOut := runHerdrTest(nil, errors.New("must not run"), args...); code != 2 || !strings.Contains(errOut, "Usage:") {
 			t.Errorf("%v: exit %d, %q", args, code, errOut)
 		}
@@ -36,18 +37,14 @@ func TestHerdrArguments(t *testing.T) {
 }
 
 func TestHerdrExitCodes(t *testing.T) {
-	home := t.TempDir()
-	list := `{"result":{"plugins":[]}}`
+	appDir := t.TempDir()
+	exe := filepath.Join(t.TempDir(), "mobius")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	var fail error
-	var calls []string
-	m := &herdr.Manager{Home: home, Herdr: "/usr/bin/herdr", Exe: "/bin/sh", Version: "dev",
-		Runner: &stubRunner{handler: func(call string) (string, string, error) {
-			calls = append(calls, call)
-			if strings.Contains(call, "plugin list") {
-				return list, "", fail
-			}
-			return "", "", fail
-		}}}
+	m := &herdr.Manager{AppDir: appDir, HerdrApp: "/usr/bin/herdr-app", Exe: exe, Version: "dev",
+		Runner: &stubRunner{handler: func(string) (string, string, error) { return "", "", fail }}}
 	check := func(want int, text string, args ...string) {
 		t.Helper()
 		code, out, errOut := runHerdrTest(m, nil, args...)
@@ -56,22 +53,37 @@ func TestHerdrExitCodes(t *testing.T) {
 		}
 	}
 	check(4, "not installed", "status")
-	check(0, "mobius.open", "install")
-	list = `{"result":{"plugins":[{"plugin_id":"mobius","enabled":true,"plugin_root":"` + home + `/.mobius/herdr-plugin"}]}}`
+	check(0, "mod.open:mobius", "install")
 	check(0, "is installed", "status")
-	check(0, "", "open")
-	check(0, "", "open", "--tab")
-	if last := calls[len(calls)-1]; !strings.HasSuffix(last, "--placement tab --focus") {
-		t.Errorf("open --tab ran %q", last)
+	fail = errors.New("exit status 1")
+	check(1, "mobius herdr install:", "install")
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
 	}
-	fail = context.DeadlineExceeded
-	for _, verb := range []string{"status", "install", "uninstall", "open"} {
-		check(1, "mobius herdr "+verb+":", verb)
-	}
-	fail = nil
+	check(1, "mobius herdr status:", "status")
 	check(0, "Removed", "uninstall")
-	m.Herdr = ""
-	check(4, "herdr was not found", "status")
 	check(0, "nothing to remove", "uninstall")
-	check(1, "herdr was not found", "install")
+	if err := os.MkdirAll(m.Dir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	check(4, "not made by mobius", "status")
+	check(0, "left alone", "uninstall")
+	check(1, "not made by mobius", "install")
+}
+
+func TestHerdrManagerFollowsTheEnvironment(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("HERDR_APP_HOME", "")
+	if m, err := newHerdrManager(false); err != nil || m.Dir() != filepath.Join(home, ".config", "herdr-app", "mods", "mobius") {
+		t.Errorf("got %+v, %v", m, err)
+	}
+	t.Setenv("HERDR_APP_HOME", "/x/app")
+	if m, err := newHerdrManager(false); err != nil || m.AppDir != "/x/app" {
+		t.Errorf("got %+v, %v", m, err)
+	}
+	t.Setenv("HERDR_APP_HOME", "x")
+	if _, err := newHerdrManager(false); err == nil {
+		t.Error("accepted a relative path")
+	}
 }

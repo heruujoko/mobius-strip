@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +37,33 @@ type Board struct {
 	// names holds the ingester names as the API sent them, in the order of
 	// Ingesters. Requests need the original, not the cleaned name.
 	names []string
+}
+
+// MarshalJSON adds the original name of every ingester as run_name.
+func (b *Board) MarshalJSON() ([]byte, error) {
+	type ingester struct {
+		outer.IngesterStatus
+		RunName string `json:"run_name"`
+	}
+	view := struct {
+		outer.Board
+		Ingesters []ingester `json:"ingesters"` // hides the field of outer.Board
+	}{Board: b.Board, Ingesters: []ingester{}}
+	for i, in := range b.Ingesters {
+		view.Ingesters = append(view.Ingesters, ingester{in, b.names[i]})
+	}
+	return json.Marshal(view)
+}
+
+// ErrorKind tells programs why a request failed: "auth", "unreachable" or "other".
+func ErrorKind(err error) string {
+	switch {
+	case errors.Is(err, errAuth):
+		return "auth"
+	case errors.Is(err, errUnreachable):
+		return "unreachable"
+	}
+	return "other"
 }
 
 // Client talks to the outer loop API. It cleans every text it returns.
@@ -125,6 +153,23 @@ func (c *Client) Settings(ctx context.Context) (*outer.SettingsView, error) {
 // Run asks the daemon to run an ingester now. The name is the original one.
 func (c *Client) Run(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodPost, "/v1/outer/ingesters/"+url.PathEscape(name)+"/run", nil)
+}
+
+// RunEnabled is Run for a name from outside: only the name of an enabled
+// ingester is sent.
+func (c *Client) RunEnabled(ctx context.Context, name string) error {
+	b, err := c.Board(ctx)
+	if err != nil {
+		return err
+	}
+	i := slices.Index(b.names, name)
+	if i < 0 {
+		return fmt.Errorf("no ingester is named %q", termtext.Line(name))
+	}
+	if !b.Ingesters[i].Enabled {
+		return fmt.Errorf("the ingester %q is disabled; enable it in its ingester.toml", termtext.Line(name))
+	}
+	return c.Run(ctx, name)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, out any) error {

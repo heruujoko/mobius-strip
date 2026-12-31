@@ -25,7 +25,7 @@ ui_error=""
 # Set by decide_ui.
 chosen=0  # 1 when the user chose a UI, so that the others are removed
 window=no # yes: install the desktop window
-plugin=no # yes: install the herdr plugin; kept: leave it as it is
+plugin=no # yes: install the herdr app plugin
 
 say() {
 	printf '%s\n' "$*"
@@ -57,11 +57,11 @@ packages or edits shell profiles.
 Options:
   --ui UI            Use this UI and remove the others:
                        desktop   a window (mobius-desktop)
-                       herdr     a plugin of herdr 0.7.4 or newer
+                       herdr     a plugin of the herdr app (herdr.dev/app)
                        headless  only the daemon, with its browser dashboard
   --service          Also run "mobius service install" (a background service).
   --version vX.Y.Z   Install that release instead of the latest.
-  --uninstall        Remove the service, the herdr plugin, mobius and
+  --uninstall        Remove the service, the herdr app plugin, mobius and
                      mobius-desktop.
                      ~/.mobius is kept.
   -h, --help         Show this help.
@@ -71,6 +71,8 @@ UI, and a first install is headless.
 
 Environment:
   MOBIUS_INSTALL_DIR   Install folder (absolute path). Default: ~/.local/bin
+  HERDR_APP_HOME       Folder of the herdr app (absolute path).
+                       Default: ~/.config/herdr-app
   MOBIUS_RELEASE_URL   Download base replacing
                        https://github.com/heruujoko/mobius-strip/releases
                        (for mirrors and tests). When unset, only HTTPS is used.
@@ -197,49 +199,40 @@ has_screen() {
 	esac
 }
 
-# Sets has_plugin (the herdr plugin is installed, working or not) and
-# plugin_left (there is something of it to remove).
+# Sets app_dir, plugin_dir and has_plugin. The marker file tells, so this also
+# works when mobius is missing, broken or old. A plugin folder without it, or a
+# link, is not ours.
 detect_plugin() {
 	has_plugin=no
-	plugin_left=no
-	# An older mobius has no herdr command. Its exit code for that is 1, the same
-	# as for a broken plugin, so ask for the help first.
-	[ -x "$dir/mobius" ] && "$dir/mobius" herdr help </dev/null >/dev/null 2>&1 || return 0
-	"$dir/mobius" herdr status </dev/null >/dev/null 2>&1
-	rc=$?
-	if [ "$rc" = 0 ]; then
+	app_dir=${HERDR_APP_HOME:-}
+	[ -n "$app_dir" ] || app_dir=${HOME:+$HOME/.config/herdr-app}
+	case $app_dir in
+	/*) ;;
+	*)
+		app_dir=""
+		return
+		;;
+	esac
+	plugin_dir=$app_dir/mods/mobius
+	if [ -d "$plugin_dir" ] && [ ! -L "$plugin_dir" ] &&
+		[ -f "$plugin_dir/.mobius-mod" ] && [ ! -L "$plugin_dir/.mobius-mod" ]; then
 		has_plugin=yes
-		plugin_left=yes
-	elif [ -d "${HOME:-}/.mobius/herdr-plugin" ]; then
-		plugin_left=yes
-		# Without herdr, the status is "not installed" whatever was there before.
-		if [ "$rc" = 1 ] || ! command -v herdr >/dev/null 2>&1; then
-			has_plugin=yes
-		fi
 	fi
 }
 
-# herdr_ready : false when herdr cannot take the plugin; herdr_problem says why.
-# An unknown version passes, because herdr checks it again for the plugin.
+# herdr_ready : false when there is no herdr app to take the plugin
 herdr_ready() {
-	if ! command -v herdr >/dev/null 2>&1; then
-		herdr_problem="herdr was not found on PATH"
-		return 1
-	fi
-	if ! herdr_version=$(herdr --version </dev/null 2>/dev/null); then
-		herdr_problem="'herdr --version' failed"
-		return 1
-	fi
-	too_old=$(printf '%s\n' "$herdr_version" | awk 'match($0, /[0-9]+\.[0-9]+\.[0-9]+/) {
-		v = substr($0, RSTART, RLENGTH)
-		split(v, n, ".")
-		if (n[1] + 0 == 0 && (n[2] + 0 < 7 || (n[2] + 0 == 7 && n[3] + 0 < 4))) print v
-		exit
-	}')
-	[ -n "$too_old" ] || return 0
-	herdr_problem="herdr $too_old is too old; 0.7.4 or newer is needed"
-	return 1
+	[ -n "$app_dir" ] || return 1
+	command -v herdr-app >/dev/null 2>&1 || [ -x "${HOME:-}/.local/bin/herdr-app" ] || [ -d "$app_dir" ]
 }
+
+# remove_plugin : after detect_plugin found it. The rename comes first, so that
+# an interruption cannot leave a folder without its marker; signals wait.
+remove_plugin() (
+	trap '' HUP INT TERM
+	trash=$app_dir/mods/.mobius-removed
+	rm -rf "$trash" && mv -f "$plugin_dir" "$trash" && rm -rf "$trash"
+)
 
 # ask_ui : sets ui from the answers on descriptor 3
 ask_ui() {
@@ -248,7 +241,7 @@ ask_ui() {
 	headless_note=""
 	[ "$has_window" = no ] || desktop_note=" (installed)"
 	[ "$has_plugin" = no ] || herdr_note=" (installed)"
-	command -v herdr >/dev/null 2>&1 || herdr_note="$herdr_note (herdr not found)"
+	herdr_ready || herdr_note="$herdr_note (herdr app not found)"
 	if [ "$has_window" = yes ]; then
 		default=1
 	elif [ "$has_plugin" = yes ]; then
@@ -258,14 +251,14 @@ ask_ui() {
 		headless_note=" (installed)"
 	elif has_screen; then
 		default=1
-	elif command -v herdr >/dev/null 2>&1; then
+	elif herdr_ready; then
 		default=2
 	else
 		default=3
 	fi
 	say "Which UI do you want?"
 	say "  1) Desktop window$desktop_note"
-	say "  2) Herdr plugin$herdr_note"
+	say "  2) Herdr app plugin$herdr_note"
 	say "  3) Headless (background program and browser dashboard)$headless_note"
 	for try in 1 2 3; do
 		[ "$try" = 1 ] || say "Please answer 1, 2 or 3."
@@ -289,9 +282,9 @@ ask_ui() {
 ui_name() {
 	case $window$plugin in
 	yesno) echo "desktop window" ;;
-	yes*) echo "desktop window and herdr plugin" ;;
-	nono) echo "headless" ;;
-	*) echo "herdr plugin" ;;
+	yesyes) echo "desktop window and herdr app plugin" ;;
+	noyes) echo "herdr app plugin" ;;
+	*) echo "headless" ;;
 	esac
 }
 
@@ -315,16 +308,14 @@ decide_ui() {
 		else
 			say "No terminal to ask on; keeping the installed UI: $(ui_name). To switch, pass --ui."
 		fi
-		if [ "$plugin" = yes ] && ! herdr_ready; then
-			plugin=kept
-			warn "$herdr_problem. The herdr plugin was left as it is."
-		fi
 		return
 		;;
 	desktop) window=yes ;;
 	herdr)
+		[ -n "$app_dir" ] ||
+			die "the folder of the herdr app is unknown. Set HERDR_APP_HOME to an absolute path, or unset it and set HOME. Nothing was changed."
 		herdr_ready ||
-			die "$herdr_problem. Install or update it (https://herdr.dev) and run again, or choose --ui desktop or --ui headless. Nothing was changed."
+			die "the herdr app was not found. Install it (https://herdr.dev/app; the terminal herdr is another program) and run again, or choose --ui desktop or --ui headless. Nothing was changed."
 		plugin=yes
 		;;
 	esac
@@ -590,17 +581,17 @@ ui_interrupted() {
 	exit "$1"
 }
 
-# ui_step : install or remove the herdr plugin. The programs are final by now, so
-# a failure is reported at the end and changes nothing else.
+# ui_step : install or remove the herdr app plugin. The programs are final by
+# now, so a failure is reported at the end and changes nothing else.
 ui_step() {
-	[ "$plugin" = yes ] || [ "$chosen$plugin_left" = 1yes ] || return 0
+	[ "$plugin" = yes ] || [ "$chosen$has_plugin" = 1yes ] || return 0
 	trap 'ui_interrupted 129' HUP
 	trap 'ui_interrupted 130' INT
 	trap 'ui_interrupted 143' TERM
 	if [ "$plugin" = yes ]; then
-		say "Installing the herdr plugin..."
+		say "Installing the herdr app plugin..."
 		if ! "$dir/mobius" herdr install </dev/null; then
-			ui_error="installing the herdr plugin failed. Fix the error above, then run this installer again or \"mobius herdr install\"."
+			ui_error="installing the herdr app plugin failed. Fix the error above, then run this installer again or \"mobius herdr install\"."
 			[ "$has_window" = no ] || ui_error="$ui_error The desktop window was kept."
 		elif [ "$chosen$has_window" = 1yes ]; then
 			if rm -f "$dir/mobius-desktop"; then
@@ -609,10 +600,10 @@ ui_step() {
 				ui_error="could not remove $dir/mobius-desktop; delete it by hand."
 			fi
 		fi
+	elif remove_plugin; then
+		say "Removed the herdr app plugin."
 	else
-		say "Removing the herdr plugin..."
-		"$dir/mobius" herdr uninstall </dev/null ||
-			ui_error="removing the herdr plugin failed. Fix the error above, then run this installer again or \"mobius herdr uninstall\"."
+		ui_error="could not remove the herdr app plugin; check the permissions of $app_dir/mods, then run this installer again or \"mobius herdr uninstall\"."
 	fi
 }
 
@@ -733,8 +724,14 @@ uninstall_all() {
 		exit 1
 	fi
 
+	detect_plugin
+	if [ "$has_plugin" = yes ]; then
+		remove_plugin ||
+			die "could not remove the herdr app plugin; the programs were left in place. Check the permissions of $app_dir/mods and run again."
+		say "Removed the herdr app plugin."
+	fi
 	if [ ! -e "$dir/mobius" ] && [ ! -e "$dir/mobius-desktop" ]; then
-		say "Nothing to remove in $dir."
+		[ "$has_plugin" = yes ] || say "Nothing to remove in $dir."
 		return
 	fi
 
@@ -742,12 +739,6 @@ uninstall_all() {
 		say "Removing the background service..."
 		"$dir/mobius" service uninstall </dev/null ||
 			die "could not remove the background service; the programs were left in place. Fix the error above and run again."
-		detect_plugin
-		if [ "$plugin_left" = yes ]; then
-			say "Removing the herdr plugin..."
-			"$dir/mobius" herdr uninstall </dev/null ||
-				die "could not remove the herdr plugin; the programs were left in place. Fix the error above and run again."
-		fi
 	fi
 	rm -f "$dir/mobius" "$dir/mobius-desktop" || die "could not remove the programs from $dir. Check the folder's permissions."
 	say "Removed mobius and mobius-desktop from $dir. Your data in ~/.mobius was kept."
@@ -788,9 +779,13 @@ main() {
 
 	say "Done. UI: $(ui_name)."
 	[ "$window" = no ] || say "Open the window with 'mobius-desktop'."
-	[ "$plugin" = no ] || say "Open the board with 'mobius board', or with your herdr shortcut."
-	[ "$window$plugin" != nono ] || say "Open the dashboard in a browser: http://127.0.0.1:7745"
-	say "Start the daemon with 'mobius outer', or run 'mobius service install' to keep it running in the background."
+	[ "$plugin" = no ] || say "Open the board in the herdr app from the command palette (ctrl-shift-p): \"mobius board\"."
+	if [ "$window$plugin" = nono ]; then
+		say "Start the daemon with 'mobius outer'; it prints the dashboard address (default http://127.0.0.1:7745)."
+		say "To keep it running in the background, run 'mobius service install'."
+	else
+		say "Start the daemon with 'mobius outer', or run 'mobius service install' to keep it running in the background."
+	fi
 	say "To switch the UI, run this installer again."
 }
 

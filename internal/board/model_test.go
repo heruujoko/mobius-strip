@@ -505,3 +505,11 @@ func TestProgram(t *testing.T) {
 		}
 	}
 }
+
+func TestDisabledIsShownOnce(t *testing.T) {
+	api := newFakeAPI()
+	api.board.Ingesters = []outer.IngesterStatus{{Name: "a", State: "disabled"}, {Name: "b", State: "failed"}}
+	m := newModel(t, api)
+	finish(m, m.poll())
+	wantText(t, m, "a  Disabled  Next run", "b  Failed (disabled)")
+}

@@ -15,10 +15,12 @@ import (
 )
 
 const herdrUsage = `Usage:
-  mobius herdr install       Install the board as a herdr plugin, or refresh it
-  mobius herdr uninstall     Remove the plugin
+  mobius herdr install       Install the board in the herdr app, or refresh it
+  mobius herdr uninstall     Remove it
   mobius herdr status        Show its state
-  mobius herdr open [--tab]  Open the board in the running herdr, in a popup or a tab
+
+This is the desktop program from https://herdr.dev/app, not the terminal herdr.
+Its folder is HERDR_APP_HOME, else ~/.config/herdr-app.
 
 Exit codes of status: 0 installed, 4 not installed, 1 error.
 `
@@ -34,6 +36,10 @@ func newHerdrManager(install bool) (*herdr.Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("find the home folder; set HOME: %w", err)
 	}
+	appDir, err := herdr.AppDir(os.Getenv, home)
+	if err != nil {
+		return nil, err
+	}
 	exe := ""
 	if install {
 		exe, err = service.ResolveExecutable(service.ResolveInput{
@@ -44,12 +50,12 @@ func newHerdrManager(install bool) (*herdr.Manager, error) {
 		}
 	}
 	return &herdr.Manager{
-		Home:    home,
-		Herdr:   herdr.Find(os.Getenv, exec.LookPath),
-		Exe:     exe,
-		Version: version,
-		Runner:  setup.OSCmdRunner{},
-		Out:     os.Stdout,
+		AppDir:   appDir,
+		HerdrApp: herdr.Find(home, exec.LookPath),
+		Exe:      exe,
+		Version:  version,
+		Runner:   setup.OSCmdRunner{},
+		Out:      os.Stdout,
 	}, nil
 }
 
@@ -60,9 +66,8 @@ func runHerdrWith(args []string, out, errw io.Writer, newManager func(install bo
 			return 0
 		}
 	}
-	tab := len(args) == 2 && args[0] == "open" && args[1] == "--tab"
-	if !tab && (len(args) != 1 || (args[0] != "install" && args[0] != "uninstall" && args[0] != "status" && args[0] != "open")) {
-		fmt.Fprint(errw, "mobius herdr: expected one of install, uninstall, status or open\n\n"+herdrUsage)
+	if len(args) != 1 || (args[0] != "install" && args[0] != "uninstall" && args[0] != "status") {
+		fmt.Fprint(errw, "mobius herdr: expected one of install, uninstall or status\n\n"+herdrUsage)
 		return 2
 	}
 	verb := args[0]
@@ -81,22 +86,20 @@ func runHerdrWith(args []string, out, errw io.Writer, newManager func(install bo
 	case "install":
 		err = m.Install(ctx)
 	case "uninstall":
-		err = m.Uninstall(ctx)
-	case "open":
-		err = m.Open(ctx, tab)
+		err = m.Uninstall()
 	case "status":
-		state, statusErr := m.Status(ctx)
+		state, statusErr := m.Status()
 		if statusErr != nil {
 			return fail(statusErr)
 		}
 		if state == herdr.StateInstalled {
-			fmt.Fprintln(out, "The mobius plugin is installed in herdr.")
+			fmt.Fprintln(out, "The mobius board is installed in the herdr app.")
 			return 0
 		}
-		if m.Herdr == "" {
-			fmt.Fprintln(out, "The mobius plugin is not installed: herdr was not found.")
+		if m.Foreign() {
+			fmt.Fprintf(out, "The mobius board is not installed: %s was not made by mobius.\n", m.Dir())
 		} else {
-			fmt.Fprintln(out, "The mobius plugin is not installed. Install it with \"mobius herdr install\".")
+			fmt.Fprintln(out, "The mobius board is not installed in the herdr app. Install it with \"mobius herdr install\".")
 		}
 		return 4
 	}
