@@ -53,7 +53,7 @@ func TestHerdrExitCodes(t *testing.T) {
 		}
 	}
 	check(4, "not installed", "status")
-	check(0, "mod.open:mobius", "install")
+	check(0, `"mod": "mobius"`, "install")
 	check(0, "is installed", "status")
 	fail = errors.New("exit status 1")
 	check(1, "mobius herdr install:", "install")

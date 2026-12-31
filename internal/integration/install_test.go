@@ -625,7 +625,7 @@ func TestInstallFirstUI(t *testing.T) {
 		{name: "desktop", args: "--ui desktop", check: is("desktop"),
 			out: []string{"UI: desktop window", "'mobius-desktop'", "run this installer again"}, not: []string{"mobius board", "7745"}},
 		{name: "herdr", args: "--ui herdr", check: is("herdr"), calls: []string{"herdr install, " + testVersion + ", no window"},
-			out: []string{"add this shortcut", "UI: herdr app plugin", "ctrl-shift-p", "\"mobius board\"", "run this installer again"}, not: []string{"mobius-desktop", "7745"}},
+			out: []string{"add this shortcut", "UI: herdr app plugin", "ctrl-shift-p", "\"mobius\"", "run this installer again"}, not: []string{"mobius-desktop", "7745"}},
 		{name: "no terminal is headless", vars: x11, out: []string{"--ui desktop", "--ui herdr"}, not: []string{question}, check: is("headless")},
 		{name: "option beats the terminal", args: "--ui headless", not: []string{question}, setup: func(e *testEnv) { e.answer("1\n") }, check: is("headless")},
 		{name: "asked, three bad answers", setup: func(e *testEnv) { e.answer("4\nwindow\ny\n1\n") }, code: 2,

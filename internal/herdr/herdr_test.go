@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -100,7 +101,7 @@ func TestInstallAndUninstall(t *testing.T) {
 	if want := "/usr/bin/herdr-app check " + m.Dir(); len(app.calls) != 1 || app.calls[0] != want {
 		t.Errorf("ran %q, want %q", app.calls, want)
 	}
-	for _, text := range []string{"ctrl-shift-p", `"mobius"`, `"ctrl-shift-m": "mod.open:mobius"`, "keys.json"} {
+	for _, text := range []string{"ctrl-shift-p", `"mobius"`, `"ctrl-shift-m": {"command": "pane.split", "args": {"direction": "right", "mod": "mobius", "props": {"beside": true}}}`, "beside the terminal", "in a tab", "keys.json"} {
 		if !strings.Contains(out.String(), text) {
 			t.Errorf("no %q in %q", text, out)
 		}
@@ -305,8 +306,8 @@ func TestMainIsWrittenLast(t *testing.T) {
 	var mod struct {
 		Place   string
 		Palette []struct {
-			Title, Command, Words string
-			Args                  map[string]string
+			Title, Command string
+			Args           map[string]any
 		}
 	}
 	for _, f := range files {
@@ -314,7 +315,10 @@ func TestMainIsWrittenLast(t *testing.T) {
 			must(t, json.Unmarshal(f.data, &mod))
 		}
 	}
-	if len(mod.Palette) != 1 || mod.Place != "none" || mod.Palette[0].Title != "mobius board" || mod.Palette[0].Command != "mod.open" || mod.Palette[0].Args["name"] != "mobius" {
-		t.Errorf("mod.json: %+v", mod)
+	want := `{none [` +
+		`{mobius board beside the terminal pane.split map[direction:right mod:mobius props:map[beside:true]]} ` +
+		`{mobius board in a tab tab.new map[mod:mobius name:mobius]}]}`
+	if got := fmt.Sprint(mod); got != want {
+		t.Errorf("mod.json: %s, want %s", got, want)
 	}
 }

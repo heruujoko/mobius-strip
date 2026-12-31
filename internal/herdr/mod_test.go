@@ -57,7 +57,8 @@ func TestModDrawsInTheRealApp(t *testing.T) {
 	states, err := os.ReadFile("testdata/states.js")
 	must(t, err)
 	names := []string{"loading", "board", "details", "narrow", "narrowDetails", "short", "zoomed", "settings", "narrowSettings", "offline",
-		"unreachable", "auth", "config", "missing", "output", "empty", "nothingEnabled", "odd"}
+		"unreachable", "auth", "config", "missing", "output", "empty", "nothingEnabled", "odd",
+		"compact300", "compact400", "compact639", "wide1200", "compactDetails", "compactLoading", "compactMissing", "compactOffline", "compactEmpty", "compactNothingEnabled"}
 	check := func(t *testing.T, dir string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

@@ -779,7 +779,7 @@ main() {
 
 	say "Done. UI: $(ui_name)."
 	[ "$window" = no ] || say "Open the window with 'mobius-desktop'."
-	[ "$plugin" = no ] || say "Open the board in the herdr app from the command palette (ctrl-shift-p): \"mobius board\"."
+	[ "$plugin" = no ] || say "Open the board in the herdr app from its command palette (ctrl-shift-p): type \"mobius\"."
 	if [ "$window$plugin" = nono ]; then
 		say "Start the daemon with 'mobius outer'; it prints the dashboard address (default http://127.0.0.1:7745)."
 		say "To keep it running in the background, run 'mobius service install'."

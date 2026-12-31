@@ -1,6 +1,6 @@
 // Stand-ins for gpui-kit, gpui-base and herdr. An element is a list of the
 // calls that built it.
-export const app = { window: { visible: true }, props: null, checking: false, exec: null, execs: [], timers: [], notified: 0, opened: [], closed: [], commands: [], focused: 0 };
+export const app = { window: { visible: true }, props: null, checking: false, exec: null, execs: [], timers: [], notified: 0, opened: [], closed: [], commands: [], focused: 0, panes: [], tab: "t", runs: [] };
 
 function element(kind, id) {
   const calls = [];
@@ -19,12 +19,21 @@ function element(kind, id) {
 export class View {}
 export const div = () => element("div"), h_flex = div, v_flex = div;
 export const Button = { new: id => element("button", id) };
+export const ScrollHandle = { new: () => ({}) };
 export const Scrollbar = { vertical: () => element("bar"), horizontal: () => element("bar") };
 
 export const checking = () => app.checking;
 export const window = () => app.window;
 export const props = () => app.props;
-export const settings = () => ({ zoom: 1 });
+export const settings = () => ({ zoom: app.zoom ?? 1 });
+export const panes = () => app.panes;
+export const focused = () => app.tab && { tab: app.tab };
+export const run = (command, args) => { app.runs.push([command, args]); };
+const stored = new Map();
+globalThis.localStorage = {
+  getItem: key => stored.get(key) ?? null,
+  setItem(key, value) { if (app.storageFails) throw new Error("full"); stored.set(key, value); },
+};
 export const theme = () => new Proxy({}, { get: () => "#123456" });
 export const closeOverlay = id => { app.closed.push(id); };
 export const nextCommand = () => new Promise(resolve => app.commands.push(resolve));

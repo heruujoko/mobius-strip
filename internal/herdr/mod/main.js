@@ -1,13 +1,15 @@
 // The outer loop board of mobius. Installed by "mobius herdr install", which
 // replaces every file here; edit a copy (mod.clone) instead.
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Button, Scrollbar } from "gpui-base";
-import { checking, closeOverlay, exec, nextCommand, props, settings, theme, window } from "herdr";
+import { v_flex, h_flex, Button, Scrollbar, ScrollHandle } from "gpui-base";
+import { checking, closeOverlay, exec, focused, nextCommand, panes, props, run, settings, theme, window } from "herdr";
 import { MOBIUS } from "./config.js";
-import { INNER, OUTER, Problem, explain, grade, gradeCounts, isWebAddress, notice, outerCards, parse, relative, settingsPage, status, updated } from "./model.js";
+import { INNER, OUTER, Problem, explain, grade, gradeGroups, isWebAddress, notice, outerCards, parse, relative, settingsPage, status, updated } from "./model.js";
 
 const POLL = 4000;
 const GAP = 8, PAD = 12, DETAILS = 340;
+const COMPACT = 640; // narrower than this, one list takes the place of the lanes
+const BESIDE = 400; // the first width beside a terminal
 
 // Runs mobius, which knows the daemon's address and token and cleans all text.
 async function mobius(...args) {
@@ -42,13 +44,38 @@ export default class Mobius extends View {
     this.message = null; // about the last "Run now"
     this.starting = new Set();
     this.selected = null;
+    this.last = null; // the card opened last, to find it again in the list
+    this.scroll = ScrollHandle.new(); // keeps the place in the list behind the details
     if (props()?.overlay) this.handle.focus();
     if (checking()) return;
+    this.unplaced = Boolean(props()?.beside);
     cx.spawn(async () => {
       for (;;) if (await nextCommand() === "focus") this.handle.focus();
     });
     cx.timer.every(POLL, cx => this.tick(cx));
     this.load(cx);
+  }
+
+  // A split starts half and half, and may have the keyboard. The first time a
+  // pane appears, make it narrow and return the keyboard to the terminal.
+  place(width) {
+    this.unplaced = false;
+    try {
+      const all = panes(), seen = JSON.parse(localStorage.getItem("seen") ?? "[]");
+      const boards = all.filter(p => p.mod === "mobius").map(p => p.pane);
+      // First, so that no failure can move a pane that the user has sized.
+      localStorage.setItem("seen", JSON.stringify([...new Set([...seen, ...boards])].slice(-200)));
+      // A mod is not told its own pane: it is the only new board in this tab.
+      const tab = all.filter(p => p.tab === focused()?.tab);
+      const fresh = tab.filter(p => boards.includes(p.pane) && !seen.includes(p.pane));
+      if (fresh.length !== 1 || fresh[0].zoomed || tab.length < 2) return;
+      const [{ pane, focused: here }] = fresh, px = Math.round(width - BESIDE);
+      // With more panes the border that moves could be another terminal's.
+      if (px > 0 && tab.length === 2 && tab.some(p => p.terminal)) run("pane.resize", { direction: "right", pane, px });
+      if (here) run("pane.go", { direction: "left" });
+    } catch (error) {
+      console.log(`mobius: could not place the board: ${error}`);
+    }
   }
 
   tick(cx) {
@@ -130,6 +157,7 @@ export default class Mobius extends View {
 
   select(id, cx) {
     this.selected = id;
+    if (id !== null) this.last = id;
     this.handle.focus(); // so that Escape reaches this view
     cx.notify();
   }
@@ -149,6 +177,12 @@ export default class Mobius extends View {
     cx.stop_propagation();
   }
 
+  resized(size, cx) {
+    this.size = size;
+    if (this.unplaced && size.width > 0) this.place(size.width / (settings().zoom || 1));
+    cx.notify();
+  }
+
   render(cx) {
     if (this.hidden && window()?.visible !== false) {
       this.hidden = false;
@@ -157,19 +191,19 @@ export default class Mobius extends View {
     this.shownTimes = this.times();
     const t = theme(), zoom = settings().zoom || 1, floating = Boolean(props()?.overlay);
     const width = this.size.width / zoom, height = this.size.height / zoom;
-    const card = this.card();
+    const card = this.card(), compact = width < COMPACT;
     const beside = Boolean(card) && width >= 760; // else the details take the place of the page
     const inner = width - (beside ? DETAILS : 0);
-    const page = this.page === "settings" ? this.settings(t, inner) : this.loops(t, inner, height);
+    const page = this.page === "settings" ? this.settings(t, inner) : this.loops(t, inner, height, compact);
     return v_flex().id("mobius").size_full().min_h(0).overflow_hidden().bg(floating ? t.popover : t.background)
       .text_color(t.foreground).text_size(13).when(floating, el => el.rounded(8))
       .track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") this.escape(cx); })
-      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_size_change((size, cx) => this.resized(size, cx))
       .child(this.header(t, width < 560, floating))
       .child(div().flex().flex_row().items_stretch().flex_1().min_h(0)
         .when(!card || beside, el => el.child(page))
-        .when(Boolean(card), el => el.child(this.details(t, card, beside))));
+        .when(Boolean(card), el => el.child(this.details(t, card, beside, compact))));
   }
 
   header(t, narrow, floating) {
@@ -181,9 +215,9 @@ export default class Mobius extends View {
         .when(!active, el => el.hover(s => s.text_color(t.foreground)))
         .on_click((_e, cx) => this.show(page, cx)).child(label);
     };
-    const counts = gradeCounts(outerCards(this.data.board));
-    const chips = () => counts.map(({ text, tone, count }) => div().flex_none().px(6).rounded(4).bg(tint(t[tone], "26"))
-      .text_size(11).line_height("18px").font_medium().text_color(text === "Ungraded" ? t.muted : t[tone]).child(`${count} ${text === "Ungraded" ? "ungraded" : text}`));
+    const groups = gradeGroups(outerCards(this.data.board));
+    const chips = () => groups.map(({ text, tone, cards }) => div().flex_none().px(6).rounded(4).bg(tint(t[tone], "26"))
+      .text_size(11).line_height("18px").font_medium().text_color(text === "Ungraded" ? t.muted : t[tone]).child(`${cards.length} ${text === "Ungraded" ? "ungraded" : text}`));
     return v_flex().flex_none().border_b(1).border_color(t.border)
       .child(h_flex().h(42).pl(PAD).pr(8).gap(10).items_center()
         .child(div().flex_none().text_size(14).font_semibold().child("mobius"))
@@ -191,7 +225,7 @@ export default class Mobius extends View {
         .child(div().flex_1())
         .when(!narrow, el => el.child(h_flex().flex_none().gap(6).children(chips())))
         .when(floating, el => el.child(this.closeButton(t, "close", "Close the board", () => closeOverlay(props().overlay)))))
-      .when(narrow && counts.length > 0, el => el.child(h_flex().flex_wrap().px(PAD).pb(8).gap(6).children(chips())));
+      .when(narrow && groups.length > 0, el => el.child(h_flex().flex_wrap().px(PAD).pb(8).gap(6).children(chips())));
   }
 
   closeButton(t, id, label, action) {
@@ -207,23 +241,26 @@ export default class Mobius extends View {
       .text_size(12).line_height("18px").text_color(n.bad ? t.foreground : t.muted).child(n.text);
   }
 
-  loops(t, width, height) {
+  loops(t, width, height, compact) {
     const { board } = this.data, line = this.notice(t);
     const ingesters = board?.ingesters ?? [];
     return v_flex().flex_1().min_w(0).min_h(0)
       // As high as its rows, but many of them must leave space for the board.
       .when(ingesters.length > 0, el => el.child(div().flex_none().relative()
         .child(v_flex().id("ingesters").max_h(Math.max(80, height * 0.3)).overflow_y_scroll()
-          .children(ingesters.map(ing => this.strip(t, ing, width < 680))))
+          .children(ingesters.map(ing => this.strip(t, ing, width < 680, compact))))
         .child(Scrollbar.vertical("ingesters").absolute().inset_0())))
-      .child(v_flex().flex_1().min_h(0).p(PAD).gap(8)
+      .when(compact, el => el
+        .when(Boolean(line), el => el.child(div().flex_none().px(PAD).pt(10).child(line)))
+        .when(Boolean(board), el => el.child(this.list(t)).child(this.laneCounts(t))))
+      .when(!compact, el => el.child(v_flex().flex_1().min_h(0).p(PAD).gap(8)
         .when(Boolean(line), el => el.child(line))
         .when(Boolean(board), el => el
           .child(this.board(t, width - 2 * PAD))
-          .child(div().flex_none().text_size(11).text_color(t.dim).child("Inner loop not built yet"))));
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("Inner loop not built yet")))));
   }
 
-  strip(t, ingester, narrow) {
+  strip(t, ingester, narrow, compact) {
     const s = status(ingester, this.starting.has(ingester.run_name), Date.now()), color = t[s.tone];
     const next = `Next run: ${s.next}`, last = `Last result: ${s.result}`;
     const text = value => div().text_size(11.5).text_color(t.muted).child(value);
@@ -239,7 +276,10 @@ export default class Mobius extends View {
           .disabled(s.disabled)
           .when(!s.disabled, el => el.cursor_pointer().hover(h => h.bg(t.hover)))
           .on_click((_e, cx) => this.run(ingester, cx)).child(s.button)))
-      .when(narrow, el => el.child(text(`${next} · ${last}`).w_full().truncate()))
+      .when(narrow && !compact, el => el.child(text(`${next} · ${last}`).w_full().truncate()))
+      .when(compact, el => el.child(h_flex().w_full().gap(8).justify_between()
+        .child(text(`Next: ${s.next}`).flex_none())
+        .child(text(s.result).text_size(11).text_color(t.dim).min_w(0).truncate())))
       .when(Boolean(s.error), el => el.child(div().w_full().max_h(34).overflow_hidden().text_size(11.5).line_height("17px").text_color(t.blocked).child(s.error)));
   }
 
@@ -284,6 +324,43 @@ export default class Mobius extends View {
         .child(small(card.source_ref || "").min_w(0).truncate().text_color(t.dim)));
   }
 
+  // The compact view: every card in one list, the most urgent grade first.
+  list(t) {
+    const groups = gradeGroups(outerCards(this.data.board));
+    return div().id("list").flex_1().min_h(60).overflow_y_scrollbar().track_scroll(this.scroll)
+      .child(v_flex().w_full().px(6).pb(8)
+        .when(groups.length === 0, el => el.child(div().px(6).py(12).text_size(12).text_color(t.dim).child("Nothing found yet.")))
+        .children(groups.map(({ text, tone, cards }) => v_flex().flex_none().w_full().pt(12).gap(1)
+          .child(h_flex().w_full().px(6).pb(4).gap(6).items_center().text_size(11)
+            .child(div().flex_none().font_semibold().text_color(text === "Ungraded" ? t.muted : t[tone]).child(text.toUpperCase()))
+            .child(div().flex_none().text_color(t.muted).child(String(cards.length)))
+            .child(div().flex_1().h(1).bg(t.border)))
+          .children(cards.map(card => this.listRow(t, card))))));
+  }
+
+  listRow(t, card) {
+    const { text, tone } = grade(card), age = updated(card, Date.now());
+    const open = this.last === card.id, urgent = text === "P0";
+    return h_flex().id(`card-${card.id}`).flex_none().w_full().px(6).py(6).gap(8).items_start().rounded(6).cursor_pointer()
+      .when(open || urgent, el => el.bg(urgent ? tint(t.blocked, open ? "33" : "14") : t.selected))
+      .when(!open, el => el.hover(s => s.bg(urgent ? tint(t.blocked, "26") : t.hover)))
+      .on_click((_e, cx) => this.select(card.id, cx))
+      .child(dot(t[tone]).mt(5))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        // Two lines; the app has no ellipsis for more than one.
+        .child(div().w_full().max_h(34).overflow_hidden().text_size(12.5).line_height("17px").font_medium().child(card.title || "Untitled"))
+        .child(h_flex().w_full().gap(8).justify_between().text_size(11).text_color(t.dim)
+          .child(div().min_w(0).truncate().child(card.source_ref || ""))
+          .child(div().flex_none().child(age))));
+  }
+
+  laneCounts(t) {
+    const counts = [`${OUTER.title} ${outerCards(this.data.board).length}`, ...INNER.map(lane => `${lane.title} 0`)];
+    return v_flex().flex_none().w_full().px(PAD).py(7).gap(2).border_t(1).border_color(t.border).text_size(11).line_height("16px")
+      .child(div().w_full().text_color(t.muted).child(counts.join(" · ")))
+      .child(div().w_full().text_color(t.dim).child("Inner loop not built yet"));
+  }
+
   badge(t, card) {
     const { text, tone } = grade(card);
     return div().flex_none().px(6).rounded(4).bg(tint(t[tone], "26")).text_color(text === "Ungraded" ? t.muted : t[tone])
@@ -294,16 +371,19 @@ export default class Mobius extends View {
     return el.font_family(settings().font_family ?? "JetBrains Mono").text_size(size);
   }
 
-  details(t, card, beside) {
+  details(t, card, beside, compact) {
     const { text } = grade(card);
     const label = value => div().pt(10).text_size(11).font_semibold().text_color(t.muted).child(value);
     const body = value => div().w_full().text_size(12.5).line_height("19px").child(value);
     return v_flex().min_h(0)
       .when(beside, el => el.flex_none().w(DETAILS).border_l(1).border_color(t.border))
       .when(!beside, el => el.flex_1().min_w(0))
-      .child(h_flex().flex_none().h(40).pl(PAD).pr(8).items_center().justify_between().border_b(1).border_color(t.border)
-        .child(div().font_medium().child("Card details"))
-        .child(this.closeButton(t, "details-close", "Close details", (_e, cx) => this.select(null, cx))))
+      .child(h_flex().flex_none().h(40).pl(PAD).pr(8).gap(8).items_center().border_b(1).border_color(t.border)
+        .when(compact, el => el.child(Button.new("details-back").flex().items_center().flex_none().h(24).px(8).ml(-8).rounded(5).cursor_pointer()
+          .text_size(12).font_medium().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.select(null, cx)).child("← Back")))
+        .child(div().flex_1().font_medium().child("Card details"))
+        .when(!compact, el => el.child(this.closeButton(t, "details-close", "Close details", (_e, cx) => this.select(null, cx)))))
       // The id has the card, so another card starts at its top.
       .child(scrolling(`details-${card.id}`, v_flex().w_full().p(PAD).gap(4)
         .child(div().w_full().text_size(15).line_height("21px").font_semibold().child(card.title || "Untitled"))

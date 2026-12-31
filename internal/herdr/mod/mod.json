@@ -5,9 +5,15 @@
   "overlay": { "kind": "dialog", "width": 0.9, "height": 0.88 },
   "palette": [
     {
-      "title": "mobius board",
-      "command": "mod.open",
-      "args": { "name": "mobius" },
+      "title": "mobius board beside the terminal",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "mobius", "props": { "beside": true } },
+      "words": "mobius strip outer loop loops ingesters issues grades kanban dashboard settings split pane"
+    },
+    {
+      "title": "mobius board in a tab",
+      "command": "tab.new",
+      "args": { "name": "mobius", "mod": "mobius" },
       "words": "mobius strip outer loop loops ingesters issues grades kanban dashboard settings"
     }
   ]

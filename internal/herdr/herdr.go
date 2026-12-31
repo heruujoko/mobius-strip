@@ -184,9 +184,10 @@ func (m *Manager) Install(ctx context.Context) error {
 	fmt.Fprint(m.Out, `Installed the mobius board in the herdr app.
 
 To open it, press ctrl-shift-p for the command palette and type "mobius".
+It offers the board beside the terminal and in a tab.
 To open it with a key, add this to the "global" section of keys.json:
 
-  "ctrl-shift-m": "mod.open:mobius"
+  "ctrl-shift-m": {"command": "pane.split", "args": {"direction": "right", "mod": "mobius", "props": {"beside": true}}}
 
 `)
 	return nil

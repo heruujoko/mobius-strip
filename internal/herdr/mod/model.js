@@ -96,13 +96,15 @@ const GRADES = { P0: "blocked", P1: "working", P2: "accent", P3: "muted" };
 export const grade = card => Object.hasOwn(GRADES, card.grade)
   ? { text: card.grade, tone: GRADES[card.grade] } : { text: "Ungraded", tone: "dim" };
 
-// The grades that exist, most urgent first: { text, tone, count }.
-export function gradeCounts(cards) {
-  const counts = new Map();
-  for (const { text, tone } of cards.map(grade)) {
-    counts.set(text, { text, tone, count: (counts.get(text)?.count ?? 0) + 1 });
+// The grades that exist, most urgent first: { text, tone, cards }.
+export function gradeGroups(cards) {
+  const groups = new Map();
+  for (const card of cards) {
+    const { text, tone } = grade(card);
+    if (!groups.has(text)) groups.set(text, { text, tone, cards: [] });
+    groups.get(text).cards.push(card);
   }
-  return [...counts.values()].sort((a, b) => a.text < b.text ? -1 : 1); // "P…" before "Ungraded"
+  return [...groups.values()].sort((a, b) => a.text < b.text ? -1 : 1); // "P…" before "Ungraded"
 }
 
 export const isWebAddress = url => /^https?:\/\/[^\s/?#]/i.test(url ?? "");

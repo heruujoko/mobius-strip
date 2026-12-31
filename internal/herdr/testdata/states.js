@@ -29,6 +29,7 @@ export const settings = () => ({
 const data = () => ({ board: board(), settings: settings(), raw: "" });
 const problem = kind => ({ problem: new Problem(kind, "details") });
 const wide = { size: { width: 1400, height: 900 } }, narrow = { size: { width: 360, height: 600 } };
+const sized = width => ({ size: { width, height: 800 } });
 
 export const states = {
   loading: () => ({}),
@@ -48,5 +49,15 @@ export const states = {
   output: () => problem("output"),
   empty: () => ({ data: { board: { ...board(), columns: null, auto_signal_inner: true }, settings: settings() } }),
   nothingEnabled: () => ({ data: { board: { columns: [], ingesters: null }, settings: null }, page: "settings" }),
+  compact300: () => ({ ...sized(300), data: data(), last: "b" }),
+  compact400: () => ({ ...sized(400), data: data() }),
+  compact639: () => ({ ...sized(639), data: data() }),
+  wide1200: () => ({ ...sized(1200), data: data() }),
+  compactDetails: () => ({ ...sized(300), data: data(), selected: "b" }),
+  compactLoading: () => sized(300),
+  compactMissing: () => ({ ...sized(300), ...problem("missing") }),
+  compactOffline: () => ({ ...sized(300), data: data(), ...problem("unreachable") }),
+  compactEmpty: () => ({ ...sized(300), data: { board: { ...board(), columns: [] }, settings: settings() } }),
+  compactNothingEnabled: () => ({ ...sized(300), data: { board: { columns: [], ingesters: [] }, settings: settings() } }),
   odd: () => ({ data: { board: { columns: [{ id: "outer", cards: [{ id: "x", grade: "constructor" }] }], ingesters: [{ name: "x", run_name: "x" }] }, settings: {} } }),
 };
