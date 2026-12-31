@@ -86,13 +86,18 @@ Do not make the dashboard public. It shows issue text, which may come from priva
 
 ## The herdr app plugin
 
-Open the command palette (`ctrl-shift-p` by default) and choose **mobius board**. The board floats over the window; `Esc` or the × closes it.
+Open the command palette (`ctrl-shift-p` by default) and type "mobius". It offers two places:
 
-To open it with a key, add this line to the `global` section of `~/.config/herdr-app/keys.json`. mobius does not change that file itself.
+- **Beside the terminal:** a narrow pane on the right with one list, grouped by grade. Drag its border to change the width; from about 640 px it shows the lanes.
+- **In a tab:** the full board with all lanes.
+
+To open it beside the terminal with a key, add this line to the `global` section of `~/.config/herdr-app/keys.json`. mobius does not change that file itself.
 
 ```json
-"ctrl-shift-m": "mod.open:mobius",
+"ctrl-shift-m": {"command": "pane.split", "args": {"direction": "right", "mod": "mobius", "props": {"beside": true}}},
 ```
+
+Each use opens another board. Colours follow your herdr theme.
 
 | Command | Effect |
 |---|---|
