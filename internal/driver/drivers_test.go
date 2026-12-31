@@ -110,7 +110,7 @@ func TestClaudeDriver_BuildsHeadlessCommandWithMobiusEnv(t *testing.T) {
 	if sp.name != "claude" {
 		t.Fatalf("expected binary claude, got %q", sp.name)
 	}
-	wantSpawnArgs := []string{"-p", "Fix the bug", "--output-format", "stream-json", "--model", "sonnet"}
+	wantSpawnArgs := []string{"-p", "Fix the bug", "--output-format", "stream-json", "--verbose", "--model", "sonnet"}
 	if !slices.Equal(sp.args, wantSpawnArgs) {
 		t.Fatalf("spawn args mismatch:\ngot:  %v\nwant: %v", sp.args, wantSpawnArgs)
 	}
@@ -136,7 +136,7 @@ func TestClaudeDriver_BuildsHeadlessCommandWithMobiusEnv(t *testing.T) {
 
 	// Verify Resume argv
 	rs := captured[1]
-	wantResumeArgs := []string{"-p", "Continue from checkpoint", "--resume", "sess_c1", "--output-format", "stream-json", "--model", "sonnet"}
+	wantResumeArgs := []string{"-p", "Continue from checkpoint", "--resume", "sess_c1", "--output-format", "stream-json", "--verbose", "--model", "sonnet"}
 	if !slices.Equal(rs.args, wantResumeArgs) {
 		t.Fatalf("resume args mismatch:\ngot:  %v\nwant: %v", rs.args, wantResumeArgs)
 	}

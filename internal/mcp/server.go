@@ -56,6 +56,7 @@ func DefaultsFromEnv() SessionDefaults {
 }
 
 type Server struct {
+	ingester *ingesterClient
 	mu       sync.Mutex
 	client   *ipc.Client
 	defaults SessionDefaults
@@ -238,7 +239,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) *rpcResponse
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"tools": toolDefinitions(),
+				"tools": s.tools(),
 			},
 		}
 
@@ -282,7 +283,17 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) *rpcResponse
 	}
 }
 
+func (s *Server) tools() []toolDefinition {
+	if s.ingester != nil {
+		return ingesterToolDefinitions()
+	}
+	return toolDefinitions()
+}
+
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) toolCallResult {
+	if s.ingester != nil {
+		return s.ingester.call(ctx, name, rawArgs)
+	}
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		rawArgs = json.RawMessage(`{}`)
 	}

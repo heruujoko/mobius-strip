@@ -1,0 +1,67 @@
+# Outer loop runbook
+
+The outer loop runs Claude to fetch issues, grade them P0–P3, and show them on a local board. Cards stay in Outer; the inner loop handoff is not built yet, even when `auto_signal_inner` is enabled.
+
+## First setup
+
+Install Go 1.26 or later, Claude Code, and the GitHub CLI (`gh`). Sign in to Claude Code and run `gh auth login` with an account that can read the repositories you choose. Build the daemon:
+
+```sh
+go build -o ./bin/mobius ./cmd/mobius
+```
+
+Create `~/.mobius/ingesters/github-issues/ingester.toml` with your repositories:
+
+```toml
+enabled = true
+
+[settings]
+repos = ["owner/repo"]
+```
+
+The built-in GitHub ingester is disabled until you enable it and set at least one repository. It defaults to a 15-minute schedule, the `sonnet` model, and the allowed commands `gh issue list` and `gh issue view`.
+
+Run `./bin/mobius outer` and open <http://127.0.0.1:7745>. The dashboard shows each ingester's state and a **Run now** button. Ctrl-C stops the daemon and its running agents. It can run alongside `mobius daemon`; it uses its own socket and database.
+
+## Desktop window
+
+The window is optional and uses a separate binary. On Ubuntu install `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`, then build:
+
+```sh
+cd desktop
+go build -tags desktop,production,webkit2_41 -o mobius-desktop .
+./mobius-desktop
+```
+
+On macOS, build with `CGO_LDFLAGS="-framework UniformTypeIdentifiers" go build -tags desktop,production -o mobius-desktop .` instead. Start the outer daemon first. The window reconnects if the daemon is unavailable; closing it leaves the daemon running. Use `--url http://127.0.0.1:7745` to choose a different loopback address. If the daemon requires a token, set `MOBIUS_API_TOKEN` for the window.
+
+## Settings and defaults
+
+The daemon reads `~/.mobius/mobius.toml`. Its `[outer]` defaults are:
+
+```toml
+[outer]
+auto_signal_inner = false
+http_addr = "127.0.0.1:7745"
+socket_path = "~/.mobius/outer.sock"
+db_path = "~/.mobius/outer.db"
+run_timeout = "5m"
+max_runs_per_hour = 30
+grading_model = "sonnet"
+```
+
+The hourly limit counts fetch and grade runs. When the limit is tight, the least recently run source goes first. After a fetch, a source with ungraded problems is graded before it fetches again. Settings are reloaded before the next scheduling decision. The dashboard's Settings page shows the effective values and whether instructions are defaults or overrides.
+
+Built-in defaults ship in the binary. To change the GitHub ingester, add keys to `~/.mobius/ingesters/github-issues/ingester.toml`; omitted keys keep their defaults. Replace its instructions by creating `~/.mobius/ingesters/github-issues/SKILL.md`. Replace the grading rules for all ingesters by creating `~/.mobius/grading.md`. Each Markdown override replaces the whole built-in file. The built-in grading rules classify security and severe blocking issues as P0, high-impact features or bugs as P1, improvements as P2, and small tweaks or documentation as P3.
+
+## Create an ingester
+
+Run `mobius ingester list` to see ingesters and errors. Run `mobius ingester new <name>` to create a disabled ingester from the GitHub template without overwriting existing files. Edit `~/.mobius/ingesters/<name>/ingester.toml` and `SKILL.md` for the source, its CLI, and the problems to submit. Choose the smallest read-only `allowed_commands` list that works. Names use lowercase letters, digits, and hyphens; schedules must be at least one minute.
+
+Run `mobius ingester test <name>` to perform a real fetch into a temporary database and print the problems without saving them to the real database. It works while the ingester is disabled and uses Claude quota. Check the output, then set `enabled = true` when ready. The `create-ingester` Claude skill can guide this process. Keep tokens out of these files; the ingester uses the CLI's existing login.
+
+## Access, accuracy, and cost
+
+Each run uses Claude quota. A fetch that finds ungraded problems also starts a grading run, which uses more quota. In a live test on 2026-12-31 with `sonnet`, a first run that fetched and graded five issues was reported as about $0.18, and a run that found nothing new as about $0.02. At the default 15-minute schedule, idle checks alone would come to roughly $1.70 a day. The figures are Claude's own estimates; on a subscription, runs count towards your usage limits instead. Set a longer `schedule` to use less. Issue text is sent to Claude for grading. An ingester can read whatever its CLI login can access, public or private. Repository settings and instructions guide the agent but are not a hard access boundary. Use a limited login and narrow allowed commands if needed.
+
+Card text is copied by an agent and may be incomplete or inaccurate; the linked issue is the source of truth. Failed grading leaves a card ungraded for a later retry. A closed issue leaves the board after the next successful check.

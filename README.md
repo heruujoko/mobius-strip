@@ -2,6 +2,20 @@
 
 `mobius-strip` is a single-binary Go orchestration daemon, hook shim, and stdio MCP server that connects **Claude Code** and **Antigravity (`agy`)** agents in a continuous Möbius feedback loop: external signals flow into an Outer Loop, pass through a Policy Gate into an Inner Loop with quota-magazine-aware routing, execute across live coding harnesses, and close the loop back to origin channels with `DeliveryOut`.
 
+## Outer loop
+
+The outer loop fetches issues on a schedule, grades them with Claude, and shows them on a local board. Each run uses Claude quota.
+
+```sh
+go build -o ./bin/mobius ./cmd/mobius
+mkdir -p ~/.mobius/ingesters/github-issues
+printf 'enabled = true\n[settings]\nrepos = ["owner/repo"]\n' > ~/.mobius/ingesters/github-issues/ingester.toml
+./bin/mobius outer
+# Open http://127.0.0.1:7745 in your browser
+```
+
+Replace `owner/repo` and sign in to Claude Code and `gh` first. This setup overwrites the GitHub ingester settings file if it already exists. See the [outer loop runbook](docs/runbooks/outer-loop.md) for the desktop window, custom ingesters, and access and cost details.
+
 ## Architecture
 
 ```text

@@ -30,6 +30,7 @@ const (
 	SignalIngested  SignalStatus = "ingested"
 	SignalClustered SignalStatus = "clustered"
 	SignalDismissed SignalStatus = "dismissed"
+	SignalClosed    SignalStatus = "closed"
 )
 
 type SourceTrust string
@@ -47,7 +48,35 @@ type TriageAssessment struct {
 	Reasons            []string    `json:"reasons,omitempty"`
 }
 
+type Grade string
+
+func (g Grade) Valid() bool {
+	switch g {
+	case "P0", "P1", "P2", "P3":
+		return true
+	default:
+		return false
+	}
+}
+
+type OuterRun struct {
+	ID         string     `json:"id"`
+	Ingester   string     `json:"ingester"`
+	Kind       string     `json:"kind"`
+	Status     string     `json:"status"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	Found      int        `json:"found"`
+	CostUSD    float64    `json:"cost_usd"`
+	Error      string     `json:"error,omitempty"`
+}
+
 type SignalIn struct {
+	Ingester           string            `json:"ingester,omitempty"`
+	URL                string            `json:"url,omitempty"`
+	Revision           string            `json:"revision,omitempty"`
+	Grade              Grade             `json:"grade,omitempty"`
+	GradeReason        string            `json:"grade_reason,omitempty"`
 	ID                 string            `json:"id"`
 	IdempotencyKey     string            `json:"idempotency_key"`
 	Source             string            `json:"source"`

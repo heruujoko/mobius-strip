@@ -21,6 +21,16 @@ type SpawnSpec struct {
 	SocketPath string
 	Timeout    time.Duration
 	ExtraEnv   []string
+	Stdin      string
+	Restricted *RestrictedClaude
+}
+
+// RestrictedClaude configures a Claude run with no built-in tools or personal settings.
+type RestrictedClaude struct {
+	SystemPrompt string
+	MCPConfig    string
+	AllowedTools []string
+	JSONSchema   string
 }
 
 // RunResult captures the terminal outcome of a headless harness execution.
@@ -28,6 +38,7 @@ type RunResult struct {
 	SessionID   string
 	ExitCode    int
 	Output      string
+	ResultLine  string // Final Claude result, independent of the output cap.
 	RateLimited bool
 	ResetAt     *time.Time
 	Err         error

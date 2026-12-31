@@ -241,6 +241,11 @@ func (h *mockRunHandle) Cancel() error {
 
 func cloneSpec(s SpawnSpec) SpawnSpec {
 	cp := s
+	if s.Restricted != nil {
+		r := *s.Restricted
+		r.AllowedTools = append([]string(nil), s.Restricted.AllowedTools...)
+		cp.Restricted = &r
+	}
 	if len(s.ExtraEnv) > 0 {
 		cp.ExtraEnv = make([]string, len(s.ExtraEnv))
 		copy(cp.ExtraEnv, s.ExtraEnv)

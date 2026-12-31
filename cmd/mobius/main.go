@@ -57,10 +57,14 @@ func run(args []string) int {
 		return runDoctor(args[1:])
 	case "daemon":
 		return runDaemon(args[1:])
+	case "outer":
+		return runOuter(args[1:])
 	case "hook":
 		return runHook(args[1:])
 	case "mcp":
 		return runMCP(args[1:])
+	case "ingester":
+		return runIngester(args[1:])
 	case "status":
 		return runStatus(args[1:])
 	case "arsenal":
@@ -90,8 +94,10 @@ Commands:
   init     Guided global setup (~/.mobius/), plugin extraction, and opt-in harness wiring
   doctor   Read-only diagnostics, zero-token smoke checks, and optional --live-llm probe
   daemon   Start the local mobiusd daemon (Unix socket + HTTP/WS API + optional managers)
+  outer    Start the outer loop daemon and dashboard
   hook     Execute the fast PreToolUse / PostToolUse hook shim for Claude Code or agy
   mcp      Run the stdio JSON-RPC 2.0 MCP server bridging agents to mobiusd
+  ingester List, create, or test an ingester
   status   Show daemon health, work items, tasks, awaiting gates, and deliveries
   arsenal  Show live Arsenal capacity, quota magazines, and global WIP slots
   watch    Tail live WebSocket bus events from mobiusd as NDJSON
@@ -406,6 +412,7 @@ func runMCP(args []string) int {
 	fs.SetOutput(os.Stderr)
 
 	socketPath := fs.String("socket", "", "Unix domain socket path (overrides MOBIUS_SOCK)")
+	ingesterRun := fs.String("ingester-run", "", "Expose fetch tools for an active outer run")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -416,8 +423,17 @@ func runMCP(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	client := ipc.NewUnixClient(resolveSocketPath(*socketPath), 10*time.Second)
-	srv := mcp.NewServer(client, mcp.DefaultsFromEnv())
+	var srv *mcp.Server
+	if *ingesterRun != "" {
+		if strings.TrimSpace(*socketPath) == "" {
+			fmt.Fprintln(os.Stderr, "mobius mcp: --ingester-run requires --socket")
+			return 2
+		}
+		srv = mcp.NewIngesterServer(*socketPath, *ingesterRun)
+	} else {
+		client := ipc.NewUnixClient(resolveSocketPath(*socketPath), 10*time.Second)
+		srv = mcp.NewServer(client, mcp.DefaultsFromEnv())
+	}
 	if err := srv.Serve(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "mobius mcp: %v\n", err)
 		return 1
