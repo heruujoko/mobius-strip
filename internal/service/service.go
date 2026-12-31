@@ -224,7 +224,7 @@ func ResolveExecutable(in ResolveInput) (string, error) {
 		exe = started
 	}
 	if goRunPath.MatchString(exe) || goRunPath.MatchString(real) {
-		return "", errors.New("this program was built by \"go run\" and its file is temporary; build or install mobius first, then run \"mobius service install\" from the installed program")
+		return "", errors.New("this program was built by \"go run\" and its file is temporary; build or install mobius first, then repeat this command with the installed program")
 	}
 	return exe, nil
 }

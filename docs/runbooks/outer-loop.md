@@ -23,6 +23,22 @@ The built-in GitHub ingester is disabled until you enable it and set at least on
 
 Run `./bin/mobius outer` and open <http://127.0.0.1:7745>. The dashboard shows each ingester's state and a **Run now** button. Ctrl-C stops the daemon and its running agents. It can run alongside `mobius daemon`; it uses its own socket and database.
 
+## Board in the terminal
+
+`mobius board` shows the same board and settings in a terminal, also over SSH. Start the outer daemon first; the board reconnects if the daemon is unavailable.
+
+| Key | Action |
+|---|---|
+| Arrows or `h` `j` `k` `l` | Move between columns and cards, or scroll |
+| `Enter` | Show the card's details |
+| `o` | Open the source in the browser of the machine that runs the board |
+| `r` | Run an ingester now |
+| `Tab` | Switch between Loops and Settings |
+| `Esc` | Go back; on the board, quit |
+| `q` | Quit |
+
+It connects to `outer.http_addr`, or to another loopback address with `--url`. If the daemon requires a token, the board uses `MOBIUS_API_TOKEN` or `daemon.api_token`. For scripts, `mobius board --json` prints the board and settings, and `mobius board --run NAME` starts an ingester. To open the board inside the herdr app, see the [install guide](install.md#the-herdr-app-plugin).
+
 ## Desktop window
 
 The window is optional and uses a separate binary. On Ubuntu install `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`, then build:

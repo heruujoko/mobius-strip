@@ -133,8 +133,17 @@ as_user sh -c '
 	. /etc/os-release && echo "$PRETTY_NAME, user $(id -un), no screen, Go or compiler"
 ' || die "the container is not a clean test machine"
 
+step "Ask for the herdr UI without the herdr app"
+if out=$(run_installer -s -- --ui herdr 2>&1); then
+	die "--ui herdr succeeded without the herdr app: $out"
+fi
+[[ $out == *"the herdr app was not found"* ]] || die "unexpected error: $out"
+as_user sh -c '[ ! -e .local ] && [ ! -e .mobius ]' || die "the failed install changed something"
+
 step "Install with: sh < install.sh"
-run_installer || die "the installer failed"
+out=$(run_installer) || die "the installer failed: $out"
+printf '%s\n' "$out"
+[[ $out == *"installing headless"*"UI: headless"* ]] || die "the first install without a terminal is not headless"
 got=$(as_user .local/bin/mobius version)
 [ "$got" = "mobius $version" ] || die "expected 'mobius $version', got '$got'"
 as_user test ! -e .local/bin/mobius-desktop || die "the window was installed without a screen"
@@ -165,7 +174,25 @@ if as_user curl -sS -o /dev/null "$dashboard/" 2>/dev/null; then
 	die "the dashboard still answers"
 fi
 
+step "Switch to the herdr app plugin and back"
+as_user mkdir -p .config/herdr-app # all that the installer asks of the app
+out=$(run_installer -s -- --ui herdr) || die "switching to the plugin failed: $out"
+printf '%s\n' "$out"
+[[ $out == *"UI: herdr app plugin"* ]] || die "the plugin is not the UI"
+as_user .local/bin/mobius herdr status || die "the plugin is not complete"
+mod=.config/herdr-app/mods/mobius
+[ "$(as_user cat $mod/config.js)" = 'export const MOBIUS = "/home/tester/.local/bin/mobius";' ] || die "the plugin has the wrong path"
+out=$(as_user .local/bin/mobius board --json) && die "the board answers without a daemon: $out"
+[[ $out == *'"kind":"unreachable"'* ]] || die "unexpected board: $out"
+run_installer -s -- --ui headless || die "switching back failed"
+as_user test ! -e $mod || die "the plugin is left"
+
 step "Uninstall"
+run_installer -s -- --ui herdr >/dev/null || die "installing the plugin again failed"
+as_user rm .local/bin/mobius # the plugin must go without it
+run_installer -s -- --uninstall || die "uninstalling the plugin without mobius failed"
+as_user test ! -e $mod || die "the plugin is left without mobius"
+run_installer >/dev/null || die "installing again failed"
 before=$(as_user find .mobius | sort)
 run_installer -s -- --uninstall || die "uninstalling failed"
 as_user sh -c '[ ! -e .local/bin/mobius ] && [ ! -e .local/bin/mobius-desktop ]' || die "a program is left"

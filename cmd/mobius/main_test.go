@@ -79,10 +79,10 @@ func TestVersionCommand(t *testing.T) {
 	}
 }
 
-func TestRootUsageListsVersionAndService(t *testing.T) {
+func TestRootUsageListsCommands(t *testing.T) {
 	var buf bytes.Buffer
 	printRootUsage(&buf)
-	for _, want := range []string{"version", "service"} {
+	for _, want := range []string{"version", "service", "board", "herdr"} {
 		if !strings.Contains(buf.String(), "  "+want) {
 			t.Errorf("root usage missing %q", want)
 		}
