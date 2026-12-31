@@ -101,12 +101,19 @@ func (m *Manager) installSystemd(ctx context.Context) error {
 	if err := m.systemctl(ctx, "restart", UnitName); err != nil {
 		return fmt.Errorf("%w\nThe service file %s is written and the service is enabled but not started. See \"journalctl --user -u mobius-outer\", then run \"mobius service install\" again", err, path)
 	}
-	if _, stderr, err := m.Runner.Run(ctx, "loginctl", "enable-linger", m.User); err != nil {
+	if _, stderr, err := m.Runner.Run(ctx, "loginctl", "enable-linger", m.User); err != nil && !m.lingerEnabled(ctx) {
 		fmt.Fprintf(m.Err, "warning: %v\nThe service is running, but it stops when you log out and does not start at boot. To change that, run:\n  sudo loginctl enable-linger %s\n",
 			commandError("loginctl enable-linger", stderr, err), m.User)
 	}
 	fmt.Fprintf(m.Out, "Installed and started the mobius service (%s).\nLogs: journalctl --user -u mobius-outer\n", path)
 	return nil
+}
+
+// lingerEnabled reports whether lingering is known to be on. Without polkit,
+// enable-linger is refused even then.
+func (m *Manager) lingerEnabled(ctx context.Context) bool {
+	stdout, _, err := m.Runner.Run(ctx, "loginctl", "show-user", m.User, "--property=Linger", "--value")
+	return err == nil && strings.TrimSpace(stdout) == "yes"
 }
 
 func (m *Manager) uninstallSystemd(ctx context.Context, path string) error {

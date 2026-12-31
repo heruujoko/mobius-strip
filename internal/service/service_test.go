@@ -300,19 +300,57 @@ func TestLinuxInstallHonoursXDGConfigHome(t *testing.T) {
 	}
 }
 
-func TestLinuxInstallLingerFailureIsWarning(t *testing.T) {
-	h := newHarness(t, "linux")
-	h.runner.handler = func(call string) (string, string, error) {
-		if strings.HasPrefix(call, "loginctl") {
-			return "", "Interactive authentication required.", errors.New("exit status 1")
-		}
-		return "", "", nil
+func TestLinuxInstallLingerFailure(t *testing.T) {
+	const showUser = "loginctl show-user alice --property=Linger --value"
+	failed := errors.New("exit status 1")
+	cases := []struct {
+		name    string
+		stdout  string
+		showErr error
+		warn    bool
+	}{
+		{"already on", "yes\n", nil, false},
+		{"off", "no\n", nil, true},
+		{"unknown", "", failed, true},
+		{"failed with output", "yes\n", failed, true},
 	}
-	if err := h.m.Install(context.Background()); err != nil {
-		t.Fatalf("a lingering failure must not fail install: %v", err)
-	}
-	if !strings.Contains(h.errw.String(), "sudo loginctl enable-linger alice") {
-		t.Errorf("warning must name the manual command, got %q", h.errw.String())
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, "linux")
+			h.runner.handler = func(call string) (string, string, error) {
+				switch call {
+				case "loginctl enable-linger alice":
+					return "", "Could not enable linger: Access denied", failed
+				case showUser:
+					return c.stdout, "", c.showErr
+				}
+				return "", "", nil
+			}
+			if err := h.m.Install(context.Background()); err != nil {
+				t.Fatalf("a lingering failure must not fail install: %v", err)
+			}
+			wantCalls := []string{
+				"systemctl --user daemon-reload",
+				"systemctl --user enable " + UnitName,
+				"systemctl --user restart " + UnitName,
+				"loginctl enable-linger alice",
+				showUser,
+			}
+			if strings.Join(h.runner.calls, "|") != strings.Join(wantCalls, "|") {
+				t.Errorf("calls = %v, want %v", h.runner.calls, wantCalls)
+			}
+			if !c.warn {
+				if h.errw.Len() != 0 {
+					t.Errorf("no warning expected, got %q", h.errw.String())
+				}
+				return
+			}
+			for _, want := range []string{"Access denied", "stops when you log out", "sudo loginctl enable-linger alice"} {
+				if !strings.Contains(h.errw.String(), want) {
+					t.Errorf("warning must contain %q, got %q", want, h.errw.String())
+				}
+			}
+		})
 	}
 }
 
