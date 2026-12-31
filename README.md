@@ -8,7 +8,7 @@
 curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh
 ```
 
-For Linux and macOS, available once the first release is published. The daemon runs on its own, including on a server with no screen; the desktop window is optional. See the [install guide](docs/runbooks/install.md) for options, a VPS walkthrough, upgrades and uninstalling.
+For Linux and macOS, available once the first release is published. The installer asks which UI you want: a desktop window, a [herdr](https://herdr.dev) plugin, or headless for a server with no screen. Run it again to switch. See the [install guide](docs/runbooks/install.md) for options, a VPS walkthrough, upgrades and uninstalling.
 
 ## Outer loop
 
@@ -22,7 +22,7 @@ printf 'enabled = true\n[settings]\nrepos = ["owner/repo"]\n' > ~/.mobius/ingest
 # Open http://127.0.0.1:7745 in your browser
 ```
 
-Replace `owner/repo` and sign in to Claude Code and `gh` first. This setup overwrites the GitHub ingester settings file if it already exists. See the [outer loop runbook](docs/runbooks/outer-loop.md) for the desktop window, custom ingesters, and access and cost details.
+Replace `owner/repo` and sign in to Claude Code and `gh` first. This setup overwrites the GitHub ingester settings file if it already exists. See the [outer loop runbook](docs/runbooks/outer-loop.md) for the terminal board, desktop window, custom ingesters, and access and cost details.
 
 ## Architecture
 
@@ -116,6 +116,8 @@ Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-
 | `mobius doctor` | Read-only diagnostics + `<1s` zero-token smoke checks (`--smoke=true\|false`, `--live-llm`, `--json`) |
 | `mobius daemon` | Start local Unix socket + HTTP/WS server (auto-loads `~/.mobius/mobius.toml`; `--enable-managers` wires Outer & Inner Loop Managers) |
 | `mobius outer` | Start the outer loop daemon and dashboard |
+| `mobius board` | Show the outer loop board in the terminal |
+| `mobius herdr` | Show the board inside herdr (`install`, `uninstall`, `status`, `open`) |
 | `mobius service` | Run the outer loop in the background (`install`, `uninstall`, `status`) |
 | `mobius version` | Print the version |
 | `mobius hook` | Fast `PreToolUse`/`PostToolUse` shim (`--harness claude\|agy --event pre\|post`) |

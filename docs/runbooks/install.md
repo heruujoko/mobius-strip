@@ -8,19 +8,31 @@ curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install
 
 This works once `install.sh` is on `main` and the first release is published. Until then, [build from source](outer-loop.md#first-setup).
 
-The `mobius` program includes the browser dashboard, so the desktop window is optional. The installer asks about it; without a graphical screen the default is no.
+## Choose a UI
+
+The installer asks which UI you want. Pressing Enter takes the suggested one.
+
+| UI | What you get |
+|---|---|
+| Desktop window | `mobius-desktop`, a separate window |
+| Herdr plugin | The board in a popup or tab of [herdr](https://herdr.dev) 0.7.4 or later, which must be installed first |
+| Headless | Only the `mobius` program |
+
+Every choice includes the browser dashboard and `mobius board`, which shows the board in any terminal.
+
+**To switch, run the installer again** and pick another UI. It removes the previous one and also upgrades mobius. If setting up the new UI fails, the previous one stays. Without a terminal to ask on, the installer keeps the UI you have, or installs headless the first time.
 
 ## Options
 
 Put options after `sh -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh -s -- --no-ui --service
+curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh -s -- --ui headless --service
 ```
 
 | Option | Effect |
 |---|---|
-| `--ui`, `--no-ui` | Install the desktop window, or leave it out. `--no-ui` also removes an installed window |
+| `--ui desktop`, `--ui herdr`, `--ui headless` | Use this UI without asking, and remove the others |
 | `--service` | Keep the outer loop running in the background |
 | `--version v1.2.3` | Install that release instead of the latest |
 | `--uninstall` | Remove the programs and the service |
@@ -31,11 +43,13 @@ You also need Claude Code and, for GitHub issues, the GitHub CLI. The installer 
 
 ## Set up a VPS
 
-1. **Install** Claude Code and `gh`, then mobius without the window. Log in over SSH as the user who will run it, not through `su` or `sudo`:
+1. **Install** Claude Code and `gh`, then mobius. Log in over SSH as the user who will run it, not through `su` or `sudo`:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh -s -- --no-ui
+   curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh -s -- --ui headless
    ```
+
+   If you use herdr on the server, choose `--ui herdr` instead.
 
 2. **Sign in to GitHub** with `gh auth login`.
 
@@ -60,7 +74,9 @@ You also need Claude Code and, for GitHub issues, the GitHub CLI. The installer 
 
    If it warns about lingering, run the `sudo loginctl enable-linger` command it prints. Otherwise the service stops when you log out.
 
-6. **Open the dashboard from your laptop.** It listens only on the server itself, so open a tunnel and leave it running:
+6. **Open the board from your laptop.** With herdr on the server, run `herdr --remote your-vps` and open the board there; no tunnel is needed. In a plain SSH session, run `mobius board`.
+
+   The browser dashboard listens only on the server itself, so open a tunnel and leave it running:
 
    ```sh
    ssh -L 7745:127.0.0.1:7745 your-vps
@@ -69,6 +85,28 @@ You also need Claude Code and, for GitHub issues, the GitHub CLI. The installer 
    Then open <http://127.0.0.1:7745>, or start `mobius-desktop`. If mobius already runs on the laptop, use another port: `ssh -L 7746:127.0.0.1:7745 your-vps` and `mobius-desktop --url http://127.0.0.1:7746`.
 
 Do not make the dashboard public. It shows issue text, which may come from private repositories.
+
+## The herdr plugin
+
+mobius does not change your herdr configuration. To open the board with a key, add this to `~/.config/herdr/config.toml` and run `herdr server reload-config`:
+
+```toml
+[[keys.command]]
+key = "prefix+m"
+type = "plugin_action"
+command = "mobius.open"
+description = "mobius board"
+```
+
+Use `mobius.open-tab` to open it in a tab instead of a popup. If you remove the plugin, remove this shortcut too.
+
+| Command | Effect |
+|---|---|
+| `mobius herdr install` | Adds the plugin to herdr, or repairs it |
+| `mobius herdr status` | Shows its state. Exit codes: 0 installed, 4 not installed, 1 error |
+| `mobius herdr uninstall` | Removes it, also while herdr is stopped |
+
+The plugin's files are in `~/.mobius/herdr-plugin`. For the board's keys, see the [outer loop runbook](outer-loop.md#board-in-the-terminal).
 
 ## The background service
 
@@ -87,7 +125,7 @@ Stop a `mobius outer` that you started by hand before installing the service. On
 
 ## Upgrade
 
-Run the install command again. An installed window is upgraded too, and an installed service restarts. If a download, checksum or replacement fails, the previous version stays.
+Run the install command again. Press Enter to keep your UI, which is upgraded too. An installed service restarts. If a download, checksum or replacement fails, the previous version stays.
 
 ## Uninstall
 
@@ -95,7 +133,7 @@ Run the install command again. An installed window is upgraded too, and an insta
 curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh -s -- --uninstall
 ```
 
-`~/.mobius` stays, including `service.env`. Delete it yourself if you no longer need it. If you ran `mobius init`, the installer first asks you to run `mobius init --uninstall-hooks`, so Claude and agy do not keep calling a missing program. On Linux, lingering stays on; `loginctl disable-linger` turns it off.
+This also removes the herdr plugin. The rest of `~/.mobius` stays, including `service.env`. Delete it yourself if you no longer need it. If you ran `mobius init`, the installer first asks you to run `mobius init --uninstall-hooks`, so Claude and agy do not keep calling a missing program. On Linux, lingering stays on; `loginctl disable-linger` turns it off.
 
 ## Limits
 
