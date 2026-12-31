@@ -252,6 +252,11 @@ func (s *Service) tick(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	type dueIngester struct {
+		ingester ingester.Ingester
+		last     *domain.OuterRun
+	}
+	var due []dueIngester
 	for _, in := range list {
 		if !in.Enabled || in.Err != nil {
 			continue
@@ -261,8 +266,24 @@ func (s *Service) tick(ctx context.Context) {
 			continue
 		}
 		if last == nil || !s.opts.Now().Before(last.StartedAt.Add(in.Schedule)) {
-			_ = s.runNow(in.Name)
+			lastRun, err := s.opts.Store.LastIngesterRun(ctx, in.Name)
+			if err != nil {
+				continue
+			}
+			due = append(due, dueIngester{ingester: in, last: lastRun})
 		}
+	}
+	sort.SliceStable(due, func(i, j int) bool {
+		if due[i].last == nil {
+			return due[j].last != nil
+		}
+		if due[j].last == nil {
+			return false
+		}
+		return due[i].last.StartedAt.Before(due[j].last.StartedAt)
+	})
+	for _, item := range due {
+		_ = s.runNow(item.ingester.Name)
 	}
 }
 func (s *Service) RunNow(name string) error { return s.runNow(name) }
@@ -304,27 +325,25 @@ func (s *Service) runNow(name string) error {
 		s.messages[name] = ErrHourlyLimit.Error()
 		return ErrHourlyLimit
 	}
-	// Choose and reserve under the same lock so ingesters share the last slot.
+	// Choose and reserve under the same lock so ingesters share the hourly limit.
 	kind := "fetch"
 	var pending []domain.SignalIn
-	if n == cfg.Outer.MaxRunsPerHour-1 {
-		last, e := s.opts.Store.LastIngesterRun(s.ctx, name)
+	last, e := s.opts.Store.LastIngesterRun(s.ctx, name)
+	if e != nil {
+		return errors.New("cannot check last run; check the store")
+	}
+	if last != nil && last.Kind == "fetch" {
+		problems, e := s.opts.Store.ListProblems(s.ctx, name)
 		if e != nil {
-			return errors.New("cannot check last run; check the store")
+			return errors.New("cannot load ungraded problems; check the store")
 		}
-		if last != nil && last.Kind == "fetch" {
-			problems, e := s.opts.Store.ListProblems(s.ctx, name)
-			if e != nil {
-				return errors.New("cannot load ungraded problems; check the store")
+		for _, p := range problems {
+			if !p.Grade.Valid() {
+				pending = append(pending, p)
 			}
-			for _, p := range problems {
-				if !p.Grade.Valid() {
-					pending = append(pending, p)
-				}
-			}
-			if len(pending) > 0 {
-				kind = "grade"
-			}
+		}
+		if len(pending) > 0 {
+			kind = "grade"
 		}
 	}
 	run, err := s.reserveLocked(s.ctx, name, kind, cfg.Outer.MaxRunsPerHour)

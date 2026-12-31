@@ -50,7 +50,7 @@ max_runs_per_hour = 30
 grading_model = "sonnet"
 ```
 
-The hourly limit counts fetch and grade runs. Settings are reloaded before the next scheduling decision. The dashboard's Settings page shows the effective values and whether instructions are defaults or overrides.
+The hourly limit counts fetch and grade runs. When the limit is tight, the least recently run source goes first. After a fetch, a source with ungraded problems is graded before it fetches again. Settings are reloaded before the next scheduling decision. The dashboard's Settings page shows the effective values and whether instructions are defaults or overrides.
 
 Built-in defaults ship in the binary. To change the GitHub ingester, add keys to `~/.mobius/ingesters/github-issues/ingester.toml`; omitted keys keep their defaults. Replace its instructions by creating `~/.mobius/ingesters/github-issues/SKILL.md`. Replace the grading rules for all ingesters by creating `~/.mobius/grading.md`. Each Markdown override replaces the whole built-in file. The built-in grading rules classify security and severe blocking issues as P0, high-impact features or bugs as P1, improvements as P2, and small tweaks or documentation as P3.
 

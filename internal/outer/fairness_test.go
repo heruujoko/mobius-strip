@@ -183,3 +183,86 @@ func TestReservedGradeIsBusyAndSharesLimit(t *testing.T) {
 	close(release)
 	s.waitIdle()
 }
+
+func TestHourlyFairness(t *testing.T) {
+	for _, limit := range []int{1, 2, 30} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			s, st, a := fixture(t)
+			a.calls = make(chan driver.SpawnSpec, 200)
+			ctx := context.Background()
+			now := s.opts.Now()
+			s.opts.Now = func() time.Time { return now }
+			s.opts.LoadConfig = func() (config.Config, error) {
+				c := config.Default()
+				c.Outer.MaxRunsPerHour = limit
+				return c, nil
+			}
+			s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
+				return []ingester.Ingester{{Name: "a", Enabled: true, Schedule: time.Hour}, {Name: "b", Enabled: true, Schedule: time.Hour}}, nil
+			}
+			for _, name := range []string{"a", "b"} {
+				if _, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: name, Source: "github", SourceRef: name, Revision: "1", Summary: "issue"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var gate chan struct{}
+			a.run = func(_ context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
+				<-gate
+				if spec.Restricted.JSONSchema != "" {
+					return driver.ClaudeResult{StructuredOutput: []byte(`{"grades":[]}`)}, nil
+				}
+				return driver.ClaudeResult{}, nil
+			}
+			if err := s.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Stop()
+			for hour := 0; hour < 24; hour++ {
+				gate = make(chan struct{})
+				s.tick(ctx)
+				close(gate)
+				s.waitIdle()
+				if limit == 30 {
+					runs, err := st.ListOuterRuns(ctx, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					byID := make(map[string]domain.OuterRun, len(runs))
+					for _, run := range runs {
+						byID[run.ID] = run
+					}
+					kinds := map[string][]string{}
+					for len(a.calls) > 0 {
+						run := byID[(<-a.calls).SessionID]
+						kinds[run.Ingester] = append(kinds[run.Ingester], run.Kind)
+					}
+					for _, name := range []string{"a", "b"} {
+						if fmt.Sprint(kinds[name]) != "[fetch grade]" {
+							t.Errorf("hour %d, %s: got %v, want fetch then grade", hour, name, kinds[name])
+						}
+					}
+				}
+				now = now.Add(time.Hour + time.Second)
+			}
+			runs, err := st.ListOuterRuns(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			counts := map[string]int{}
+			for _, run := range runs {
+				counts[run.Ingester+"/"+run.Kind]++
+			}
+			t.Logf("24 hours: %v", counts)
+			for _, name := range []string{"a", "b"} {
+				for _, kind := range []string{"fetch", "grade"} {
+					if counts[name+"/"+kind] == 0 {
+						t.Errorf("%s had no %s runs", name, kind)
+					}
+				}
+			}
+			if limit == 2 && (counts["a/fetch"] > 2*counts["b/fetch"] || counts["b/fetch"] > 2*counts["a/fetch"]) {
+				t.Errorf("fetch counts differ by more than a factor of two: %v", counts)
+			}
+		})
+	}
+}
