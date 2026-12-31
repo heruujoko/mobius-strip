@@ -118,6 +118,7 @@ Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-
 | `mobius outer` | Start the outer loop daemon and dashboard |
 | `mobius board` | Show the outer loop board in the terminal |
 | `mobius herdr` | Show the board inside the herdr app (`install`, `uninstall`, `status`) |
+| `mobius settings` | Change settings from the command line (`set KEY=VALUE...`) |
 | `mobius service` | Run the outer loop in the background (`install`, `uninstall`, `status`) |
 | `mobius version` | Print the version |
 | `mobius hook` | Fast `PreToolUse`/`PostToolUse` shim (`--harness claude\|agy --event pre\|post`) |

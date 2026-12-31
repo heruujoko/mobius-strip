@@ -70,6 +70,21 @@ The hourly limit counts fetch and grade runs. When the limit is tight, the least
 
 Built-in defaults ship in the binary. To change the GitHub ingester, add keys to `~/.mobius/ingesters/github-issues/ingester.toml`; omitted keys keep their defaults. Replace its instructions by creating `~/.mobius/ingesters/github-issues/SKILL.md`. Replace the grading rules for all ingesters by creating `~/.mobius/grading.md`. Each Markdown override replaces the whole built-in file. The built-in grading rules classify security and severe blocking issues as P0, high-impact features or bugs as P1, improvements as P2, and small tweaks or documentation as P3.
 
+## Change settings without editing files
+
+The **Settings** tab of the herdr app panel can change the general settings, and turn a source on or off, set its schedule and model, and edit its repositories. Changes apply after **Save**, without a restart. The browser, desktop and terminal pages show settings but do not change them.
+
+In a terminal, use `mobius settings set`. One call changes one file, with all its values or none:
+
+```sh
+mobius settings set outer.run_timeout=10m outer.max_runs_per_hour=12
+mobius settings set ingester.github-issues.settings.repos=owner/one,owner/two ingester.github-issues.enabled=true
+```
+
+Run `mobius settings --help` for all keys. A value that mobius cannot use is refused and the file stays as it was. Comments and other settings are kept, except comments inside a repository list that you change.
+
+The HTTP address, database, API token and allowed commands can only be changed in the files. Allowed commands limit what an agent that reads public issue text may run.
+
 ## Create an ingester
 
 Run `mobius ingester list` to see ingesters and errors. Run `mobius ingester new <name>` to create a disabled ingester from the GitHub template without overwriting existing files. Edit `~/.mobius/ingesters/<name>/ingester.toml` and `SKILL.md` for the source, its CLI, and the problems to submit. Choose the smallest read-only `allowed_commands` list that works. Names use lowercase letters, digits, and hyphens; schedules must be at least one minute.

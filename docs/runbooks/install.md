@@ -97,7 +97,7 @@ To open it beside the terminal with a key, add this line to the `global` section
 "ctrl-shift-m": {"command": "pane.split", "args": {"direction": "right", "mod": "mobius", "props": {"beside": true}}},
 ```
 
-Each use opens another board. Colours follow your herdr theme.
+Each use opens another board. Colours follow your herdr theme. The × in the board's header closes only the board.
 
 | Command | Effect |
 |---|---|
