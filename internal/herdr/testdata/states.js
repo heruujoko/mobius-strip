@@ -22,8 +22,19 @@ export const board = () => ({
 export const settings = () => ({
   config_dir: "/home/u/.mobius",
   general: { auto_signal_inner: false, run_timeout: "10m", max_runs_per_hour: 4, grading_model: "sonnet", http_addr: "127.0.0.1:7745", db_path: "/home/u/.mobius/outer.db", api_token_set: true },
-  ingesters: [{ name: "github-issues", enabled: true, schedule: "every 10m", model: "haiku", allowed_commands: ["gh issue list", "gh issue view"], settings: { repos: ["a/b"] }, settings_source: "override", skill: "# Skill\n\nDo it.", skill_source: "default", error: "bad" }],
+  ingesters: [
+    { name: "github-issues", enabled: true, schedule: "10m0s", model: "haiku", allowed_commands: ["gh issue list", "gh issue view"], settings: { repos: ["a/b", "c/d"] }, settings_source: "override", skill: "# Skill\n\nDo it.", skill_source: "default", error: "bad" },
+    { name: "custom", enabled: false, schedule: "15m0s", model: "sonnet", allowed_commands: ["custom list"], settings: { mode: "fast" }, settings_source: "override", skill: "# Custom", skill_source: "override", error: "" },
+  ],
   grading: { text: "Grade it.\n" + long, source: "default" },
+});
+
+const draftState = () => ({
+  drafts: {
+    general: { "outer.run_timeout": "2m", "outer.max_runs_per_hour": "12" },
+    "ingester:custom": { "ingester.custom.enabled": true },
+    "ingester:github-issues": { "ingester.github-issues.settings.repos": ["a/b", "org/new"] },
+  },
 });
 
 const data = () => ({ board: board(), settings: settings(), raw: "" });
@@ -41,6 +52,12 @@ export const states = {
   zoomed: () => ({ size: { width: 0, height: 0 }, data: data() }),
   settings: () => ({ ...wide, data: data(), page: "settings" }),
   narrowSettings: () => ({ ...narrow, data: data(), page: "settings", ...problem("unreachable") }),
+  settingsDrafts400: () => ({ ...sized(400), data: data(), page: "settings", ...draftState() }),
+  settingsDrafts1200: () => ({ ...sized(1200), data: data(), page: "settings", ...draftState() }),
+  settingsSaving400: () => ({ ...sized(400), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: true, error: "" } } }),
+  settingsSaving1200: () => ({ ...sized(1200), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: true, error: "" } } }),
+  settingsError400: () => ({ ...sized(400), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: false, error: "outer.run_timeout must be between 10s and 30m" } } }),
+  settingsError1200: () => ({ ...sized(1200), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: false, error: "outer.run_timeout must be between 10s and 30m" } } }),
   offline: () => ({ data: data(), ...problem("unreachable") }),
   unreachable: () => problem("unreachable"),
   auth: () => problem("auth"),

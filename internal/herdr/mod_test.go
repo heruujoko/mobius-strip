@@ -56,8 +56,9 @@ func TestModDrawsInTheRealApp(t *testing.T) {
 	}
 	states, err := os.ReadFile("testdata/states.js")
 	must(t, err)
-	names := []string{"loading", "board", "details", "narrow", "narrowDetails", "short", "zoomed", "settings", "narrowSettings", "offline",
-		"unreachable", "auth", "config", "missing", "output", "empty", "nothingEnabled", "odd",
+	names := []string{"loading", "board", "details", "narrow", "narrowDetails", "short", "zoomed", "settings", "narrowSettings",
+		"settingsDrafts400", "settingsDrafts1200", "settingsSaving400", "settingsSaving1200", "settingsError400", "settingsError1200",
+		"offline", "unreachable", "auth", "config", "missing", "output", "empty", "nothingEnabled", "odd",
 		"compact300", "compact400", "compact639", "wide1200", "compactDetails", "compactLoading", "compactMissing", "compactOffline", "compactEmpty", "compactNothingEnabled"}
 	check := func(t *testing.T, dir string) {
 		t.Helper()
@@ -80,7 +81,7 @@ func TestModDrawsInTheRealApp(t *testing.T) {
 			write(t, filepath.Join(dir, "main.js"), `import Mobius from "./real.js";
 import { states } from "./states.js";
 export default class extends Mobius {
-  init(props, cx) { super.init(props, cx); Object.assign(this, states.`+name+`()); }
+  init(props, cx) { super.init(props, cx); Object.assign(this, states.`+name+`()); this.syncInputs(); }
 }
 `, 0o644)
 			check(t, dir)

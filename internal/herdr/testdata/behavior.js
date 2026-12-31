@@ -7,7 +7,8 @@ import { copyFileSync } from "node:fs";
 copyFileSync(new URL("./states.js", import.meta.url), new URL("./mod/states.js", import.meta.url));
 const { board, settings } = await import("./mod/states.js");
 const { default: Mobius } = await import("./mod/main.js");
-const { relative, isWebAddress } = await import("./mod/model.js");
+const model = await import("./mod/model.js");
+const { relative, isWebAddress, parseDurationMs, parseSave, validateRepoLoose, closeAction, settingsSections, STALE_MESSAGE, QUOTA_NOTE, CLOSE_UNKNOWN_PANE } = model;
 
 let now = Date.now(); // close to the times in states.js
 Date.now = () => now;
@@ -16,7 +17,12 @@ const answer = (data, code = 0) => async () => ({ code, stdout: JSON.stringify(d
 const good = () => answer({ board: board(), settings: settings() });
 
 function start(options = {}) {
-  Object.assign(app, { window: { visible: true }, props: null, checking: false, exec: good(), execs: [], timers: [], notified: 0, opened: [], closed: [], commands: [], focused: 0, panes: [], tab: "t", runs: [], zoom: 1, storageFails: false }, options);
+  Object.assign(app, {
+    window: { visible: true }, props: null, checking: false, exec: good(), execs: [],
+    timers: [], notified: 0, opened: [], closed: [], commands: [], focused: 0,
+    panes: [], tab: "t", focusedPane: undefined, runs: [], zoom: 1, storageFails: false,
+    inputStates: [],
+  }, options);
   const view = new Mobius();
   view.init(null, cx);
   return view;
@@ -29,6 +35,18 @@ const call = (view, id, name, event = {}) => {
   el.calls.find(([n]) => n === name)[1](event, cx);
 };
 const has = (view, ...wants) => { const got = text(view); for (const want of wants) assert.ok(got.includes(want), `no ${JSON.stringify(want)} in:\n${got}`); };
+const findInput = (view, id) => {
+  const el = find(draw(view), `input-${id}`);
+  assert.ok(el, `no input-${id}`);
+  const st = el.calls.find(([n]) => n === "state");
+  assert.ok(st, `input-${id} has no state`);
+  return st[1];
+};
+const isDisabled = (view, id) => {
+  const el = find(draw(view), id);
+  assert.ok(el, `no element ${id}`);
+  return el.calls.find(([n]) => n === "disabled")?.[1];
+};
 const lacks = (view, ...wants) => { const got = text(view); for (const want of wants) assert.ok(!got.includes(want), `${JSON.stringify(want)} in:\n${got}`); };
 const resize = (view, width) => call(view, "mobius", "on_size_change", { width, height: 800 });
 const poll = async () => { for (const t of app.timers) if (t.every) t.run(cx); await settle(); };
@@ -159,11 +177,40 @@ const tests = {
     lacks(view, "Card details");
   },
 
-  async "works as a tab, without a close button"() {
-    const view = start();
+  async "works as a tab, and closes only the mobius pane"() {
+    const mobiusPane = { pane: "m1", terminal: null, mod: "mobius", tab: "t" };
+    const termPane = { pane: "p1", terminal: "t1", tab: "t" };
+    const view = start({ panes: [termPane, mobiusPane], focusedPane: { space: "s", tab: "t", pane: "m1", terminal: null } });
     await settle();
     assert.equal(app.focused, 0);
-    assert.equal(find(draw(view), "close"), null);
+    const closeBtn = find(draw(view), "close");
+    assert.ok(closeBtn, "close button shown in pane");
+    assert.equal(closeBtn.calls.find(([n]) => n === "accessibility_label")[1], "Close the board");
+    closeBtn.calls.find(([n]) => n === "on_click")[1]({}, cx);
+    assert.deepEqual(app.runs, [["pane.close", { pane: "m1" }]]);
+    assert.deepEqual(app.closed, []);
+
+    // Only pane in its tab uses tab.close without confirmed so Herdr asks before closing the last tab of a space.
+    app.runs = [];
+    app.panes = [mobiusPane];
+    call(view, "close", "on_click");
+    assert.deepEqual(app.runs, [["tab.close", { id: "t" }]]);
+
+    // Focused pane is a terminal or unknown: do nothing and warn.
+    for (const [panes, fp] of [
+      [[termPane, mobiusPane], { space: "s", tab: "t", pane: "p1", terminal: "t1" }],
+      [[termPane, { pane: "o1", terminal: null, mod: "files", tab: "t" }], { space: "s", tab: "t", pane: "o1", terminal: null }],
+      [[termPane, mobiusPane], { space: "s", tab: "t", pane: null, terminal: "t1" }],
+      [[termPane, mobiusPane], null],
+    ]) {
+      app.runs = [];
+      app.panes = panes;
+      app.focusedPane = fp;
+      call(view, "close", "on_click");
+      assert.deepEqual(app.runs, [], "must never close a terminal or unknown pane");
+      has(view, CLOSE_UNKNOWN_PANE);
+    }
+
     call(view, "mobius", "on_key_down", { key: "escape" });
     assert.deepEqual(app.closed, []);
     app.commands[0]("focus");
@@ -258,7 +305,442 @@ const tests = {
     const view = start();
     await settle();
     call(view, "tab-settings", "on_click");
-    has(view, "General · Read only", "Edit files in /home/u/.mobius", "Off", "10m", "gh issue list\ngh issue view", "Settings · Your override", '"repos"', "Ingester instructions · Default", "# Skill\n\nDo it.", "Grading instructions · Default");
+    has(view, "General", "Read-only values are changed in the files under /home/u/.mobius", "Read only", "Auto-send to inner loop", "Run time limit", "Max runs per hour", "Grading model", "HTTP address", "127.0.0.1:7745", "gh issue list\ngh issue view", "Settings · Your override", '"mode": "fast"', "Ingester instructions · Default", "# Skill\n\nDo it.", "Grading instructions · Default");
+    lacks(view, "General · Read only", '"repos"');
+    assert.equal(findInput(view, "outer.run_timeout").value(), "10m");
+    assert.equal(findInput(view, "outer.max_runs_per_hour").value(), "4");
+    assert.equal(findInput(view, "outer.grading_model").value(), "sonnet");
+    assert.equal(findInput(view, "ingester.github-issues.schedule").value(), "10m0s");
+    assert.equal(find(draw(view), "save-general"), null, "save bar hidden without drafts");
+    assert.equal(find(draw(view), "input-ingester:custom:repo-add"), null, "repos only shown when present");
+  },
+
+  async "edits settings, keeps drafts over polls, sends only changed keys with run_name"() {
+    const b = board();
+    const s = settings();
+    // Use run_name from board when settings omits it.
+    s.ingesters = [{ name: "busy", enabled: false, schedule: "5m0s", model: "haiku", allowed_commands: ["x"], settings: { repos: ["o/r"] }, settings_source: "override", skill: "", skill_source: "default", error: "" }];
+    const calls = [];
+    app.exec = async args => {
+      calls.push(args);
+      if (args[0] === "settings") return { code: 0, stdout: '{"ok":true}\n', stderr: "" };
+      return { code: 0, stdout: JSON.stringify({ board: b, settings: s }) + "\n", stderr: "" };
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-settings", "on_click");
+    const countBefore = app.inputStates.length;
+    const timeoutInput = findInput(view, "outer.run_timeout");
+    const busyModelInput = findInput(view, "ingester.busy\u202e.model");
+    timeoutInput.focus();
+    timeoutInput.type("2m");
+    has(view, "Save", "Cancel");
+
+    // Change daemon value while draft exists; draft and InputState must survive.
+    s.general.run_timeout = "20m";
+    s.general.grading_model = "opus";
+    await poll();
+    assert.equal(app.inputStates.length, countBefore, "no InputState recreated on poll");
+    assert.equal(findInput(view, "outer.run_timeout"), timeoutInput, "same InputState instance");
+    assert.equal(timeoutInput.value(), "2m", "draft kept over poll");
+    assert.equal(findInput(view, "outer.grading_model").value(), "opus", "un-drafted field updated");
+
+    // Edit another section using run_name.
+    busyModelInput.type("sonnet");
+    call(view, "save-ingester:busy\u202e", "on_click");
+    await settle();
+    const saveCall = calls.find(a => a[0] === "settings");
+    assert.deepEqual(saveCall, ["settings", "set", "--json", "ingester.busy\u202e.model=sonnet"]);
+
+    // Save General sends only the changed key.
+    call(view, "save-general", "on_click");
+    await settle();
+    const generalCall = calls.filter(a => a[0] === "settings").at(-1);
+    assert.deepEqual(generalCall, ["settings", "set", "--json", "outer.run_timeout=2m"]);
+  },
+
+  async "save errors keep draft, saving disables controls, cancel resets"() {
+    let finishSave;
+    const b = board(), s = settings();
+    app.exec = args => {
+      if (args[0] === "settings") return new Promise(resolve => { finishSave = resolve; });
+      return Promise.resolve({ code: 0, stdout: JSON.stringify({ board: b, settings: s }) + "\n", stderr: "" });
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-settings", "on_click");
+    const timeoutInput = findInput(view, "outer.run_timeout");
+    timeoutInput.type("1s");
+    call(view, "save-general", "on_click");
+    has(view, "Saving…");
+    assert.equal(isDisabled(view, "save-general"), true);
+    assert.equal(isDisabled(view, "cancel-general"), true);
+
+    finishSave({ code: 1, stdout: '{"error":{"kind":"invalid","message":"outer.run_timeout must be between 10s and 30m"}}\n', stderr: "" });
+    await settle();
+    has(view, "outer.run_timeout must be between 10s and 30m");
+    assert.equal(timeoutInput.value(), "1s", "draft kept on error");
+    assert.equal(isDisabled(view, "save-general"), false);
+
+    // Unexpected output uses explain().
+    app.exec = async args => args[0] === "settings" ? { code: 0, stdout: "not-json", stderr: "" } : { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" };
+    call(view, "save-general", "on_click");
+    await settle();
+    has(view, "unexpected answer");
+    assert.equal(timeoutInput.value(), "1s");
+
+    // Exec failure uses explain().
+    app.exec = async args => { if (args[0] === "settings") throw new Error("ENOENT"); return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" }; };
+    call(view, "save-general", "on_click");
+    await settle();
+    has(view, "Could not run /opt/mobius", "ENOENT");
+
+    // Cancel clears draft and error and resets value.
+    call(view, "cancel-general", "on_click");
+    assert.equal(timeoutInput.value(), "10m");
+    assert.equal(find(draw(view), "save-general"), null);
+    lacks(view, "Could not run /opt/mobius");
+  },
+
+  async "daemon slow to follow keeps saved value, refreshes at once, warns after 10s"() {
+    const b = board(), s = settings();
+    let reads = 0;
+    app.exec = async args => {
+      if (args[0] === "settings") return { code: 0, stdout: '{"ok":true}', stderr: "" };
+      reads++;
+      return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" };
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-settings", "on_click");
+    const readsBefore = reads;
+    findInput(view, "ingester.github-issues.schedule").type("5m");
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    assert.equal(reads, readsBefore + 1, "refreshes immediately after save");
+    assert.equal(findInput(view, "ingester.github-issues.schedule").value(), "5m", "keeps saved value while daemon lags");
+    lacks(view, STALE_MESSAGE);
+
+    now += 10000;
+    app.timers.filter(t => t.ms === 10000).forEach(t => t.run(cx));
+    has(view, STALE_MESSAGE);
+
+    // Daemon reports Go-formatted equivalent "5m0s": pending clears and warning disappears.
+    s.ingesters[0].schedule = "5m0s";
+    await poll();
+    lacks(view, STALE_MESSAGE);
+    assert.equal(findInput(view, "ingester.github-issues.schedule").value(), "5m0s");
+  },
+
+  async "turning a source on shows quota note before saving"() {
+    const view = start();
+    await settle();
+    call(view, "tab-settings", "on_click");
+    lacks(view, QUOTA_NOTE);
+    // Turning an already-on source off does not show the note.
+    call(view, "switch-ingester.github-issues.enabled", "on_change", false);
+    lacks(view, QUOTA_NOTE);
+    // Turning an off source on shows the note next to the bar.
+    call(view, "switch-ingester.custom.enabled", "on_change", true);
+    has(view, QUOTA_NOTE);
+    call(view, "switch-ingester.custom.enabled", "on_change", false);
+    lacks(view, QUOTA_NOTE);
+  },
+
+  async "repositories add, validate, remove, and empty list"() {
+    const b = board(), s = settings();
+    let lastSave = null;
+    app.exec = async args => {
+      if (args[0] === "settings") { lastSave = args; return { code: 0, stdout: '{"ok":true}', stderr: "" }; }
+      return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" };
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-settings", "on_click");
+    const addInput = findInput(view, "ingester:github-issues:repo-add");
+    addInput.type("badrepo");
+    call(view, "repo-add-github-issues", "on_click");
+    has(view, "Use owner/repo format.");
+    addInput.type("a/b");
+    addInput.submit();
+    has(view, "Already listed.");
+    addInput.type("org/new-repo");
+    addInput.submit();
+    assert.equal(addInput.value(), "");
+    has(view, "org/new-repo");
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    assert.deepEqual(lastSave, ["settings", "set", "--json", "ingester.github-issues.settings.repos=a/b,c/d,org/new-repo"]);
+
+    // Wait for daemon to match, then remove all repos and verify empty string sent.
+    s.ingesters[0].settings.repos = ["a/b", "c/d", "org/new-repo"];
+    await poll();
+    call(view, "repo-remove-github-issues-2", "on_click");
+    call(view, "repo-remove-github-issues-1", "on_click");
+    call(view, "repo-remove-github-issues-0", "on_click");
+    has(view, "No repositories configured.");
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    assert.deepEqual(lastSave, ["settings", "set", "--json", "ingester.github-issues.settings.repos="]);
+  },
+
+  async "Escape in a field leaves the field without closing details or overlay"() {
+    const view = start({ props: { overlay: "o1" } });
+    await settle();
+    call(view, "tab-settings", "on_click");
+    // Open details beside settings (wide default width renders both).
+    view.select("a", cx);
+    has(view, "Card details");
+    const input = findInput(view, "outer.run_timeout");
+    input.focus();
+    call(view, "mobius", "on_key_down", { key: "escape" });
+    assert.equal(input.blurCalls, 1);
+    has(view, "Card details");
+    assert.deepEqual(app.closed, []);
+    // Next Escape closes details, the one after closes the overlay.
+    call(view, "mobius", "on_key_down", { key: "escape" });
+    lacks(view, "Card details");
+    assert.deepEqual(app.closed, []);
+    call(view, "mobius", "on_key_down", { key: "escape" });
+    assert.deepEqual(app.closed, ["o1"]);
+  },
+
+  async "releases text states when an ingester disappears or leaving settings"() {
+    const b = board(), s = settings();
+    app.exec = async () => ({ code: 0, stdout: JSON.stringify({ board: b, settings: s }) });
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-settings", "on_click");
+    const customSchedule = findInput(view, "ingester.custom.schedule");
+    s.ingesters = [s.ingesters[0]];
+    await poll();
+    assert.equal(customSchedule.released, true);
+    const timeoutInput = findInput(view, "outer.run_timeout");
+    call(view, "tab-loops", "on_click");
+    assert.equal(timeoutInput.released, true);
+  },
+
+  async "model helpers: durations, save parsing, loose repo validation, closeAction"() {
+    assert.equal(parseDurationMs("5m"), 300000);
+    assert.equal(parseDurationMs("5m0s"), 300000);
+    assert.equal(parseDurationMs("1h30m"), 5400000);
+    assert.equal(parseDurationMs("500ms"), 500);
+    assert.equal(parseDurationMs("bad"), null);
+    assert.deepEqual(parseSave('{"ok":true}'), { ok: true });
+    assert.throws(() => parseSave('{"board":{}}'), e => e.kind === "output");
+    assert.throws(() => parseSave("nope"), e => e.kind === "output");
+    assert.throws(() => parseSave('{"error":{"kind":"invalid","message":"bad"}}'), e => e.kind === "invalid" && e.message === "bad");
+    assert.deepEqual(validateRepoLoose("a/b"), { ok: true, repo: "a/b" });
+    assert.equal(validateRepoLoose("a/b/c").ok, false);
+    assert.equal(validateRepoLoose(" ").ok, false);
+    assert.deepEqual(closeAction({ pane: "m", tab: "t" }, [{ pane: "m", mod: "mobius", terminal: null, tab: "t" }, { pane: "p", terminal: "t1", tab: "t" }]), { command: "pane.close", args: { pane: "m" } });
+    assert.deepEqual(closeAction({ pane: "m", tab: "t" }, [{ pane: "m", mod: "mobius", terminal: null, tab: "t" }]), { command: "tab.close", args: { id: "t" } });
+    assert.equal(closeAction({ pane: "p", tab: "t" }, [{ pane: "p", terminal: "t1", tab: "t" }]), null);
+  },
+
+  async "input handlers use current section and field after polls and ignore removed ones"() {
+    const b = board(), s = settings();
+    s.ingesters[0].settings.repos = [];
+    const saves = [];
+    app.exec = async args => {
+      if (args[0] === "settings") { saves.push(args); return { code: 0, stdout: '{"ok":true}', stderr: "" }; }
+      return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" };
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-settings", "on_click");
+
+    // Repos starts [], save "a/b", daemon reports ["a/b"], then add "c/d" via Enter on same InputState.
+    const addInput = findInput(view, "ingester:github-issues:repo-add");
+    addInput.type("a/b");
+    addInput.submit();
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "ingester.github-issues.settings.repos=a/b"]);
+
+    s.ingesters[0].settings.repos = ["a/b"];
+    await poll();
+    addInput.type("c/d");
+    addInput.submit();
+    has(view, "a/b", "c/d");
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "ingester.github-issues.settings.repos=a/b,c/d"]);
+
+    // Text field baseline updated by daemon: typing old value "10m" and pressing Enter saves it.
+    const timeoutInput = findInput(view, "outer.run_timeout");
+    s.general.run_timeout = "20m";
+    await poll();
+    assert.equal(timeoutInput.value(), "20m");
+    timeoutInput.type("10m");
+    assert.ok(find(draw(view), "save-general"), "Save bar must appear when typing previous baseline");
+    timeoutInput.submit();
+    await settle();
+    assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "outer.run_timeout=10m"]);
+
+    // Handlers firing after their section/field disappears must do nothing.
+    const customSchedule = findInput(view, "ingester.custom.schedule");
+    const repoAddBefore = view.repoAdd["ingester:github-issues"];
+    s.ingesters = [s.ingesters[0]];
+    delete s.ingesters[0].settings.repos;
+    await poll();
+    const notifiedBefore = app.notified;
+    customSchedule.type("99m");
+    customSchedule.submit();
+    customSchedule.focus();
+    customSchedule.blur();
+    addInput.type("x/y");
+    addInput.submit();
+    assert.equal(view.drafts["ingester:custom"], undefined);
+    assert.equal(view.drafts["ingester:github-issues"], undefined);
+    assert.equal(view.repoAdd["ingester:github-issues"], repoAddBefore);
+    assert.equal(view.focusedInput, null);
+    assert.equal(app.notified, notifiedBefore);
+  },
+
+  async "saveSection keeps edits made while saving and drops saved values"() {
+    let finishSave;
+    const b = board(), s = settings();
+    const saves = [];
+    app.exec = args => {
+      if (args[0] === "settings") {
+        saves.push(args);
+        return new Promise(resolve => { finishSave = resolve; });
+      }
+      return Promise.resolve({ code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" });
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-settings", "on_click");
+    const timeoutInput = findInput(view, "outer.run_timeout");
+    const maxRunsInput = findInput(view, "outer.max_runs_per_hour");
+    const modelInput = findInput(view, "outer.grading_model");
+
+    timeoutInput.type("2m");
+    maxRunsInput.type("8");
+    call(view, "save-general", "on_click");
+    assert.equal(isDisabled(view, "save-general"), true);
+
+    // Edit same field and another field while save is in flight.
+    timeoutInput.type("3m");
+    modelInput.type("opus");
+    finishSave({ code: 0, stdout: '{"ok":true}', stderr: "" });
+    await settle();
+
+    assert.equal(timeoutInput.value(), "3m", "in-flight edit to saved field kept");
+    assert.equal(modelInput.value(), "opus", "in-flight edit to other field kept");
+    assert.equal(maxRunsInput.value(), "8", "saved value kept as pending");
+    assert.equal(isDisabled(view, "save-general"), false, "Save bar stays visible and enabled");
+    assert.equal(view.drafts.general?.["outer.max_runs_per_hour"], undefined, "saved field dropped from draft");
+
+    // Saving again sends only the remaining edits.
+    call(view, "save-general", "on_click");
+    finishSave({ code: 0, stdout: '{"ok":true}', stderr: "" });
+    await settle();
+    assert.deepEqual(saves.at(-1), ["settings", "set", "--json", "outer.run_timeout=3m", "outer.grading_model=opus"]);
+    assert.equal(find(draw(view), "save-general"), null, "Save bar hides once all drafts match saved");
+
+    // Section removed while save is in flight does not leave stale draft/pending/sectionState.
+    const customSchedule = findInput(view, "ingester.custom.schedule");
+    customSchedule.type("20m");
+    call(view, "save-ingester:custom", "on_click");
+    s.ingesters = [s.ingesters[0]];
+    await poll();
+    finishSave({ code: 0, stdout: '{"ok":true}', stderr: "" });
+    await settle();
+    assert.equal(view.sectionState["ingester:custom"], undefined);
+    assert.equal(view.drafts["ingester:custom"], undefined);
+    assert.equal(view.pending["ingester:custom"], undefined);
+  },
+
+  async "save handles text left in add-repository field and shows Save bar for it"() {
+    const b = board(), s = settings();
+    const saves = [];
+    app.exec = async args => {
+      if (args[0] === "settings") { saves.push(args); return { code: 0, stdout: '{"ok":true}', stderr: "" }; }
+      return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" };
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-settings", "on_click");
+
+    const addInput = findInput(view, "ingester:github-issues:repo-add");
+    assert.equal(find(draw(view), "save-ingester:github-issues"), null);
+
+    // Whitespace alone does not show the Save bar.
+    addInput.type("   ");
+    assert.equal(find(draw(view), "save-ingester:github-issues"), null);
+
+    // Invalid text alone shows Save bar, blocks save, and shows validation error.
+    addInput.type("badrepo");
+    assert.ok(find(draw(view), "save-ingester:github-issues"), "Save bar shown for pending repo text");
+    assert.ok(find(draw(view), "cancel-ingester:github-issues"), "Cancel shown for pending repo text");
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    has(view, "Use owner/repo format.");
+    assert.equal(saves.length, 0, "must not save with invalid repo text");
+
+    // Duplicate text blocks save.
+    addInput.type("a/b");
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    has(view, "Already listed.");
+    assert.equal(saves.length, 0);
+
+    // Invalid repo text also blocks saving another draft in the same section.
+    const scheduleInput = findInput(view, "ingester.github-issues.schedule");
+    scheduleInput.type("5m");
+    addInput.type("badrepo");
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    has(view, "Use owner/repo format.");
+    assert.equal(saves.length, 0);
+
+    // Valid repo text is added first and saved together with other drafts.
+    addInput.type("org/new-repo");
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    assert.equal(addInput.value(), "");
+    assert.deepEqual(saves.at(-1), [
+      "settings", "set", "--json",
+      "ingester.github-issues.schedule=5m",
+      "ingester.github-issues.settings.repos=a/b,c/d,org/new-repo",
+    ]);
+
+    // Valid repo text alone adds and saves on Save.
+    s.ingesters[0].schedule = "5m0s";
+    s.ingesters[0].settings.repos = ["a/b", "c/d", "org/new-repo"];
+    await poll();
+    assert.equal(find(draw(view), "save-ingester:github-issues"), null);
+    addInput.type("org/second");
+    assert.ok(find(draw(view), "save-ingester:github-issues"));
+    call(view, "save-ingester:github-issues", "on_click");
+    await settle();
+    assert.equal(addInput.value(), "");
+    assert.deepEqual(saves.at(-1), [
+      "settings", "set", "--json",
+      "ingester.github-issues.settings.repos=a/b,c/d,org/new-repo,org/second",
+    ]);
+  },
+
+  async "settingsPage is removed and settingsSections exposes structured settings"() {
+    assert.equal("settingsPage" in model, false, "settingsPage must be removed from model.js");
+    const sections = settingsSections(settings(), board());
+    assert.deepEqual(sections.map(s => s.id), ["general", "ingester:github-issues", "ingester:custom", "grading"]);
+    assert.equal(sections[0].title, "General");
+    assert.ok(sections[0].intro.includes("/home/u/.mobius"));
+    assert.deepEqual(sections[0].readOnlyRows, [
+      ["HTTP address", "127.0.0.1:7745"],
+      ["Database", "/home/u/.mobius/outer.db"],
+      ["API token set", "Yes"],
+    ]);
+    assert.equal(sections[1].error, "bad");
+    assert.ok(sections[1].editable.some(f => f.kind === "repos" && f.value.join(",") === "a/b,c/d"));
+    assert.equal(sections[2].editable.some(f => f.kind === "repos"), false);
+    assert.equal(sections[2].textTitle, "Ingester instructions · Your override");
+    assert.equal(sections[2].text, "# Custom");
+    assert.equal(sections[3].title, "Grading instructions · Default");
+    assert.ok(sections[3].text.startsWith("Grade it."));
   },
 
   async "a check starts nothing"() {
