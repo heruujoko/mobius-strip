@@ -15,16 +15,15 @@ import (
 const settingsUsage = `Usage:
   mobius settings set [--json] KEY=VALUE...
 
-Change allowed settings in ~/.mobius/mobius.toml or ~/.mobius/ingesters/NAME/ingester.toml.
+Change allowed settings in ~/.mobius/mobius.toml or ~/.mobius/ingester/setting.toml.
 One call changes one file, with all its keys or none.
 
 Allowed keys:
-  outer.auto_signal_inner        true or false
-  outer.grading_model            model name (must not start with '-')
-  ingester.NAME.enabled          true or false
-  ingester.NAME.schedule         duration of at least 1m
-  ingester.NAME.model            model name (must not start with '-')
-  ingester.NAME.settings.repos   comma-separated owner/repo list (empty clears)
+  outer.auto_signal_inner  true or false
+  outer.grading_model      model name (must not start with '-')
+  ingester.harness         claude, codex, or agy
+  ingester.model           model name (must not start with '-')
+  ingester.schedule        duration of at least 1m
 
   --json  Print {"ok": true} or {"error": {"kind": "invalid" | "other", "message": "..."}}.
 Exit codes: 0 ok, 1 error, 2 usage.

@@ -390,3 +390,80 @@ func TestHookShim_LockConflictAndNoSecretTelemetry(t *testing.T) {
 		}
 	}
 }
+
+func TestRunOuterGuard(t *testing.T) {
+	check := func(t *testing.T, allowEnv, toolName, wantDecision string) {
+		t.Helper()
+		payload := `{"toolCall":{"id":"tc1","name":` + strconvQuote(toolName) + `,"args":{}},"hookEventName":"PreToolUse"}`
+		var out bytes.Buffer
+		code := RunOuterGuard(strings.NewReader(payload), &out, allowEnv)
+		if code != 0 {
+			t.Fatalf("tool=%q allow=%q: exit code = %d, want 0", toolName, allowEnv, code)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatalf("decode outer guard output (%q): %v", out.String(), err)
+		}
+		if resp["decision"] != wantDecision {
+			t.Fatalf("tool=%q allow=%q: decision = %q, want %q (raw=%s)", toolName, allowEnv, resp["decision"], wantDecision, out.String())
+		}
+	}
+
+	// Grade / empty / none denies everything including mobius_submit.
+	check(t, "", "mobius_submit", "deny")
+	check(t, "none", "mobius_submit", "deny")
+	check(t, "none", "mcp_clickup_list_tasks", "deny")
+
+	// Built-in Agy tools are ALWAYS denied even if a server named "run" or wildcard tool is present!
+	for _, builtin := range []string{
+		"run_command", "read_file", "view_file", "write_file", "edit_file",
+		"search_web", "list_dir", "find_by_name", "grep_search",
+		"invoke_subagent", "define_subagent", "run_workflow", "swarm",
+		"schedule", "manage_task", "browser_subagent", "browser_open",
+	} {
+		check(t, "mobius_submit,mobius_run_command,server:run,tool:*", builtin, "deny")
+	}
+
+	// Server named "run" only matches namespaced MCP tools, never run_command.
+	check(t, "mobius_submit,server:run", "run_command", "deny")
+	check(t, "mobius_submit,server:run", "mcp_run_query", "allow")
+	check(t, "mobius_submit,server:run", "mcp__run__query", "allow")
+	check(t, "mobius_submit,server:run", "run:query", "allow")
+	check(t, "mobius_submit,server:run", "ext:run:query", "allow")
+
+	// Mobius tools (both legacy "mobius" and non-colliding "mobius-outer" / normalized "mobius_outer").
+	check(t, "mobius_submit", "mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp_mobius_mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp__mobius__mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp_mobius-outer_mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp__mobius-outer__mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp_mobius_outer_mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp__mobius_outer__mobius_submit", "allow")
+	check(t, "mobius_submit", "mobius-outer:mobius_submit", "allow")
+	check(t, "mobius_submit", "ext:mobius-outer:mobius_submit", "allow")
+	check(t, "mobius_submit", "mobius_run_command", "deny")
+	check(t, "mobius_submit", "mcp_mobius-outer_mobius_run_command", "deny")
+	check(t, "mobius_submit,mobius_run_command", "mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp_mobius_mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp_mobius-outer_mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp__mobius-outer__mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp_mobius_outer_mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp__mobius_outer__mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mobius-outer:mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "ext:mobius-outer:mobius_run_command", "allow")
+	// Inner-loop tools on global mobius remain denied.
+	check(t, "mobius_submit,mobius_run_command", "mcp_mobius_claim_task", "deny")
+	check(t, "mobius_submit,mobius_run_command", "mcp__mobius__send_message", "deny")
+	check(t, "mobius_submit,mobius_run_command", "mobius:claim_task", "deny")
+
+	// Declared vs undeclared MCP servers.
+	check(t, "mobius_submit,server:clickup", "mcp_clickup_get_tasks", "allow")
+	check(t, "mobius_submit,server:clickup", "mcp_linear_get_issues", "deny")
+	check(t, "mobius_submit,tool:clickup:get_*", "clickup:get_tasks", "allow")
+	check(t, "mobius_submit,tool:clickup:get_*", "clickup:delete_task", "deny")
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

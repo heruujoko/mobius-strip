@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -63,8 +64,22 @@ func NewClaudeDriver(opts DriverOptions) *ClaudeDriver {
 func (d *ClaudeDriver) Name() string { return "claude" }
 
 func (d *ClaudeDriver) Spawn(ctx context.Context, spec SpawnSpec) (RunHandle, error) {
-	args := claudeArgs(spec, "")
-	return d.runner.launch(ctx, spec, args, nil)
+	mcpPath, cleanup, err := prepareClaudeMCPConfig(spec)
+	if err != nil {
+		return nil, err
+	}
+	args := claudeArgs(spec, "", mcpPath)
+	h, err := d.runner.launch(ctx, spec, args, nil)
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, err
+	}
+	if cleanup != nil {
+		return &cleanupRunHandle{inner: h, cleanup: cleanup}, nil
+	}
+	return h, nil
 }
 
 func (d *ClaudeDriver) Resume(ctx context.Context, sessionID string, spec SpawnSpec) (RunHandle, error) {
@@ -76,11 +91,56 @@ func (d *ClaudeDriver) Resume(ctx context.Context, sessionID string, spec SpawnS
 		return nil, errors.New("claude resume requires non-empty sessionID")
 	}
 	spec.SessionID = sessionID
-	args := claudeArgs(spec, sessionID)
-	return d.runner.launch(ctx, spec, args, nil)
+	mcpPath, cleanup, err := prepareClaudeMCPConfig(spec)
+	if err != nil {
+		return nil, err
+	}
+	args := claudeArgs(spec, sessionID, mcpPath)
+	h, err := d.runner.launch(ctx, spec, args, nil)
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, err
+	}
+	if cleanup != nil {
+		return &cleanupRunHandle{inner: h, cleanup: cleanup}, nil
+	}
+	return h, nil
 }
 
-func claudeArgs(spec SpawnSpec, resume string) []string {
+func prepareClaudeMCPConfig(spec SpawnSpec) (string, func(), error) {
+	if spec.Restricted == nil || strings.TrimSpace(spec.Restricted.MCPConfig) == "" {
+		return "", nil, nil
+	}
+	if workDir := strings.TrimSpace(spec.WorkDir); workDir != "" {
+		mcpPath := filepath.Join(workDir, ".mobius-mcp.json")
+		if err := os.WriteFile(mcpPath, []byte(spec.Restricted.MCPConfig), 0o600); err != nil {
+			return "", nil, fmt.Errorf("write claude mcp config: %w", err)
+		}
+		if err := os.Chmod(mcpPath, 0o600); err != nil {
+			_ = os.Remove(mcpPath)
+			return "", nil, fmt.Errorf("protect claude mcp config: %w", err)
+		}
+		return mcpPath, func() { _ = os.Remove(mcpPath) }, nil
+	}
+	tmpDir, err := os.MkdirTemp("", "mobius-claude-mcp-")
+	if err != nil {
+		return "", nil, fmt.Errorf("create claude mcp temp dir: %w", err)
+	}
+	mcpPath := filepath.Join(tmpDir, "mcp-config.json")
+	if err := os.WriteFile(mcpPath, []byte(spec.Restricted.MCPConfig), 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, fmt.Errorf("write claude mcp config: %w", err)
+	}
+	if err := os.Chmod(mcpPath, 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, fmt.Errorf("protect claude mcp config: %w", err)
+	}
+	return mcpPath, func() { _ = os.RemoveAll(tmpDir) }, nil
+}
+
+func claudeArgs(spec SpawnSpec, resume, mcpConfigPath string) []string {
 	args := []string{"-p"}
 	if spec.Restricted == nil {
 		args = append(args, spec.Prompt)
@@ -94,8 +154,8 @@ func claudeArgs(spec SpawnSpec, resume string) []string {
 	}
 	if restricted := spec.Restricted; restricted != nil {
 		args = append(args, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands", "--permission-mode", "dontAsk", "--system-prompt", restricted.SystemPrompt)
-		if restricted.MCPConfig != "" {
-			args = append(args, "--mcp-config", restricted.MCPConfig)
+		if mcpConfigPath != "" {
+			args = append(args, "--mcp-config", mcpConfigPath)
 		}
 		if len(restricted.AllowedTools) > 0 {
 			args = append(args, "--allowedTools", strings.Join(restricted.AllowedTools, ","))
@@ -105,6 +165,22 @@ func claudeArgs(spec SpawnSpec, resume string) []string {
 		}
 	}
 	return args
+}
+
+type cleanupRunHandle struct {
+	inner   RunHandle
+	once    sync.Once
+	cleanup func()
+}
+
+func (h *cleanupRunHandle) SessionID() string { return h.inner.SessionID() }
+
+func (h *cleanupRunHandle) Cancel() error { return h.inner.Cancel() }
+
+func (h *cleanupRunHandle) Wait(ctx context.Context) RunResult {
+	res := h.inner.Wait(ctx)
+	h.once.Do(h.cleanup)
+	return res
 }
 
 func (d *ClaudeDriver) Cancel(ctx context.Context, sessionID string) error {
@@ -248,11 +324,15 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 		}()
 
 		var (
-			outMu       sync.Mutex
-			outBuf      bytes.Buffer
-			rateLimited bool
-			resetAt     *time.Time
-			resultLine  string
+			outMu              sync.Mutex
+			outBuf             bytes.Buffer
+			stdoutRateLimited  bool
+			stdoutResetAt      *time.Time
+			otherStdoutLimited bool
+			otherStdoutResetAt *time.Time
+			stderrRateLimited  bool
+			stderrResetAt      *time.Time
+			resultLine         string
 		)
 
 		scanStream := func(rc io.Reader, capture bool) {
@@ -268,34 +348,47 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 				line := string(data)
 				line = strings.TrimSuffix(line, "\r")
 				if len(line) > 0 {
-					var matched bool
-					var parsedReset *time.Time
-					if capture && r.name == "claude" {
-						var event struct {
-							Type          string `json:"type"`
-							IsError       bool   `json:"is_error"`
-							Result        string `json:"result"`
-							RateLimitInfo struct {
-								Status   string `json:"status"`
-								ResetsAt int64  `json:"resetsAt"`
-							} `json:"rate_limit_info"`
-						}
-						if json.Unmarshal([]byte(line), &event) == nil {
-							switch event.Type {
-							case "result":
-								resultLine = line
-								if event.IsError {
-									matched, parsedReset = detectRateLimit(event.Result, r.now())
-								}
-							case "rate_limit_event":
-								if event.RateLimitInfo.Status == "rejected" {
-									matched = true
-									if event.RateLimitInfo.ResetsAt > 0 {
-										t := time.Unix(event.RateLimitInfo.ResetsAt, 0).UTC()
-										parsedReset = &t
+					var (
+						matched     bool
+						parsedReset *time.Time
+						isOtherOut  bool
+					)
+					if capture {
+						switch r.name {
+						case "claude":
+							var event struct {
+								Type          string `json:"type"`
+								IsError       bool   `json:"is_error"`
+								Result        string `json:"result"`
+								RateLimitInfo struct {
+									Status   string `json:"status"`
+									ResetsAt int64  `json:"resetsAt"`
+								} `json:"rate_limit_info"`
+							}
+							if json.Unmarshal([]byte(line), &event) == nil {
+								switch event.Type {
+								case "result":
+									resultLine = line
+									if event.IsError {
+										matched, parsedReset = detectRateLimit(event.Result, r.now())
+									}
+								case "rate_limit_event":
+									if event.RateLimitInfo.Status == "rejected" {
+										matched = true
+										if event.RateLimitInfo.ResetsAt > 0 {
+											t := time.Unix(event.RateLimitInfo.ResetsAt, 0).UTC()
+											parsedReset = &t
+										}
 									}
 								}
 							}
+						case "codex":
+							matched, parsedReset = detectCodexStdoutRateLimit(line, r.now())
+						case "agy":
+							matched, parsedReset = detectAgyStdoutRateLimit(line, r.now())
+						default:
+							isOtherOut = true
+							matched, parsedReset = detectRateLimit(line, r.now())
 						}
 					} else {
 						matched, parsedReset = detectRateLimit(line, r.now())
@@ -313,10 +406,26 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 						}
 					}
 					if matched {
-						rateLimited = true
+						var resetCopy *time.Time
 						if parsedReset != nil {
-							resetCopy := parsedReset.UTC()
-							resetAt = &resetCopy
+							t := parsedReset.UTC()
+							resetCopy = &t
+						}
+						if !capture {
+							stderrRateLimited = true
+							if resetCopy != nil {
+								stderrResetAt = resetCopy
+							}
+						} else if isOtherOut {
+							otherStdoutLimited = true
+							if resetCopy != nil {
+								otherStdoutResetAt = resetCopy
+							}
+						} else {
+							stdoutRateLimited = true
+							if resetCopy != nil {
+								stdoutResetAt = resetCopy
+							}
 						}
 					}
 					outMu.Unlock()
@@ -348,6 +457,32 @@ func (r *execRunner) launch(ctx context.Context, spec SpawnSpec, args []string, 
 				exitCode = exitErr.ExitCode()
 			} else {
 				exitCode = -1
+			}
+		}
+
+		if r.name == "agy" && !stdoutRateLimited {
+			if matched, parsedReset := detectAgyStdoutRateLimit(strings.TrimSpace(outBuf.String()), r.now()); matched {
+				stdoutRateLimited = true
+				if parsedReset != nil {
+					t := parsedReset.UTC()
+					stdoutResetAt = &t
+				}
+			}
+		}
+
+		processFailed := exitCode != 0 || waitErr != nil
+		rateLimited := stdoutRateLimited
+		resetAt := stdoutResetAt
+		if processFailed {
+			if !rateLimited && otherStdoutLimited {
+				rateLimited = true
+				resetAt = otherStdoutResetAt
+			}
+			if stderrRateLimited {
+				rateLimited = true
+				if resetAt == nil && stderrResetAt != nil {
+					resetAt = stderrResetAt
+				}
 			}
 		}
 
@@ -481,7 +616,11 @@ func buildMobiusEnv(base []string, driverName string, spec SpawnSpec, driverExtr
 
 	overrides["MOBIUS_SESSION_ID"] = spec.SessionID
 	overrides["MOBIUS_SOCK"] = spec.SocketPath
-	overrides["MOBIUS_MANAGED"] = "1"
+	if spec.Restricted != nil {
+		overrides["MOBIUS_MANAGED"] = "0"
+	} else {
+		overrides["MOBIUS_MANAGED"] = "1"
+	}
 	overrides["MOBIUS_HARNESS"] = harness
 	overrides["MOBIUS_ROLE"] = role
 	overrides["MOBIUS_ARSENAL_ID"] = spec.ArsenalID
@@ -518,6 +657,60 @@ func buildMobiusEnv(base []string, driverName string, spec SpawnSpec, driverExtr
 		}
 	}
 	return result
+}
+
+func detectCodexStdoutRateLimit(line string, now time.Time) (bool, *time.Time) {
+	var ev struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+		Error   *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(line), &ev) != nil {
+		return false, nil
+	}
+	if ev.Type != "error" && ev.Type != "turn.failed" {
+		return false, nil
+	}
+	if ev.Message != "" {
+		if matched, reset := detectRateLimit(ev.Message, now); matched {
+			return true, reset
+		}
+	}
+	if ev.Error != nil && ev.Error.Message != "" {
+		return detectRateLimit(ev.Error.Message, now)
+	}
+	return false, nil
+}
+
+func detectAgyStdoutRateLimit(raw string, now time.Time) (bool, *time.Time) {
+	if !strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		return false, nil
+	}
+	var ev struct {
+		Status   string `json:"status"`
+		IsError  bool   `json:"is_error"`
+		Error    string `json:"error"`
+		Message  string `json:"message"`
+		Response string `json:"response"`
+	}
+	if json.Unmarshal([]byte(raw), &ev) != nil {
+		return false, nil
+	}
+	isErr := ev.IsError || (ev.Status != "" && !strings.EqualFold(ev.Status, "SUCCESS")) || strings.TrimSpace(ev.Error) != ""
+	if !isErr {
+		return false, nil
+	}
+	for _, field := range []string{ev.Error, ev.Message, ev.Response} {
+		if strings.TrimSpace(field) == "" {
+			continue
+		}
+		if matched, reset := detectRateLimit(field, now); matched {
+			return true, reset
+		}
+	}
+	return false, nil
 }
 
 func detectRateLimit(line string, now time.Time) (bool, *time.Time) {

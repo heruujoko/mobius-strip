@@ -54,16 +54,16 @@ func fixture(t *testing.T) (*Service, *store.Store, *fakeAgent) {
 	t.Cleanup(func() { st.Close() })
 	a := &fakeAgent{calls: make(chan driver.SpawnSpec, 50)}
 	cfg := config.Default()
-	s := New(Options{Tick: make(chan time.Time), Store: st, Agent: a, Home: t.TempDir(), MobiusBinary: "mobius", SocketPath: "/tmp/test.sock", Now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }, LoadConfig: func() (config.Config, error) { return cfg, nil }, LoadIngesters: func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour, Model: "sonnet", Skill: "instructions", AllowedCommands: []string{"gh issue list"}}}, nil
+	s := New(Options{Tick: make(chan time.Time), Store: st, Agent: a, Home: t.TempDir(), MobiusBinary: "mobius", SocketPath: "/tmp/test.sock", Now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }, LoadConfig: func() (config.Config, error) { return cfg, nil }, LoadIngesters: func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Dir: "/tmp/.mobius/ingester", Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "test", File: "test.md", Enabled: true, Skill: "instructions", AllowedCommands: []string{"gh issue list"}}}, nil
 	}})
 	return s, st, a
 }
 func TestFirstRunNoGradesAndSchedule(t *testing.T) {
 	s, st, a := fixture(t)
 	truePath := testCommand(t, "true")
-	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour, Model: "sonnet", Skill: "instructions", AllowedCommands: []string{truePath}}}, nil
+	s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "test", File: "test.md", Enabled: true, Skill: "instructions", AllowedCommands: []string{truePath}}}, nil
 	}
 	a.run = func(ctx context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
 		rec := httptest.NewRecorder()
@@ -238,7 +238,7 @@ func TestRateLimitPausesRuns(t *testing.T) {
 	}
 	defer s.Stop()
 	a.run = func(context.Context, driver.SpawnSpec) (driver.ClaudeResult, error) {
-		return driver.ClaudeResult{}, rateLimitError{now.Add(time.Hour)}
+		return driver.ClaudeResult{}, rateLimitError{reset: now.Add(time.Hour), harness: "claude"}
 	}
 	if err := s.RunNow("test"); err != nil {
 		t.Fatal(err)
@@ -275,8 +275,8 @@ func TestBoardPreservesCardsWhenConfigFails(t *testing.T) {
 func TestBoardStatusAndOrdering(t *testing.T) {
 	s, st, _ := fixture(t)
 	ctx := context.Background()
-	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "test", Enabled: false, Schedule: time.Hour}}, nil
+	s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "test", File: "test.md", Enabled: false}}, nil
 	}
 	for _, p := range []struct {
 		ref, revision string
@@ -479,8 +479,8 @@ func TestStopCancelsRunningAgentAndCleans(t *testing.T) {
 func TestIngesterFailureDoesNotStopAnother(t *testing.T) {
 	s, st, a := fixture(t)
 	ctx := context.Background()
-	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "bad", Enabled: true, Schedule: time.Hour, Err: errors.New("fix broken settings")}, {Name: "test", Enabled: true, Schedule: time.Hour, AllowedCommands: []string{"gh issue list"}}}, nil
+	s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "bad", File: "bad.md", Enabled: true, Err: errors.New("fix broken settings")}, {Name: "test", File: "test.md", Enabled: true, AllowedCommands: []string{"gh issue list"}}}, nil
 	}
 	if err := s.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -551,4 +551,81 @@ func TestGradesInBatchesAndFetchConfiguration(t *testing.T) {
 	if !slices.Equal(sizes, []int{20, 1}) {
 		t.Fatalf("batch sizes: %v", sizes)
 	}
+}
+
+func TestFetchAllowedToolsNarrowsMCPWildcards(t *testing.T) {
+	t.Run("claude narrows MCP wildcards", func(t *testing.T) {
+		s, _, a := fixture(t)
+		if err := os.WriteFile(filepath.Join(s.opts.Home, ".claude.json"), []byte(`{"mcpServers":{"clickup":{"command":"npx"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+			return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{
+				{
+					Name:         "clickup",
+					File:         "clickup.md",
+					Enabled:      true,
+					MCPServers:   []string{"clickup"},
+					AllowedTools: []string{"mcp__clickup__get_tasks"},
+					Skill:        "Read ClickUp",
+				},
+			}, nil
+		}
+		a.run = func(_ context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
+			rec := httptest.NewRecorder()
+			s.ToolHandler().ServeHTTP(rec, httptest.NewRequest("POST", "/internal/outer/runs/"+spec.SessionID+"/submit", strings.NewReader(`{"problems":[],"resolved":[]}`)))
+			return driver.ClaudeResult{}, nil
+		}
+		if _, err := s.FetchOnce(context.Background(), "clickup"); err != nil {
+			t.Fatalf("FetchOnce claude: %v", err)
+		}
+		spec := <-a.calls
+		want := []string{"mcp__mobius__mobius_submit", "mcp__clickup__get_tasks"}
+		if !slices.Equal(spec.Restricted.AllowedTools, want) {
+			t.Fatalf("claude AllowedTools = %v, want %v", spec.Restricted.AllowedTools, want)
+		}
+	})
+
+	t.Run("agy passes raw allowed_tools without claude wildcards", func(t *testing.T) {
+		s, _, a := fixture(t)
+		if err := os.MkdirAll(filepath.Join(s.opts.Home, ".gemini", "config"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.opts.Home, ".gemini", "config", "mcp_config.json"), []byte(`{"mcpServers":{"clickup":{"serverUrl":"https://mcp.clickup.com/mcp"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a.run = func(_ context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
+			rec := httptest.NewRecorder()
+			s.ToolHandler().ServeHTTP(rec, httptest.NewRequest("POST", "/internal/outer/runs/"+spec.SessionID+"/submit", strings.NewReader(`{"problems":[],"resolved":[]}`)))
+			return driver.ClaudeResult{}, nil
+		}
+
+		// Empty allowed_tools stays empty for Agy so stageAgyOuterPlugin emits server:clickup.
+		s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+			return ingester.Config{Harness: "agy", Model: "gemini-2.5-pro", Schedule: time.Hour}, []ingester.Ingester{
+				{Name: "clickup", File: "clickup.md", Enabled: true, MCPServers: []string{"clickup"}, Skill: "Read ClickUp"},
+			}, nil
+		}
+		if _, err := s.FetchOnce(context.Background(), "clickup"); err != nil {
+			t.Fatalf("FetchOnce agy default: %v", err)
+		}
+		specDefault := <-a.calls
+		if len(specDefault.Restricted.AllowedTools) != 0 {
+			t.Fatalf("agy default AllowedTools = %v, want empty", specDefault.Restricted.AllowedTools)
+		}
+
+		// Non-empty allowed_tools is passed raw for Agy narrowing.
+		s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+			return ingester.Config{Harness: "agy", Model: "gemini-2.5-pro", Schedule: time.Hour}, []ingester.Ingester{
+				{Name: "clickup", File: "clickup.md", Enabled: true, MCPServers: []string{"clickup"}, AllowedTools: []string{"clickup:get_tasks"}, Skill: "Read ClickUp"},
+			}, nil
+		}
+		if _, err := s.FetchOnce(context.Background(), "clickup"); err != nil {
+			t.Fatalf("FetchOnce agy narrowed: %v", err)
+		}
+		specNarrow := <-a.calls
+		if !slices.Equal(specNarrow.Restricted.AllowedTools, []string{"clickup:get_tasks"}) {
+			t.Fatalf("agy narrowed AllowedTools = %v, want [clickup:get_tasks]", specNarrow.Restricted.AllowedTools)
+		}
+	})
 }

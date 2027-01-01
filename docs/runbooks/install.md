@@ -39,19 +39,19 @@ curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install
 
 Set `MOBIUS_INSTALL_DIR` on the `sh` side of the pipe to use another folder, for example `curl … | MOBIUS_INSTALL_DIR=/opt/mobius sh`.
 
-You also need Claude Code and, for GitHub issues, the GitHub CLI. The installer reports what is missing but does not install it. On Linux the window needs GTK 3 and WebKitGTK 4.1; the installer prints the package names.
+You also need at least one supported outer-loop harness (`claude`, `codex`, or `agy`) and, for GitHub issues, the GitHub CLI (`gh`). For MCP-based sources such as ClickUp, configure the MCP server in your chosen harness. The installer reports what is missing but does not install it. On Linux the window needs GTK 3 and WebKitGTK 4.1; the installer prints the package names.
 
 ## Set up a VPS
 
-1. **Install** Claude Code and `gh`, then mobius. Log in over SSH as the user who will run it, not through `su` or `sudo`:
+1. **Install** your chosen harness (`claude`, `codex`, or `agy`) and `gh` (if polling GitHub), then mobius. Log in over SSH as the user who will run it, not through `su` or `sudo`:
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/heruujoko/mobius-strip/main/install.sh | sh -s -- --ui headless
    ```
 
-2. **Sign in to GitHub** with `gh auth login`.
+2. **Sign in to your source tools** — for GitHub run `gh auth login`; for ClickUp configure the `clickup` MCP server in your chosen harness (see [ClickUp MCP setup](outer-loop.md#clickup-mcp-setup)).
 
-3. **Sign in to Claude.** Run `claude setup-token` and approve it in any browser. It prints a token that lasts one year and needs a paid Claude plan. Store it where only you can read it:
+3. **Sign in to your harness.** For Claude Code, run `claude setup-token` and approve it in any browser. It prints a token that lasts one year and needs a paid Claude plan. Store it where only you can read it:
 
    ```sh
    mkdir -p ~/.mobius
@@ -60,9 +60,9 @@ You also need Claude Code and, for GitHub issues, the GitHub CLI. The installer 
    nano ~/.mobius/service.env
    ```
 
-   Add one line: `CLAUDE_CODE_OAUTH_TOKEN=` followed by the token.
+   Add one line: `CLAUDE_CODE_OAUTH_TOKEN=` followed by the token. (If using `codex` or `agy`, sign in to that CLI and select it with `mobius settings set ingester.harness=codex` or `ingester.harness=agy`.)
 
-4. **Choose repositories** as described in the [outer loop runbook](outer-loop.md#first-setup).
+4. **Configure sources in `~/.mobius/ingester/`** — run `mobius ingester list` to seed `~/.mobius/ingester/{AGENTS.md,setting.toml,github.md,clickup.md}`, add your repositories or ClickUp scope to the skill file, and check `- [x]` in `AGENTS.md` as described in the [outer loop runbook](outer-loop.md#first-setup).
 
 5. **Start the service:**
 
@@ -111,7 +111,7 @@ The plugin is the folder `~/.config/herdr-app/mods/mobius`. Upgrades replace its
 
 | Command | Effect |
 |---|---|
-| `mobius service install` | Installs and starts it. Run it again after changing `service.env` or moving `claude` or `gh` |
+| `mobius service install` | Installs and starts it. Run it again after changing `service.env` or moving `claude`, `codex`, `agy`, or `gh` |
 | `mobius service status` | Shows whether it runs. Exit codes: 0 running, 3 stopped, 4 not installed |
 | `mobius service uninstall` | Stops and removes it |
 

@@ -112,7 +112,7 @@ Commands:
   service  Install, remove or check the background service that runs "mobius outer"
   board    Show the outer loop board in the terminal
   herdr    Install, remove or check the board in the herdr app
-  settings Change allowed settings in mobius.toml or ingester.toml
+  settings Change allowed settings in mobius.toml or ingester/setting.toml
   hook     Execute the fast PreToolUse / PostToolUse hook shim for Claude Code or agy
   mcp      Run the stdio JSON-RPC 2.0 MCP server bridging agents to mobiusd
   ingester List, create, or test an ingester
@@ -402,12 +402,17 @@ func runHook(args []string) int {
 	event := fs.String("event", "pre", "Hook event: pre or post")
 	socketPath := fs.String("socket", "", "Unix domain socket path (overrides MOBIUS_SOCK)")
 	timeoutMs := fs.Int("timeout-ms", 50, "Daemon IPC timeout in milliseconds")
+	outerGuard := fs.Bool("outer-guard", false, "Enforce outer-loop tool allowlist for agy PreToolUse")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
+	}
+
+	if *outerGuard {
+		return hook.RunOuterGuard(os.Stdin, os.Stdout, os.Getenv("MOBIUS_OUTER_ALLOW"))
 	}
 
 	sock := resolveSocketPath(*socketPath)

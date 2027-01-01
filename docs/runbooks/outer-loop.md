@@ -1,27 +1,46 @@
 # Outer loop runbook
 
-The outer loop runs Claude to fetch issues, grade them P0–P3, and show them on a local board. Cards stay in Outer; the inner loop handoff is not built yet, even when `auto_signal_inner` is enabled.
+The outer loop polls problem sources defined in `~/.mobius/ingester/` **in series** using your chosen harness (`claude`, `codex`, or `agy`), grades each problem P0–P3, and shows them on a local board. Cards stay in Outer; the inner loop handoff is not built yet, even when `auto_signal_inner` is enabled.
 
 ## First setup
 
-The [installer](install.md) is the simplest way to get mobius, and the way to run it in the background or on a server. To build it yourself, install Go 1.26 or later, Claude Code, and the GitHub CLI (`gh`). Sign in to Claude Code and run `gh auth login` with an account that can read the repositories you choose. Build the daemon:
+The [installer](install.md) is the simplest way to get mobius, and the way to run it in the background or on a server. To build it yourself, install Go 1.24 or later and sign in to at least one supported harness (`claude`, `codex`, or `agy`). For GitHub issues, also install and sign in to the GitHub CLI (`gh auth login`). Build the daemon:
 
 ```sh
 go build -o ./bin/mobius ./cmd/mobius
 ```
 
-Create `~/.mobius/ingesters/github-issues/ingester.toml` with your repositories:
+Start `./bin/mobius outer` once (or run `./bin/mobius ingester list`) to seed `~/.mobius/ingester/`:
 
-```toml
-enabled = true
-
-[settings]
-repos = ["owner/repo"]
+```text
+~/.mobius/ingester/
+├── AGENTS.md      # ## Sources checklist (- [x] / - [ ]) and authoring guide
+├── setting.toml   # Shared harness ("claude" | "codex" | "agy"), model, schedule
+├── github.md      # Built-in GitHub issues skill (gh CLI via allowed_commands)
+└── clickup.md     # Built-in ClickUp tasks skill (ClickUp MCP via mcp_servers)
 ```
 
-The built-in GitHub ingester is disabled until you enable it and set at least one repository. It defaults to a 15-minute schedule, the `sonnet` model, and the allowed commands `gh issue list` and `gh issue view`.
+Seeding only happens when `~/.mobius/ingester/` does not yet exist; existing edits and deleted built-in files are never overwritten or recreated.
 
-Run `./bin/mobius outer` and open <http://127.0.0.1:7745>. The dashboard shows each ingester's state and a **Run now** button. Ctrl-C stops the daemon and its running agents. It can run alongside `mobius daemon`; it uses its own socket and database.
+Both built-in sources start unchecked (`- [ ]`) in `AGENTS.md`:
+
+1. Edit `~/.mobius/ingester/github.md` and list your repositories under **Scope** (or edit `~/.mobius/ingester/clickup.md` with your ClickUp workspace/list IDs after configuring the `clickup` MCP server).
+2. Enable the source in `~/.mobius/ingester/AGENTS.md` by changing `- [ ]` to `- [x]`:
+
+   ```markdown
+   ## Sources
+
+   - [x] [github](github.md)
+   - [ ] [clickup](clickup.md)
+   ```
+
+3. Choose your harness, model, and schedule in `~/.mobius/ingester/setting.toml` or via `mobius settings set`:
+
+   ```sh
+   ./bin/mobius settings set ingester.harness=claude ingester.model=sonnet ingester.schedule=15m
+   ```
+
+Open <http://127.0.0.1:7745>. The dashboard shows each source's state (`Waiting`, `Queued`, `Fetching`, `Grading`, `Failed`, or `Disabled`) and a **Run now** button. Ctrl-C stops the daemon and its running agents. It can run alongside `mobius daemon`; it uses its own socket and database.
 
 ## Board in the terminal
 
@@ -37,7 +56,7 @@ Run `./bin/mobius outer` and open <http://127.0.0.1:7745>. The dashboard shows e
 | `Esc` | Go back; on the board, quit |
 | `q` | Quit |
 
-It connects to `outer.http_addr`, or to another loopback address with `--url`. If the daemon requires a token, the board uses `MOBIUS_API_TOKEN` or `daemon.api_token`. For scripts, `mobius board --json` prints the board and settings, and `mobius board --run NAME` starts an ingester. To open the board inside the herdr app, see the [install guide](install.md#the-herdr-app-plugin).
+It connects to `outer.http_addr`, or to another loopback address with `--url`. If the daemon requires a token, the board uses `MOBIUS_API_TOKEN` or `daemon.api_token`. For scripts, `mobius board --json` prints the board and settings, and `mobius board --run NAME` starts or queues an ingester. To open the board inside the herdr app, see the [install guide](install.md#the-herdr-app-plugin).
 
 ## Desktop window
 
@@ -51,9 +70,9 @@ go build -tags desktop,production,webkit2_41 -o mobius-desktop .
 
 On macOS, build with `CGO_LDFLAGS="-framework UniformTypeIdentifiers" go build -tags desktop,production -o mobius-desktop .` instead. Start the outer daemon first. The window reconnects if the daemon is unavailable; closing it leaves the daemon running. Use `--url http://127.0.0.1:7745` to choose a different loopback address. If the daemon requires a token, set `MOBIUS_API_TOKEN` for the window.
 
-## Settings and defaults
+## Settings, harnesses, and serial execution
 
-The daemon reads `~/.mobius/mobius.toml`. Its `[outer]` defaults are:
+The daemon reads `~/.mobius/mobius.toml` for general `[outer]` defaults:
 
 ```toml
 [outer]
@@ -64,33 +83,67 @@ db_path = "~/.mobius/outer.db"
 grading_model = "sonnet"
 ```
 
-There is no time limit on a run and no limit on runs per hour. Each source runs on its own `schedule`, one run at a time, and mobius waits when Claude reports a usage limit. If a Claude run hangs, its source stays busy until you restart the daemon; other sources continue. After a fetch, a source with ungraded problems is graded before it fetches again. Settings are reloaded before the next scheduling decision. The dashboard's Settings page shows the effective values and whether instructions are defaults or overrides.
+And `~/.mobius/ingester/setting.toml` for the shared ingester runner:
 
-Built-in defaults ship in the binary. To change the GitHub ingester, add keys to `~/.mobius/ingesters/github-issues/ingester.toml`; omitted keys keep their defaults. Replace its instructions by creating `~/.mobius/ingesters/github-issues/SKILL.md`. Replace the grading rules for all ingesters by creating `~/.mobius/grading.md`. Each Markdown override replaces the whole built-in file. The built-in grading rules classify security and severe blocking issues as P0, high-impact features or bugs as P1, improvements as P2, and small tweaks or documentation as P3.
+```toml
+harness = "claude" # "claude" | "codex" | "agy"
+model = "sonnet"
+schedule = "15m"
+```
+
+- **Shared harness (`claude` | `codex` | `agy`):** Both fetch and grade runs execute on the configured `harness` (`setting.toml` `model` for fetching; `outer.grading_model` in `mobius.toml` for grading). Outer runs set `MOBIUS_MANAGED=0` so inner-loop `mobius hook` shims never block them, and isolate per-run tools/MCPs without modifying your global harness config files.
+- **Strict serial execution:** Enabled sources execute strictly **one at a time** in a FIFO queue (in `AGENTS.md` checklist order when due together, or oldest-run-first thereafter). This avoids concurrent OAuth token refreshes on shared MCP servers and burst rate limits. Triggering **Run now** while another source is active marks the requested source as **Queued** and runs it next.
+- **Scheduling & retries:** There is no time limit on a run and no limit on runs per hour. Mobius waits when a harness reports a usage limit. After a fetch, ungraded problems are graded before the next source runs. Settings, `AGENTS.md`, and skill files are reloaded before each scheduling decision.
+- **Grading rules:** Replace the built-in grading rules for all ingesters by creating `~/.mobius/grading.md`. The built-in rules classify security and severe blocking issues as P0, high-impact features or bugs as P1, improvements as P2, and small tweaks or documentation as P3.
+
+## ClickUp MCP setup
+
+`~/.mobius/ingester/clickup.md` declares `mcp_servers: ["clickup"]`. Mobius never stores MCP tokens inside `~/.mobius/`; instead, configure a `clickup` MCP server once in your chosen harness's own config file:
+
+- **Claude Code (`harness = "claude"`):** add `clickup` under `mcpServers` in `~/.claude.json` (or `~/.claude/mcp.json`).
+- **Codex (`harness = "codex"`):** add `[mcp_servers.clickup]` in `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`).
+- **Antigravity (`harness = "agy"`):** add `clickup` under `mcpServers` in `~/.gemini/config/mcp_config.json`.
+
+Before spawning an agent, Mobius checks that every server declared in `mcp_servers` exists on the selected harness and fails fast with an actionable error if it is missing. Then add your workspace/space/list IDs to `~/.mobius/ingester/clickup.md`, test with `mobius ingester test clickup`, and enable `- [x] [clickup](clickup.md)` in `~/.mobius/ingester/AGENTS.md`.
 
 ## Change settings without editing files
 
-The **Settings** tab of the herdr app panel can change the general settings, and turn a source on or off, set its schedule and model, and edit its repositories. Changes apply after **Save**, without a restart. The browser, desktop and terminal pages show settings but do not change them.
+The **Settings** tab of the herdr app panel edits **General** (`outer.auto_signal_inner`, `outer.grading_model`) and **Ingester** (`ingester.harness`, `ingester.model`, `ingester.schedule`). Individual sources (`github`, `clickup`, and custom skills) are shown read-only with their `AGENTS.md` status, file name, declared commands/MCP servers, instructions, and any errors. Changes apply after **Save**, without a restart. The browser, desktop, and terminal pages show settings read-only.
 
-In a terminal, use `mobius settings set`. One call changes one file, with all its values or none:
+In a terminal, use `mobius settings set`. One call changes one file (`mobius.toml` or `ingester/setting.toml`), with all its values or none:
 
 ```sh
 mobius settings set outer.grading_model=opus outer.auto_signal_inner=false
-mobius settings set ingester.github-issues.settings.repos=owner/one,owner/two ingester.github-issues.enabled=true
+mobius settings set ingester.harness=codex ingester.model=gpt-5.4 ingester.schedule=30m
 ```
 
-Run `mobius settings --help` for all keys. A value that mobius cannot use is refused and the file stays as it was. Comments and other settings are kept, except comments inside a repository list that you change.
+Run `mobius settings --help` for all keys. Invalid values are refused and the file is left unchanged while preserving comments and permissions.
 
-The HTTP address, database, API token and allowed commands can only be changed in the files. Allowed commands limit what an agent that reads public issue text may run.
+The HTTP address, database, API token, `AGENTS.md` checklist, and skill frontmatter (`allowed_commands`, `mcp_servers`, `allowed_tools`) are edited in the files under `~/.mobius/`.
 
 ## Create an ingester
 
-Run `mobius ingester list` to see ingesters and errors. Run `mobius ingester new <name>` to create a disabled ingester from the GitHub template without overwriting existing files. Edit `~/.mobius/ingesters/<name>/ingester.toml` and `SKILL.md` for the source, its CLI, and the problems to submit. Choose the smallest read-only `allowed_commands` list that works. Names use lowercase letters, digits, and hyphens; schedules must be at least one minute.
+Run `mobius ingester list` to inspect the configured harness, model, schedule, and every source in `AGENTS.md` order (along with any parse or validation errors).
 
-Run `mobius ingester test <name>` to perform a real fetch into a temporary database and print the problems without saving them to the real database. It works while the ingester is disabled and uses Claude quota. Check the output, then set `enabled = true` when ready. The `create-ingester` Claude skill can guide this process. Keep tokens out of these files; the ingester uses the CLI's existing login.
+Run `mobius ingester new <name>` to scaffold `~/.mobius/ingester/<name>.md` and append an unchecked `- [ ] [<name>](<name>.md)` entry under `## Sources` in `AGENTS.md`. Edit `<name>.md` to declare at least one `allowed_commands` entry or `mcp_servers` entry in its YAML frontmatter:
+
+```markdown
+---
+allowed_commands:
+  - gh issue list
+  - gh issue view
+mcp_servers: []
+allowed_tools: []
+---
+# Source instructions...
+```
+
+Names use lowercase letters, digits, and hyphens. Choose the smallest read-only `allowed_commands` or `mcp_servers` list that works, and keep tokens out of `~/.mobius/ingester/*.md`.
+
+Run `mobius ingester test <name>` to perform a real fetch into a temporary database and print the problems without saving them to `outer.db`. It works while the source is unchecked (`- [ ]`) and uses quota on the configured harness. Check the output, then check `- [x]` in `AGENTS.md` when ready. The `create-ingester` harness skill can guide this process.
 
 ## Access, accuracy, and cost
 
-Each run uses Claude quota. A fetch that finds ungraded problems also starts a grading run, which uses more quota. In a live test on 2026-12-31 with `sonnet`, a first run that fetched and graded five issues was reported as about $0.18, and a run that found nothing new as about $0.02. At the default 15-minute schedule, idle checks alone would come to roughly $1.70 a day. The figures are Claude's own estimates; on a subscription, runs count towards your usage limits instead. Set a longer `schedule` to use less. Issue text is sent to Claude for grading. An ingester can read whatever its CLI login can access, public or private. Repository settings and instructions guide the agent but are not a hard access boundary. Use a limited login and narrow allowed commands if needed.
+Each run uses quota on your configured harness (`claude`, `codex`, or `agy`). A fetch that finds ungraded problems also starts a grading run, which uses more quota. In a live test on 2026-12-31 with Claude `sonnet`, a first run that fetched and graded five issues was reported as about $0.18, and a run that found nothing new as about $0.02. At the default 15-minute schedule, idle checks alone would come to roughly $1.70 a day. Set a longer `ingester.schedule` to use less. Issue and task text is sent to the configured harness for fetching and grading. An ingester can read whatever its CLI login or configured MCP server can access, public or private. Skill instructions guide the agent but are not a hard access boundary; use a limited login and narrow `allowed_commands` / `mcp_servers` if needed.
 
-Card text is copied by an agent and may be incomplete or inaccurate; the linked issue is the source of truth. Failed grading leaves a card ungraded for a later retry. A closed issue leaves the board after the next successful check.
+Card text is copied by an agent and may be incomplete or inaccurate; the linked issue or task is the source of truth. Failed grading leaves a card ungraded for a later retry. A closed item leaves the board after the next successful check.

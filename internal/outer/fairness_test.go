@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,8 +23,8 @@ func TestPendingGradeRunsBeforeNextFetchAfterInterruption(t *testing.T) {
 			ctx := context.Background()
 			now := s.opts.Now()
 			s.opts.Now = func() time.Time { return now }
-			s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-				return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour, AllowedCommands: []string{truePath}}}, nil
+			s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+				return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "test", File: "test.md", Enabled: true, AllowedCommands: []string{truePath}}}, nil
 			}
 			p, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: "test", Source: "github", SourceRef: "one", Revision: "1", Summary: "issue"})
 			if err != nil {
@@ -106,8 +107,8 @@ func TestPendingGradeRunsBeforeNextFetchAfterInterruption(t *testing.T) {
 func TestFetchRunsBeforeGradeAndOtherSourceIsNotBlocked(t *testing.T) {
 	s, st, a := fixture(t)
 	ctx := context.Background()
-	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour}, {Name: "other", Enabled: true, Schedule: time.Hour}}, nil
+	s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "test", File: "test.md", Enabled: true}, {Name: "other", File: "other.md", Enabled: true}}, nil
 	}
 	_, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: "test", Source: "github", SourceRef: "one", Revision: "1", Summary: "issue"})
 	if err != nil {
@@ -150,8 +151,8 @@ func TestReservedGradeIsBusyWhileOtherSourceRuns(t *testing.T) {
 	ctx := context.Background()
 	now := s.opts.Now()
 	s.opts.Now = func() time.Time { return now }
-	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "test", Enabled: true, Schedule: time.Hour}, {Name: "other", Enabled: true, Schedule: time.Hour}}, nil
+	s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "test", File: "test.md", Enabled: true}, {Name: "other", File: "other.md", Enabled: true}}, nil
 	}
 	if _, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: "test", Source: "github", SourceRef: "one", Revision: "1", Summary: "issue"}); err != nil {
 		t.Fatal(err)
@@ -191,10 +192,76 @@ func TestReservedGradeIsBusyWhileOtherSourceRuns(t *testing.T) {
 		t.Errorf("expected busy: %v", err)
 	}
 	if err := s.RunNow("other"); err != nil {
-		t.Errorf("expected other source to run while test is grading: %v", err)
+		t.Errorf("expected other source to queue while test is grading: %v", err)
+	}
+	board, err = s.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if board.Ingesters[1].State != "queued" {
+		t.Fatalf("other state = %q, want queued", board.Ingesters[1].State)
+	}
+	if err := s.RunNow("other"); !errors.Is(err, ErrBusy) {
+		t.Errorf("expected busy on duplicate queue of other: %v", err)
 	}
 	close(release)
 	s.waitIdle()
+}
+
+func TestSerialExecutionMaxConcurrencyOne(t *testing.T) {
+	s, st, a := fixture(t)
+	ctx := context.Background()
+	s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{
+			{Name: "github", File: "github.md", Enabled: true, AllowedCommands: []string{"gh issue list"}},
+			{Name: "clickup", File: "clickup.md", Enabled: true, AllowedCommands: []string{"cu list"}},
+		}, nil
+	}
+	for _, name := range []string{"github", "clickup"} {
+		if _, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: name, Source: name, SourceRef: name + "#1", Revision: "1", Summary: "issue"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var active, maxSeen atomic.Int32
+	var order []string
+	a.run = func(_ context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
+		cur := active.Add(1)
+		for {
+			prev := maxSeen.Load()
+			if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		if spec.Restricted.JSONSchema == "" {
+			runs, _ := st.ListOuterRuns(ctx, 10)
+			for _, r := range runs {
+				if r.ID == spec.SessionID {
+					order = append(order, r.Ingester)
+					break
+				}
+			}
+			active.Add(-1)
+			return driver.ClaudeResult{}, nil
+		}
+		active.Add(-1)
+		return driver.ClaudeResult{StructuredOutput: []byte(`{"grades":[]}`)}, nil
+	}
+
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	s.tick(ctx)
+	s.waitIdle()
+
+	if got := maxSeen.Load(); got != 1 {
+		t.Fatalf("max concurrent outer runs = %d, want 1", got)
+	}
+	if fmt.Sprint(order) != "[github clickup]" {
+		t.Fatalf("serial execution order = %v, want [github clickup]", order)
+	}
 }
 
 func TestBothSourcesFetchAndGradeEveryHour(t *testing.T) {
@@ -203,8 +270,8 @@ func TestBothSourcesFetchAndGradeEveryHour(t *testing.T) {
 	ctx := context.Background()
 	now := s.opts.Now()
 	s.opts.Now = func() time.Time { return now }
-	s.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) {
-		return []ingester.Ingester{{Name: "a", Enabled: true, Schedule: time.Hour}, {Name: "b", Enabled: true, Schedule: time.Hour}}, nil
+	s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "a", File: "a.md", Enabled: true}, {Name: "b", File: "b.md", Enabled: true}}, nil
 	}
 	for _, name := range []string{"a", "b"} {
 		if _, _, err := st.UpsertProblem(ctx, domain.SignalIn{Ingester: name, Source: "github", SourceRef: name, Revision: "1", Summary: "issue"}); err != nil {

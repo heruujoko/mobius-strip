@@ -5,18 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strings"
+	"slices"
 
 	"github.com/heruujoko/mobius-strip/internal/domain"
 	"github.com/heruujoko/mobius-strip/internal/ingester"
 )
 
 type SettingsView struct {
-	ConfigDir string             `json:"config_dir"`
-	General   GeneralSettings    `json:"general"`
-	Ingesters []IngesterSettings `json:"ingesters"`
-	Grading   GradingSettings    `json:"grading"`
+	ConfigDir string               `json:"config_dir"`
+	General   GeneralSettings      `json:"general"`
+	Ingester  SharedIngesterConfig `json:"ingester"`
+	Ingesters []IngesterSettings   `json:"ingesters"`
+	Grading   GradingSettings      `json:"grading"`
 }
+
 type GeneralSettings struct {
 	AutoSignalInner bool   `json:"auto_signal_inner"`
 	GradingModel    string `json:"grading_model"`
@@ -24,18 +26,28 @@ type GeneralSettings struct {
 	DBPath          string `json:"db_path"`
 	APITokenSet     bool   `json:"api_token_set"`
 }
-type IngesterSettings struct {
-	Name            string         `json:"name"`
-	Enabled         bool           `json:"enabled"`
-	Schedule        string         `json:"schedule"`
-	Model           string         `json:"model"`
-	AllowedCommands []string       `json:"allowed_commands"`
-	Settings        map[string]any `json:"settings"`
-	SettingsSource  string         `json:"settings_source"`
-	Skill           string         `json:"skill"`
-	SkillSource     string         `json:"skill_source"`
-	Error           string         `json:"error"`
+
+type SharedIngesterConfig struct {
+	Dir            string `json:"dir"`
+	Harness        string `json:"harness"`
+	Model          string `json:"model"`
+	Schedule       string `json:"schedule"`
+	SettingsSource string `json:"settings_source"`
+	AgentsSource   string `json:"agents_source"`
 }
+
+type IngesterSettings struct {
+	Name            string   `json:"name"`
+	File            string   `json:"file"`
+	Enabled         bool     `json:"enabled"`
+	AllowedCommands []string `json:"allowed_commands"`
+	MCPServers      []string `json:"mcp_servers"`
+	AllowedTools    []string `json:"allowed_tools"`
+	Skill           string   `json:"skill"`
+	SkillSource     string   `json:"skill_source"`
+	Error           string   `json:"error"`
+}
+
 type GradingSettings struct {
 	Text   string `json:"text"`
 	Source string `json:"source"`
@@ -47,8 +59,16 @@ func source(overridden bool) string {
 	}
 	return "default"
 }
+
+func nonNilSlice(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	return slices.Clone(in)
+}
+
 func (s *Service) Settings() (SettingsView, error) {
-	list, cfg, err := s.loadBasic()
+	ingCfg, list, cfg, err := s.loadBasic()
 	if err != nil {
 		return SettingsView{}, err
 	}
@@ -63,9 +83,42 @@ func (s *Service) Settings() (SettingsView, error) {
 	if db == "" {
 		db = cfg.Outer.DBPath
 	}
-	v := SettingsView{ConfigDir: filepath.Join(s.opts.Home, ".mobius"), General: GeneralSettings{cfg.Outer.AutoSignalInner, cfg.Outer.GradingModel, addr, db, s.opts.APITokenSet || cfg.Daemon.APIToken != ""}, Ingesters: []IngesterSettings{}, Grading: GradingSettings{rules, source(overridden)}}
+	dir := ingCfg.Dir
+	if dir == "" {
+		dir = ingester.Dir(s.opts.Home)
+	}
+	v := SettingsView{
+		ConfigDir: filepath.Join(s.opts.Home, ".mobius"),
+		General: GeneralSettings{
+			AutoSignalInner: cfg.Outer.AutoSignalInner,
+			GradingModel:    cfg.Outer.GradingModel,
+			HTTPAddr:        addr,
+			DBPath:          db,
+			APITokenSet:     s.opts.APITokenSet || cfg.Daemon.APIToken != "",
+		},
+		Ingester: SharedIngesterConfig{
+			Dir:            dir,
+			Harness:        ingCfg.Harness,
+			Model:          ingCfg.Model,
+			Schedule:       ingCfg.Schedule.String(),
+			SettingsSource: source(ingCfg.SettingsOverridden),
+			AgentsSource:   source(ingCfg.AgentsOverridden),
+		},
+		Ingesters: make([]IngesterSettings, 0, len(list)),
+		Grading:   GradingSettings{Text: rules, Source: source(overridden)},
+	}
 	for _, in := range list {
-		v.Ingesters = append(v.Ingesters, IngesterSettings{in.Name, in.Enabled, in.Schedule.String(), in.Model, in.AllowedCommands, in.Settings, source(in.SettingsOverridden), in.Skill, source(in.SkillOverridden), cleanError(in.Err)})
+		v.Ingesters = append(v.Ingesters, IngesterSettings{
+			Name:            in.Name,
+			File:            in.File,
+			Enabled:         in.Enabled,
+			AllowedCommands: nonNilSlice(in.AllowedCommands),
+			MCPServers:      nonNilSlice(in.MCPServers),
+			AllowedTools:    nonNilSlice(in.AllowedTools),
+			Skill:           in.Skill,
+			SkillSource:     source(in.SkillOverridden),
+			Error:           cleanError(in.Err),
+		})
 	}
 	return v, nil
 }
@@ -74,46 +127,17 @@ func validateFetchOnce(in ingester.Ingester) error {
 	if in.Err != nil {
 		return in.Err
 	}
-	usable := false
-	for _, cmd := range in.AllowedCommands {
-		if strings.TrimSpace(cmd) != "" {
-			usable = true
-			break
-		}
-	}
-	if !usable {
-		return errors.New("ingester needs an allowed command; edit ingester.toml")
-	}
-	if in.Name == "github-issues" {
-		var repos []string
-		switch v := in.Settings["repos"].(type) {
-		case []string:
-			repos = v
-		case []any:
-			for _, r := range v {
-				s, ok := r.(string)
-				if !ok {
-					return errors.New("github-issues repositories must be nonempty strings; edit [settings].repos")
-				}
-				repos = append(repos, s)
-			}
-		}
-		if len(repos) == 0 {
-			return errors.New("github-issues needs at least one repository; edit [settings].repos")
-		}
-		for _, r := range repos {
-			if strings.TrimSpace(r) == "" {
-				return errors.New("github-issues repositories must be nonempty strings; edit [settings].repos")
-			}
-		}
+	if !in.HasUsableTools() {
+		return fmt.Errorf("ingester %q needs at least one allowed_commands or mcp_servers entry; edit %s", in.Name, in.File)
 	}
 	return nil
 }
+
 func (s *Service) FetchOnce(ctx context.Context, name string) ([]domain.SignalIn, error) {
 	if ctx == nil || s.opts.Store == nil {
 		return nil, errors.New("store and context required; configure the service")
 	}
-	list, _, err := s.loadBasic()
+	ingCfg, list, _, err := s.loadBasic()
 	if err != nil {
 		return nil, err
 	}
@@ -131,23 +155,24 @@ func (s *Service) FetchOnce(ctx context.Context, name string) ([]domain.SignalIn
 		return nil, fmt.Errorf("%w: %v", ErrDisabled, err)
 	}
 	s.mu.Lock()
-	if s.busy[name] {
+	if s.active == name || s.queued[name] {
 		s.mu.Unlock()
 		return nil, ErrBusy
 	}
-	run, err := s.reserveLocked(ctx, name, "fetch")
+	run, err := s.reserveLocked(ctx, name, "fetch", ingCfg.Harness, ingCfg.Model)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
-	s.busy[name] = true
+	s.active = name
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.busy, name); s.mu.Unlock() }()
-	found, cost, runErr := s.fetch(ctx, *in, run)
+	defer func() { s.mu.Lock(); s.active = ""; s.mu.Unlock() }()
+
+	found, cost, runErr := s.fetch(ctx, ingCfg, *in, run)
 	if ctx.Err() != nil {
-		runErr = safeAgentError(ctx, runErr)
+		runErr = safeAgentError(ctx, ingCfg.Harness, runErr)
 	}
-	s.finish(run, found, cost, runErr)
+	s.finish(run, ingCfg.Harness, ingCfg.Model, found, cost, runErr)
 	if runErr != nil {
 		return nil, runErr
 	}

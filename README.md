@@ -12,17 +12,28 @@ For Linux, available once the first release is published. On macOS, build from s
 
 ## Outer loop
 
-The outer loop fetches issues on a schedule, grades them with Claude, and shows them on a local board. Each run uses Claude quota.
+The outer loop polls problem sources in `~/.mobius/ingester/` **in series** using a single configured harness (`claude`, `codex`, or `agy`), grades each problem P0–P3, and shows them on a local board. Each run uses quota on your chosen harness.
 
 ```sh
 go build -o ./bin/mobius ./cmd/mobius
-mkdir -p ~/.mobius/ingesters/github-issues
-printf 'enabled = true\n[settings]\nrepos = ["owner/repo"]\n' > ~/.mobius/ingesters/github-issues/ingester.toml
 ./bin/mobius outer
+# First run seeds ~/.mobius/ingester/{AGENTS.md,setting.toml,github.md,clickup.md}
 # Open http://127.0.0.1:7745 in your browser
 ```
 
-Replace `owner/repo` and sign in to Claude Code and `gh` first. This setup overwrites the GitHub ingester settings file if it already exists. See the [outer loop runbook](docs/runbooks/outer-loop.md) for the terminal board, desktop window, custom ingesters, and access and cost details.
+All seeded sources start unchecked (`- [ ]`) in `~/.mobius/ingester/AGENTS.md` so no quota is used before you configure scope. To enable GitHub issues or ClickUp tasks:
+
+1. Add your repositories to `~/.mobius/ingester/github.md` (with `gh auth login`) or configure a `clickup` MCP server in your chosen harness and add your workspace/list scope to `~/.mobius/ingester/clickup.md`.
+2. Check `- [x]` next to the source in `~/.mobius/ingester/AGENTS.md`.
+3. Optionally switch harness, model, or schedule without editing files:
+
+```sh
+./bin/mobius settings set ingester.harness=claude ingester.model=sonnet ingester.schedule=15m
+./bin/mobius ingester list
+./bin/mobius ingester test github
+```
+
+See the [outer loop runbook](docs/runbooks/outer-loop.md) for the terminal board, desktop window, `claude` / `codex` / `agy` harness and ClickUp MCP setup, custom markdown skills (`mobius ingester new`), and access and cost details.
 
 ## Architecture
 
@@ -116,9 +127,10 @@ Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-
 | `mobius doctor` | Read-only diagnostics + `<1s` zero-token smoke checks (`--smoke=true\|false`, `--live-llm`, `--json`) |
 | `mobius daemon` | Start local Unix socket + HTTP/WS server (auto-loads `~/.mobius/mobius.toml`; `--enable-managers` wires Outer & Inner Loop Managers) |
 | `mobius outer` | Start the outer loop daemon and dashboard |
+| `mobius ingester` | Manage outer-loop skills in `~/.mobius/ingester/` (`list`, `new`, `test`) |
 | `mobius board` | Show the outer loop board in the terminal |
 | `mobius herdr` | Show the board inside the herdr app (`install`, `uninstall`, `status`) |
-| `mobius settings` | Change settings from the command line (`set KEY=VALUE...`) |
+| `mobius settings` | Change settings from the command line (`set KEY=VALUE...` for `outer.*` and `ingester.*`) |
 | `mobius service` | Run the outer loop in the background (`install`, `uninstall`, `status`) |
 | `mobius version` | Print the version |
 | `mobius hook` | Fast `PreToolUse`/`PostToolUse` shim (`--harness claude\|agy --event pre\|post`) |

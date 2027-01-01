@@ -120,3 +120,24 @@ func TestProtectOuterDatabaseRejectsNonRegular(t *testing.T) {
 		}
 	}
 }
+
+func TestOuterRequiredBinariesFollowsConfiguredHarness(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".mobius", "ingester"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".mobius", "ingester", "setting.toml"), []byte("harness = \"codex\"\nmodel = \"gpt-5.4\"\nschedule = \"15m\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".mobius", "ingester", "AGENTS.md"), []byte("## Sources\n- [x] [github](github.md)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".mobius", "ingester", "github.md"), []byte("---\nallowed_commands: [\"gh issue list\"]\n---\nbody\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bins := outerRequiredBinaries(home)
+	if !bins["codex"] || !bins["gh"] || bins["claude"] {
+		t.Fatalf("unexpected required binaries: %v", bins)
+	}
+}

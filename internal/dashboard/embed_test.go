@@ -29,9 +29,14 @@ func TestAssetsAndSecurityHeaders(t *testing.T) {
 				t.Error("inline style or script")
 			}
 			if path == "/app.js" {
-				for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML"} {
+				for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "ingester.toml"} {
 					if strings.Contains(s, bad) {
-						t.Errorf("unsafe DOM API %s", bad)
+						t.Errorf("unexpected string %q in app.js", bad)
+					}
+				}
+				for _, want := range []string{"AGENTS.md", "queued", "Skills folder", "MCP servers", "Allowed tools"} {
+					if !strings.Contains(s, want) {
+						t.Errorf("missing expected string %q in app.js", want)
 					}
 				}
 			}

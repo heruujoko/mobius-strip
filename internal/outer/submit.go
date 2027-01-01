@@ -49,7 +49,7 @@ func (h *toolHandler) submit(ctx context.Context, w http.ResponseWriter, req *ht
 		http.Error(w, "problem store unavailable; check the daemon", http.StatusServiceUnavailable)
 		return
 	}
-	totals := SubmitTotals{}
+	totals := SubmitTotals{SubmitCalls: 1}
 	errs := make([]submitError, 0)
 	for i, p := range in.Problems {
 		if strings.TrimSpace(p.Source) == "" || strings.TrimSpace(p.SourceRef) == "" || strings.TrimSpace(p.Revision) == "" || strings.TrimSpace(p.Summary) == "" {
@@ -103,4 +103,5 @@ func addTotals(a *SubmitTotals, b SubmitTotals) {
 	a.Unchanged += b.Unchanged
 	a.Closed += b.Closed
 	a.Rejected += b.Rejected
+	a.SubmitCalls += b.SubmitCalls
 }

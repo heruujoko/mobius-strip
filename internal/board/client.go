@@ -167,7 +167,7 @@ func (c *Client) RunEnabled(ctx context.Context, name string) error {
 		return fmt.Errorf("no ingester is named %q", termtext.Line(name))
 	}
 	if !b.Ingesters[i].Enabled {
-		return fmt.Errorf("the ingester %q is disabled; enable it in its ingester.toml", termtext.Line(name))
+		return fmt.Errorf("the ingester %q is disabled; enable it in AGENTS.md", termtext.Line(name))
 	}
 	return c.Run(ctx, name)
 }
@@ -254,36 +254,26 @@ func cleanBoard(b *outer.Board) {
 
 func cleanSettings(s *outer.SettingsView) {
 	g := &s.General
-	cleanAll(&s.ConfigDir, &g.GradingModel, &g.HTTPAddr, &g.DBPath, &s.Grading.Source)
+	ig := &s.Ingester
+	cleanAll(
+		&s.ConfigDir,
+		&g.GradingModel, &g.HTTPAddr, &g.DBPath,
+		&ig.Dir, &ig.Harness, &ig.Model, &ig.Schedule, &ig.SettingsSource, &ig.AgentsSource,
+		&s.Grading.Source,
+	)
 	s.Grading.Text = termtext.Text(s.Grading.Text)
 	for i := range s.Ingesters {
 		in := &s.Ingesters[i]
-		cleanAll(&in.Name, &in.Schedule, &in.Model, &in.SettingsSource, &in.SkillSource, &in.Error)
+		cleanAll(&in.Name, &in.File, &in.SkillSource, &in.Error)
 		for j := range in.AllowedCommands {
 			cleanAll(&in.AllowedCommands[j])
 		}
+		for j := range in.MCPServers {
+			cleanAll(&in.MCPServers[j])
+		}
+		for j := range in.AllowedTools {
+			cleanAll(&in.AllowedTools[j])
+		}
 		in.Skill = termtext.Text(in.Skill)
-		if in.Settings != nil {
-			in.Settings = cleanValue(in.Settings).(map[string]any)
-		}
 	}
-}
-
-// cleanValue cleans the free-form settings of an ingester, names included.
-func cleanValue(v any) any {
-	switch v := v.(type) {
-	case string:
-		return termtext.Line(v)
-	case []any:
-		for i := range v {
-			v[i] = cleanValue(v[i])
-		}
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for key, item := range v {
-			out[termtext.Line(key)] = cleanValue(item)
-		}
-		return out
-	}
-	return v
 }
