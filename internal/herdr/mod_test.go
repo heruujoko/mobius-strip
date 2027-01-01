@@ -56,7 +56,11 @@ func TestModDrawsInTheRealApp(t *testing.T) {
 	}
 	states, err := os.ReadFile("testdata/states.js")
 	must(t, err)
-	names := []string{"loading", "board", "details", "narrow", "narrowDetails", "short", "zoomed", "settings", "narrowSettings",
+	names := []string{"loading", "board", "details", "narrow", "narrowDetails", "short", "zoomed",
+		"ingesters400", "ingesters1200",
+		"projectBoard400", "projectBoard1200", "projectFrozen400", "projectFrozen1200", "projectRepopulating1200",
+		"projectCreate400", "projectCreate1200", "projectEdit1200", "projectDetailsFrozen1200",
+		"settings", "narrowSettings",
 		"settingsDrafts400", "settingsDrafts1200", "settingsSaving400", "settingsSaving1200", "settingsError400", "settingsError1200",
 		"offline", "unreachable", "auth", "config", "missing", "output", "empty", "nothingEnabled", "odd",
 		"compact300", "compact400", "compact639", "wide1200", "compactDetails", "compactLoading", "compactMissing", "compactOffline", "compactEmpty", "compactNothingEnabled"}

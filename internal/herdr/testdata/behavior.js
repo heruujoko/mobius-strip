@@ -8,7 +8,11 @@ copyFileSync(new URL("./states.js", import.meta.url), new URL("./mod/states.js",
 const { board, settings } = await import("./mod/states.js");
 const { default: Mobius } = await import("./mod/main.js");
 const model = await import("./mod/model.js");
-const { relative, isWebAddress, parseDurationMs, parseSave, closeAction, settingsSections, status, notice, STALE_MESSAGE, CLOSE_UNKNOWN_PANE } = model;
+const {
+  OUTER, INNER, relative, isWebAddress, parseDurationMs, parseSave, closeAction,
+  settingsSections, ingesterSourceSections, boardCards, status, notice,
+  STALE_MESSAGE, CLOSE_UNKNOWN_PANE,
+} = model;
 
 let now = Date.now(); // close to the times in states.js
 Date.now = () => now;
@@ -52,14 +56,17 @@ const resize = (view, width) => call(view, "mobius", "on_size_change", { width, 
 const poll = async () => { for (const t of app.timers) if (t.every) t.run(cx); await settle(); };
 
 const tests = {
-  async "loads, and draws again only for a change"() {
+  async "loads, uses uppercase columns, and draws again only for a change"() {
+    assert.equal(OUTER.title, "OUTER");
+    assert.deepEqual(INNER.map(c => c.title), ["TODO", "IN PROGRESS", "IN REVIEW", "READY", "DONE"]);
     const view = start();
     has(view, "Loading board…");
     await settle();
     assert.deepEqual(app.execs, [["/opt/mobius", "board", "--json"]]);
-    has(view, "github", "clickup", "Queued", "Next run: ", "ok · 3 found · $0.01", "Cards vanish", "11 P0", "1 ungraded", "Untitled", "None", "Inner loop not built yet");
+    has(view, "OUTER", "TODO", "IN PROGRESS", "IN REVIEW", "READY", "DONE", "Cards vanish", "11 P0", "1 ungraded", "Untitled", "None", "Inner loop not built yet", "Checkout", "Mobile", "Legacy");
+    // Ingester status rows moved off Loops to the dedicated Ingesters tab.
+    lacks(view, "Loading", "Close", "Next run: ", "Run now", "Checkout fails on 3DS", "Legacy export stalls");
     assert.equal(text(view).split("Inner loop not built yet").length, 2, "said once");
-    lacks(view, "Loading", "Close");
     const drawn = app.notified;
     await poll();
     assert.equal(app.notified, drawn, "nothing changed");
@@ -122,9 +129,37 @@ const tests = {
     lacks(view, "Daemon unreachable");
   },
 
-  async "runs an ingester by its original name and disables queued/active runs"() {
+  async "Ingesters tab shows status rows, runs ingesters, and shows source skills"() {
     const view = start();
     await settle();
+    assert.ok(find(draw(view), "tab-loops"));
+    assert.ok(find(draw(view), "tab-ingesters"));
+    assert.ok(find(draw(view), "tab-settings"));
+    assert.equal(find(draw(view), "run-github"), null, "ingesters are not on Loops");
+
+    call(view, "tab-ingesters", "on_click");
+    has(
+      view,
+      "github",
+      "clickup",
+      "Queued",
+      "Next run: ",
+      "ok · 3 found · $0.01",
+      "Skills folder",
+      "/home/u/.mobius/ingester",
+      "AGENTS.md · Your override",
+      "Enabled in AGENTS.md",
+      "github.md",
+      "gh issue list\ngh issue view",
+      "# Skill\n\nDo it.",
+      "Disabled in AGENTS.md",
+      "clickup.md",
+      "MCP servers",
+      "Allowed tools",
+      "mcp__clickup__list_tasks",
+      "# ClickUp",
+    );
+
     let finish;
     const list = app.exec;
     app.exec = args => args.includes("--run") ? new Promise(resolve => { finish = resolve; }) : list(args);
@@ -161,6 +196,201 @@ const tests = {
     assert.ok(!n.text.includes("ingester.toml"), n.text);
     const fallback = notice({ board: { columns: [], ingesters: [] }, settings: null }, "/opt/mobius");
     assert.ok(fallback.text.includes("~/.mobius/ingester/AGENTS.md"), fallback.text);
+  },
+
+  async "filters cards by Loops vs project, toggles sidebar tree, and works in narrow mode"() {
+    const view = start();
+    await settle();
+    // Wide mode (default width 1000 >= 760): sidebar with collapsible tree.
+    assert.ok(find(draw(view), "loops-tree-toggle"), "wide sidebar tree toggle shown");
+    assert.equal(boardCards(board(), "").length, 43);
+    assert.equal(boardCards(board(), "proj_1").length, 1);
+
+    // Collapsing tree hides project rows; expanding restores them.
+    call(view, "loops-tree-toggle", "on_click");
+    assert.equal(find(draw(view), "board-project-proj_1"), null, "collapsed tree hides projects");
+    call(view, "loops-tree-toggle", "on_click");
+    assert.ok(find(draw(view), "board-project-proj_1"), "expanded tree shows projects");
+
+    // Select Checkout project board.
+    call(view, "board-project-proj_1", "on_click");
+    has(view, "Checkout", "Payments and cart reliability", "Checkout fails on 3DS", "INHERIT", "INGEST ONLY", "FREEZE", "Repopulate", "Edit", "Delete");
+    lacks(view, "Cards vanish", "Mobile splash flicker", "Legacy export stalls");
+
+    // Switch back to Loops board.
+    call(view, "board-loops", "on_click");
+    has(view, "Cards vanish");
+    lacks(view, "Checkout fails on 3DS", "Payments and cart reliability");
+
+    // Narrow mode (< 760) uses compact switcher bar without sidebar toggle.
+    resize(view, 400);
+    assert.equal(find(draw(view), "loops-tree-toggle"), null, "no sidebar tree in narrow mode");
+    assert.ok(find(draw(view), "board-loops"));
+    assert.ok(find(draw(view), "board-project-proj_1"));
+    assert.ok(find(draw(view), "project-create-btn"));
+    call(view, "board-project-proj_2", "on_click");
+    has(view, "Mobile", "Mobile splash flicker");
+    lacks(view, "Cards vanish");
+  },
+
+  async "creates, edits, switches mode, repopulates, and deletes projects with exact CLI args"() {
+    const b = board(), s = settings();
+    const calls = [];
+    app.exec = async args => {
+      calls.push(args);
+      if (args.includes("--create-project")) {
+        const created = { id: "proj_new", name: "Platform", description: "Infra tasks", mode: "ingest_only", card_count: 0 };
+        b.projects.push(created);
+        return { code: 0, stdout: JSON.stringify({ ok: true, project: created }), stderr: "" };
+      }
+      if (args.includes("--update-project")) {
+        const id = args[args.indexOf("--update-project") + 1];
+        const p = b.projects.find(x => x.id === id);
+        if (p) {
+          if (args.includes("--name")) p.name = args[args.indexOf("--name") + 1];
+          if (args.includes("--description")) p.description = args[args.indexOf("--description") + 1];
+          if (args.includes("--mode")) p.mode = args[args.indexOf("--mode") + 1];
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true, project: p }), stderr: "" };
+      }
+      if (args.includes("--delete-project")) {
+        const id = args[args.indexOf("--delete-project") + 1];
+        b.projects = b.projects.filter(x => x.id !== id);
+        return { code: 0, stdout: '{"ok":true}', stderr: "" };
+      }
+      if (args.includes("--repopulate")) {
+        return { code: 0, stdout: '{"ok":true}', stderr: "" };
+      }
+      return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" };
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+
+    // Create project via inline form.
+    call(view, "project-create-btn", "on_click");
+    const nameInput = findInput(view, "project.name");
+    const descInput = findInput(view, "project.description");
+    assert.equal(isDisabled(view, "project-form-save"), true, "cannot save blank project name");
+    nameInput.type("Platform");
+    descInput.type("Infra tasks");
+    call(view, "form-mode-ingest_only", "on_click");
+    assert.equal(isDisabled(view, "project-form-save"), false);
+    call(view, "project-form-save", "on_click");
+    await settle();
+
+    assert.deepEqual(
+      calls.find(a => a.includes("--create-project")),
+      ["board", "--json", "--create-project", "--name", "Platform", "--description", "Infra tasks", "--mode", "ingest_only"],
+    );
+    assert.equal(nameInput.released, true, "form inputs released after create");
+    assert.equal(descInput.released, true);
+    assert.equal(view.selectedProjectId, "proj_new", "switches to newly created project");
+
+    // Edit project.
+    call(view, "project-edit", "on_click");
+    const editName = findInput(view, "project.name");
+    const editDesc = findInput(view, "project.description");
+    assert.equal(editName.value(), "Platform");
+    assert.equal(editDesc.value(), "Infra tasks");
+    editName.type("Platform Core");
+    call(view, "form-mode-inherit", "on_click");
+    call(view, "project-form-save", "on_click");
+    await settle();
+    assert.deepEqual(
+      calls.find(a => a.includes("--update-project") && a.includes("--name")),
+      ["board", "--json", "--update-project", "proj_new", "--name", "Platform Core", "--description", "Infra tasks", "--mode", "inherit"],
+    );
+    assert.equal(editName.released, true);
+
+    // Quick mode switch on project header.
+    call(view, "project-mode-ingest_only", "on_click");
+    await settle();
+    assert.deepEqual(
+      calls.filter(a => a.includes("--update-project")).at(-1),
+      ["board", "--json", "--update-project", "proj_new", "--mode", "ingest_only"],
+    );
+
+    // Repopulate enabled when active, disabled when frozen or running/queued.
+    assert.equal(isDisabled(view, "project-repopulate"), false);
+    call(view, "project-repopulate", "on_click");
+    await settle();
+    assert.deepEqual(
+      calls.find(a => a.includes("--repopulate")),
+      ["board", "--json", "--repopulate", "--project", "proj_new"],
+    );
+
+    b.repopulate = { running: true, queued: false, last_moved: 0, last_error: "" };
+    await poll();
+    assert.equal(isDisabled(view, "project-repopulate"), true, "disabled while repopulate running");
+    b.repopulate = { running: false, queued: true, last_moved: 0, last_error: "" };
+    await poll();
+    assert.equal(isDisabled(view, "project-repopulate"), true, "disabled while repopulate queued");
+    b.repopulate = { running: false, queued: false, last_moved: 3, last_error: "" };
+    await poll();
+    assert.equal(isDisabled(view, "project-repopulate"), false);
+
+    // Frozen project disables Repopulate.
+    call(view, "board-project-proj_3", "on_click");
+    assert.equal(isDisabled(view, "project-repopulate"), true, "disabled on FREEZE project");
+
+    // Delete project with two-click confirm falls back to Loops.
+    call(view, "board-project-proj_new", "on_click");
+    call(view, "project-delete", "on_click");
+    assert.ok(find(draw(view), "project-delete-confirm"));
+    call(view, "project-delete-confirm", "on_click");
+    await settle();
+    assert.deepEqual(
+      calls.find(a => a.includes("--delete-project")),
+      ["board", "--json", "--delete-project", "proj_new"],
+    );
+    assert.equal(view.selectedProjectId, "", "falls back to Loops after delete");
+  },
+
+  async "assigns card board in details and respects FREEZE locks"() {
+    const b = board(), s = settings();
+    const calls = [];
+    app.exec = async args => {
+      calls.push(args);
+      if (args.includes("--assign-card")) {
+        const cardId = args[args.indexOf("--assign-card") + 1];
+        const projId = args[args.indexOf("--project") + 1];
+        const card = b.columns[0].cards.find(c => c.id === cardId);
+        if (card) { card.project_id = projId; card.project_manual = true; }
+        return { code: 0, stdout: '{"ok":true}', stderr: "" };
+      }
+      return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" };
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+
+    // Open uncategorized card "a" and assign to Checkout (proj_1).
+    call(view, "card-a", "on_click");
+    has(view, "Board", "Loops", "Checkout", "Mobile", "Legacy (FREEZE)");
+    assert.equal(isDisabled(view, "assign-board-loops"), true, "already on Loops");
+    assert.equal(isDisabled(view, "assign-board-proj_1"), false);
+    assert.equal(isDisabled(view, "assign-board-proj_3"), true, "frozen target disabled");
+
+    call(view, "assign-board-proj_1", "on_click");
+    await settle();
+    assert.deepEqual(
+      calls.find(a => a.includes("--assign-card")),
+      ["board", "--json", "--assign-card", "a", "--project", "proj_1"],
+    );
+
+    // Reassign back to Loops (empty string project id).
+    call(view, "assign-board-loops", "on_click");
+    await settle();
+    assert.deepEqual(
+      calls.filter(a => a.includes("--assign-card")).at(-1),
+      ["board", "--json", "--assign-card", "a", "--project", ""],
+    );
+
+    // Card on frozen project proj_3 cannot be moved.
+    call(view, "board-project-proj_3", "on_click");
+    call(view, "card-p3", "on_click");
+    has(view, "frozen");
+    assert.equal(isDisabled(view, "assign-board-loops"), true, "cannot move card out of frozen project");
+    assert.equal(isDisabled(view, "assign-board-proj_1"), true, "cannot move card out of frozen project");
   },
 
   async "opens details, and Escape closes them before the overlay"() {
@@ -228,35 +458,36 @@ const tests = {
     assert.equal(app.focused, 1);
   },
 
-  async "a narrow board is one list by grade"() {
+  async "a narrow board is one list by grade with uppercase lane counts"() {
     const view = start();
     resize(view, 639);
     has(view, "Loading board…");
-    lacks(view, "Outer");
+    lacks(view, "OUTER");
     await settle();
     const got = texts(draw(view));
     const from = got.indexOf("P0"), order = ["P0", "11", "Cards vanish", "acme/app#12", "8 min ago", "P1", "P2", "P3", "UNGRADED", "1", "Untitled"];
     let i = from;
     for (const want of order) { i = got.indexOf(want, i); assert.ok(i >= 0, `${want} out of order in:\n${got.join("\n")}`); }
-    has(view, "Next: in 4 min", "ok · 3 found · $0.01", "Outer 43 · TODO 0 · In progress 0 · In review 0 · Ready 0 · Done 0", "Inner loop not built yet");
+    has(view, "OUTER 43 · TODO 0 · IN PROGRESS 0 · IN REVIEW 0 · READY 0 · DONE 0", "Inner loop not built yet");
+    lacks(view, "Next: in 4 min", "ok · 3 found · $0.01");
     assert.equal(find(draw(view), "board"), null, "no lanes");
     call(view, "card-a", "on_click");
     has(view, "Card details", "Data loss", "← Back");
-    lacks(view, "Outer 43");
+    lacks(view, "OUTER 43");
     call(view, "details-back", "on_click");
-    has(view, "Outer 43");
+    has(view, "OUTER 43");
     call(view, "card-a", "on_click");
     call(view, "mobius", "on_key_down", { key: "escape" });
-    has(view, "Outer 43");
+    has(view, "OUTER 43");
     app.exec = answer({ error: { kind: "unreachable", message: "x" } }, 1);
     await poll();
     has(view, "it may be out of date", "Cards vanish");
     app.exec = answer({ board: { ...board(), columns: [] }, settings: settings() });
     await poll();
-    has(view, "Nothing found yet.", "Outer 0 · TODO 0");
+    has(view, "Nothing found yet.", "OUTER 0 · TODO 0");
     resize(view, 640);
     assert.ok(find(draw(view), "board"), "lanes");
-    lacks(view, "Outer 0");
+    lacks(view, "OUTER 0");
     app.exec = good();
     await poll();
     resize(view, 800);
@@ -311,7 +542,7 @@ const tests = {
     assert.equal(JSON.parse(localStorage.getItem("seen")).length, 200);
   },
 
-  async "shows General, editable Ingester, and read-only source cards"() {
+  async "Settings shows General, editable Ingester, and Grading (without source skill cards)"() {
     const view = start();
     await settle();
     call(view, "tab-settings", "on_click");
@@ -333,26 +564,9 @@ const tests = {
       "agy",
       "Model",
       "Schedule",
-      "Skills folder",
-      "/home/u/.mobius/ingester",
-      "Entry file",
-      "AGENTS.md · Your override",
-      "github",
-      "Enabled in AGENTS.md",
-      "github.md",
-      "gh issue list\ngh issue view",
-      "bad",
-      "# Skill\n\nDo it.",
-      "clickup",
-      "Disabled in AGENTS.md",
-      "clickup.md",
-      "MCP servers",
-      "Allowed tools",
-      "mcp__clickup__list_tasks",
-      "# ClickUp",
       "Grading instructions · Default",
     );
-    lacks(view, "General · Read only", "Repositories", "Run time limit", "Max runs per hour");
+    lacks(view, "General · Read only", "Repositories", "Run time limit", "Max runs per hour", "github.md", "clickup.md", "MCP servers", "Allowed tools");
     assert.equal(findInput(view, "outer.grading_model").value(), "sonnet");
     assert.equal(findInput(view, "ingester.model").value(), "sonnet");
     assert.equal(findInput(view, "ingester.schedule").value(), "15m0s");
@@ -528,7 +742,7 @@ const tests = {
     assert.deepEqual(app.closed, ["o1"]);
   },
 
-  async "releases text states when leaving settings"() {
+  async "releases text states when leaving settings or closing project form"() {
     const b = board(), s = settings();
     app.exec = async () => ({ code: 0, stdout: JSON.stringify({ board: b, settings: s }) });
     const view = start({ exec: app.exec });
@@ -539,6 +753,13 @@ const tests = {
     call(view, "tab-loops", "on_click");
     assert.equal(scheduleInput.released, true);
     assert.equal(modelInput.released, true);
+
+    call(view, "project-create-btn", "on_click");
+    const projName = findInput(view, "project.name");
+    const projDesc = findInput(view, "project.description");
+    call(view, "project-form-cancel", "on_click");
+    assert.equal(projName.released, true);
+    assert.equal(projDesc.released, true);
   },
 
   async "model helpers: durations, save parsing, closeAction, removed dead helpers"() {
@@ -623,10 +844,10 @@ const tests = {
     assert.equal(find(draw(view), "save-ingester"), null, "Save bar hides once all drafts match saved");
   },
 
-  async "settingsSections exposes General, Ingester, read-only sources, and Grading"() {
+  async "settingsSections and ingesterSourceSections split Settings and Ingesters cleanly"() {
     assert.equal("settingsPage" in model, false, "settingsPage must be removed from model.js");
     const sections = settingsSections(settings(), board());
-    assert.deepEqual(sections.map(s => s.id), ["general", "ingester", "source:github", "source:clickup", "grading"]);
+    assert.deepEqual(sections.map(s => s.id), ["general", "ingester", "grading"]);
     assert.equal(sections[0].title, "General");
     assert.ok(sections[0].intro.includes("/home/u/.mobius"));
     assert.deepEqual(sections[0].readOnlyRows, [
@@ -641,28 +862,29 @@ const tests = {
       ["ingester.schedule", "text"],
     ]);
     assert.deepEqual(sections[1].editable[0].choices, ["claude", "codex", "agy"]);
-    assert.deepEqual(sections[1].readOnlyRows, [
+    assert.equal(sections[2].title, "Grading instructions · Default");
+    assert.ok(sections[2].text.startsWith("Grade it."));
+
+    const sources = ingesterSourceSections(settings());
+    assert.deepEqual(sources.map(s => s.id), ["skills-meta", "source:github", "source:clickup"]);
+    assert.deepEqual(sources[0].readOnlyRows, [
       ["Skills folder", "/home/u/.mobius/ingester"],
       ["Entry file", "AGENTS.md · Your override"],
     ]);
-    assert.deepEqual(sections[2].editable, []);
-    assert.equal(sections[2].error, "bad");
-    assert.deepEqual(sections[2].readOnlyRows, [
+    assert.equal(sources[1].error, "bad");
+    assert.deepEqual(sources[1].readOnlyRows, [
       ["Status", "Enabled in AGENTS.md"],
       ["File", "github.md"],
       ["Allowed commands", "gh issue list\ngh issue view"],
     ]);
-    assert.deepEqual(sections[3].editable, []);
-    assert.deepEqual(sections[3].readOnlyRows, [
+    assert.deepEqual(sources[2].readOnlyRows, [
       ["Status", "Disabled in AGENTS.md"],
       ["File", "clickup.md"],
       ["MCP servers", "clickup"],
       ["Allowed tools", "mcp__clickup__list_tasks"],
     ]);
-    assert.equal(sections[3].textTitle, "Instructions · Your override");
-    assert.equal(sections[3].text, "# ClickUp");
-    assert.equal(sections[4].title, "Grading instructions · Default");
-    assert.ok(sections[4].text.startsWith("Grade it."));
+    assert.equal(sources[2].textTitle, "Instructions · Your override");
+    assert.equal(sources[2].text, "# ClickUp");
   },
 
   async "a check starts nothing"() {

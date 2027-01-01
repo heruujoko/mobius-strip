@@ -25,8 +25,15 @@ func TestAssetsAndSecurityHeaders(t *testing.T) {
 			}
 			body, _ := io.ReadAll(w.Result().Body)
 			s := string(body)
-			if path == "/" && (strings.Contains(s, "<style") || strings.Contains(s, "<script>") || strings.Contains(s, " style=")) {
-				t.Error("inline style or script")
+			if path == "/" {
+				if strings.Contains(s, "<style") || strings.Contains(s, "<script>") || strings.Contains(s, " style=") {
+					t.Error("inline style or script")
+				}
+				for _, want := range []string{"OUTER", "ingesters-nav", "projects-tree", "create-project-btn", "project-dialog", "project-form", "Ingesters", "Loops", "Settings"} {
+					if !strings.Contains(s, want) {
+						t.Errorf("missing expected string %q in index.html", want)
+					}
+				}
 			}
 			if path == "/app.js" {
 				for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "ingester.toml"} {
@@ -34,7 +41,13 @@ func TestAssetsAndSecurityHeaders(t *testing.T) {
 						t.Errorf("unexpected string %q in app.js", bad)
 					}
 				}
-				for _, want := range []string{"AGENTS.md", "queued", "Skills folder", "MCP servers", "Allowed tools"} {
+				for _, want := range []string{
+					"AGENTS.md", "queued", "Skills folder", "MCP servers", "Allowed tools",
+					"TODO", "IN PROGRESS", "IN REVIEW", "READY", "DONE",
+					"INHERIT", "INGEST ONLY", "FREEZE", "Repopulate",
+					"/v1/outer/projects", "/repopulate", "/v1/outer/cards/",
+					"preventDefault()",
+				} {
 					if !strings.Contains(s, want) {
 						t.Errorf("missing expected string %q in app.js", want)
 					}
