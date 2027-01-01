@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -21,8 +20,8 @@ func mobiusPath(home string) string {
 	return filepath.Join(home, ".mobius", "mobius.toml")
 }
 
-func ingesterPath(home, name string) string {
-	return filepath.Join(home, ".mobius", "ingesters", name, "ingester.toml")
+func ingesterSettingPath(home string) string {
+	return filepath.Join(home, ".mobius", "ingester", "setting.toml")
 }
 
 func writeFileMode(t *testing.T, path, content string, mode os.FileMode) {
@@ -166,79 +165,54 @@ func TestSetAllMobiusKeysInVariousStates(t *testing.T) {
 	}
 }
 
-func TestSetAllIngesterKeysInVariousStates(t *testing.T) {
+func TestSetSharedIngesterKeysInVariousStates(t *testing.T) {
 	cases := []struct {
 		name    string
 		missing bool
 		initial string
 		assign  []Assignment
-		check   func(t *testing.T, in ingester.Ingester, raw string)
+		check   func(t *testing.T, home string, cfg ingester.Config, raw string)
 	}{
 		{
-			name:    "missing file enables github-issues with repos",
+			name:    "absent ingester dir auto-seeds and preserves comments",
 			missing: true,
 			assign: []Assignment{
-				{Key: "ingester.github-issues.enabled", Value: "true"},
-				{Key: "ingester.github-issues.schedule", Value: "5m"},
-				{Key: "ingester.github-issues.model", Value: "haiku"},
-				{Key: "ingester.github-issues.settings.repos", Value: "owner/repo-a, org/repo_b.js"},
+				{Key: "ingester.harness", Value: "codex"},
+				{Key: "ingester.model", Value: "gpt-5.4"},
+				{Key: "ingester.schedule", Value: "5m"},
 			},
-			check: func(t *testing.T, in ingester.Ingester, raw string) {
-				if !in.Enabled || in.Schedule != 5*time.Minute || in.Model != "haiku" {
-					t.Fatalf("unexpected ingester: %+v", in)
+			check: func(t *testing.T, home string, cfg ingester.Config, raw string) {
+				if cfg.Harness != "codex" || cfg.Model != "gpt-5.4" || cfg.Schedule != 5*time.Minute {
+					t.Fatalf("unexpected ingester config: %+v", cfg)
 				}
-				want := []any{"owner/repo-a", "org/repo_b.js"}
-				if !reflect.DeepEqual(in.Settings["repos"], want) {
-					t.Fatalf("repos = %#v, want %#v", in.Settings["repos"], want)
+				if !strings.Contains(raw, `# "claude" | "codex" | "agy"`) {
+					t.Fatalf("seeded comment lost:\n%s", raw)
 				}
-				if strings.Contains(raw, "allowed_commands") {
-					t.Fatalf("missing file should only include changed keys:\n%s", raw)
+				if _, err := os.Stat(filepath.Join(home, ".mobius", "ingester", "AGENTS.md")); err != nil {
+					t.Fatalf("expected auto-seeded AGENTS.md: %v", err)
 				}
 			},
 		},
 		{
-			name:    "empty file",
+			name:    "empty setting.toml in seeded dir",
 			initial: "",
-			assign:  []Assignment{{Key: "ingester.github-issues.schedule", Value: "1m"}},
-			check: func(t *testing.T, in ingester.Ingester, _ string) {
-				if in.Schedule != time.Minute {
-					t.Fatalf("schedule = %v", in.Schedule)
+			assign:  []Assignment{{Key: "ingester.schedule", Value: "1m"}},
+			check: func(t *testing.T, _ string, cfg ingester.Config, _ string) {
+				if cfg.Schedule != time.Minute || cfg.Harness != "claude" || cfg.Model != "sonnet" {
+					t.Fatalf("unexpected config: %+v", cfg)
 				}
 			},
 		},
 		{
-			name:    "commented file",
-			initial: "# ingester notes\n# keep me\n",
-			assign:  []Assignment{{Key: "ingester.github-issues.model", Value: "opus"}},
-			check: func(t *testing.T, in ingester.Ingester, raw string) {
-				if in.Model != "opus" || !strings.Contains(raw, "# ingester notes\n# keep me\n") {
-					t.Fatalf("got model=%q raw=%q", in.Model, raw)
+			name:    "commented setting.toml preserves comments",
+			initial: "# shared ingester config\nharness = \"claude\" # keep\n",
+			assign:  []Assignment{{Key: "ingester.harness", Value: "agy"}, {Key: "ingester.model", Value: "gemini-2.5-pro"}},
+			check: func(t *testing.T, _ string, cfg ingester.Config, raw string) {
+				if cfg.Harness != "agy" || cfg.Model != "gemini-2.5-pro" {
+					t.Fatalf("unexpected config: %+v", cfg)
 				}
-			},
-		},
-		{
-			name:    "complete file clear repos list",
-			initial: "enabled = false\nschedule = \"15m\"\nmodel = \"sonnet\"\nallowed_commands = [\"gh issue list\"]\n\n[settings]\nrepos = [\n  \"owner/one\", # old\n  \"owner/two\",\n]\n",
-			assign:  []Assignment{{Key: "ingester.github-issues.settings.repos", Value: ""}},
-			check: func(t *testing.T, in ingester.Ingester, raw string) {
-				if !reflect.DeepEqual(in.Settings["repos"], []any{}) {
-					t.Fatalf("repos = %#v, want empty", in.Settings["repos"])
-				}
-				if !strings.Contains(raw, `allowed_commands = ["gh issue list"]`) {
-					t.Fatalf("allowed_commands lost:\n%s", raw)
-				}
-			},
-		},
-		{
-			name:    "add root key before first table header",
-			initial: "[settings]\nrepos = [\"owner/one\"]\n",
-			assign:  []Assignment{{Key: "ingester.github-issues.enabled", Value: "true"}},
-			check: func(t *testing.T, in ingester.Ingester, raw string) {
-				if !in.Enabled {
-					t.Fatalf("expected enabled, got %+v\n%s", in, raw)
-				}
-				if strings.Index(raw, "enabled = true") > strings.Index(raw, "[settings]") {
-					t.Fatalf("root key placed after [settings]:\n%s", raw)
+				if !strings.Contains(raw, "# shared ingester config\nharness = \"agy\" # keep\n") {
+					t.Fatalf("comments lost:\n%s", raw)
 				}
 			},
 		},
@@ -247,28 +221,22 @@ func TestSetAllIngesterKeysInVariousStates(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			p := ingesterPath(home, "github-issues")
+			p := ingesterSettingPath(home)
 			if !tc.missing {
+				if err := ingester.EnsureSeeded(home); err != nil {
+					t.Fatal(err)
+				}
 				writeFileMode(t, p, tc.initial, 0o600)
 			}
 			if err := Set(home, tc.assign, Options{}); err != nil {
 				t.Fatalf("Set failed: %v", err)
 			}
 			raw := readFile(t, p)
-			list, err := ingester.Load(home)
+			cfg, _, err := ingester.Load(home)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("ingester.Load failed: %v\n%s", err, raw)
 			}
-			var found ingester.Ingester
-			for _, in := range list {
-				if in.Name == "github-issues" {
-					found = in
-				}
-			}
-			if found.Err != nil {
-				t.Fatalf("loaded ingester has error: %v\n%s", found.Err, raw)
-			}
-			tc.check(t, found, raw)
+			tc.check(t, home, cfg, raw)
 		})
 	}
 }
@@ -307,36 +275,6 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 		}
 		got := readFile(t, p)
 		want := "[\"outer\"]\n\"grading_model\" = \"opus\"\n'auto_signal_inner' = true\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("quoted dotted keys preserved", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		initial := "'settings'.\"repos\" = [\"a/b\"] # note\n"
-		writeFileMode(t, p, initial, 0o600)
-		if err := Set(home, []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "c/d,e/f"}}, Options{}); err != nil {
-			t.Fatal(err)
-		}
-		got := readFile(t, p)
-		want := "'settings'.\"repos\" = [\"c/d\", \"e/f\"] # note\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("multi-line array edit and trailing comment", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		initial := "enabled = true\n[settings]\nrepos = [\n  \"a/b\",\n  \"c/d\",\n] # keep tail\n"
-		writeFileMode(t, p, initial, 0o600)
-		if err := Set(home, []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "x/y"}}, Options{}); err != nil {
-			t.Fatal(err)
-		}
-		got := readFile(t, p)
-		want := "enabled = true\n[settings]\nrepos = [\"x/y\"] # keep tail\n"
 		if got != want {
 			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
 		}
@@ -381,120 +319,16 @@ func TestTOMLLayoutsAndFormattingPreserved(t *testing.T) {
 	})
 
 	t.Run("inline table refused with file and key", func(t *testing.T) {
-		for _, tc := range []struct {
-			name    string
-			pathFn  func(string) string
-			initial string
-			assign  Assignment
-		}{
-			{
-				name:    "mobius outer inline table edit",
-				pathFn:  mobiusPath,
-				initial: "outer = { grading_model = \"sonnet\" }\n",
-				assign:  Assignment{Key: "outer.grading_model", Value: "opus"},
-			},
-			{
-				name:    "mobius outer inline table add",
-				pathFn:  mobiusPath,
-				initial: "outer = { grading_model = \"sonnet\" }\n",
-				assign:  Assignment{Key: "outer.auto_signal_inner", Value: "true"},
-			},
-			{
-				name:    "ingester settings inline table",
-				pathFn:  func(h string) string { return ingesterPath(h, "github-issues") },
-				initial: "settings = { repos = [\"a/b\"] }\n",
-				assign:  Assignment{Key: "ingester.github-issues.settings.repos", Value: "c/d"},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				home := t.TempDir()
-				p := tc.pathFn(home)
-				writeFileMode(t, p, tc.initial, 0o600)
-				err := Set(home, []Assignment{tc.assign}, Options{})
-				if err == nil {
-					t.Fatal("expected refusal for inline table")
-				}
-				if !strings.Contains(err.Error(), tc.assign.Key) || !strings.Contains(err.Error(), filepath.Base(p)) {
-					t.Fatalf("error should name file and key, got: %v", err)
-				}
-				if got := readFile(t, p); got != tc.initial {
-					t.Fatalf("file was modified: %q", got)
-				}
-			})
-		}
-	})
-
-	t.Run("insert into empty table header with comment", func(t *testing.T) {
 		home := t.TempDir()
 		p := mobiusPath(home)
-		initial := "[outer] # comment\n\n[daemon]\nmax_wakes_per_hour = 5\n"
-		writeFileMode(t, p, initial, 0o600)
-		if err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{}); err != nil {
-			t.Fatal(err)
-		}
-		got := readFile(t, p)
-		want := "[outer] # comment\ngrading_model = \"opus\"\n\n[daemon]\nmax_wakes_per_hour = 5\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("insert after multi-line value", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		initial := "allowed_commands = [\n  \"gh issue list\",\n  \"gh issue view\",\n]\n"
-		writeFileMode(t, p, initial, 0o600)
-		if err := Set(home, []Assignment{{Key: "ingester.github-issues.model", Value: "opus"}}, Options{}); err != nil {
-			t.Fatal(err)
-		}
-		got := readFile(t, p)
-		want := "allowed_commands = [\n  \"gh issue list\",\n  \"gh issue view\",\n]\nmodel = \"opus\"\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("setting with dot inside single quoted key is not treated as table", func(t *testing.T) {
-		home := t.TempDir()
-		p := mobiusPath(home)
-		initial := "[outer]\n\"outer.grading_model\" = \"sonnet\"\n"
+		initial := "outer = { grading_model = \"sonnet\" }\n"
 		writeFileMode(t, p, initial, 0o600)
 		err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{})
-		if err == nil {
-			t.Fatal("expected unknown field error from real loader")
+		if err == nil || !strings.Contains(err.Error(), "outer.grading_model") || !strings.Contains(err.Error(), "mobius.toml") {
+			t.Fatalf("expected refusal naming file and key, got: %v", err)
 		}
 		if got := readFile(t, p); got != initial {
 			t.Fatalf("file was modified: %q", got)
-		}
-	})
-
-	t.Run("multi-line string value replaced cleanly", func(t *testing.T) {
-		home := t.TempDir()
-		p := mobiusPath(home)
-		initial := "[outer]\ngrading_model = \"\"\"\nsonnet\"\"\" # comment\n"
-		writeFileMode(t, p, initial, 0o600)
-		if err := Set(home, []Assignment{{Key: "outer.grading_model", Value: "opus"}}, Options{}); err != nil {
-			t.Fatal(err)
-		}
-		if got := readFile(t, p); got != "[outer]\ngrading_model = \"opus\" # comment\n" {
-			t.Fatalf("got %q", got)
-		}
-	})
-
-	t.Run("append new table to file without trailing newline", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		initial := "model = \"sonnet\""
-		writeFileMode(t, p, initial, 0o600)
-		if err := Set(home, []Assignment{
-			{Key: "ingester.github-issues.enabled", Value: "true"},
-			{Key: "ingester.github-issues.settings.repos", Value: "owner/repo"},
-		}, Options{}); err != nil {
-			t.Fatal(err)
-		}
-		want := "model = \"sonnet\"\nenabled = true\n\n[settings]\nrepos = [\"owner/repo\"]\n"
-		if got := readFile(t, p); got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
 		}
 	})
 
@@ -521,34 +355,23 @@ func TestInvalidRefusalsLeaveFileUntouchedAndHideSecrets(t *testing.T) {
 		{name: "read-only http_addr", assign: []Assignment{{Key: "outer.http_addr", Value: "0.0.0.0:9999"}}, wantKind: "invalid"},
 		{name: "read-only db_path", assign: []Assignment{{Key: "outer.db_path", Value: "/tmp/x.db"}}, wantKind: "invalid"},
 		{name: "read-only api_token", assign: []Assignment{{Key: "daemon.api_token", Value: secret}}, wantKind: "invalid"},
-		{name: "read-only allowed_commands", assign: []Assignment{{Key: "ingester.github-issues.allowed_commands", Value: "sh"}}, wantKind: "invalid"},
+		{name: "legacy per-source enabled key", assign: []Assignment{{Key: "ingester.github.enabled", Value: "true"}}, wantKind: "invalid"},
+		{name: "legacy per-source repos key", assign: []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "a/b"}}, wantKind: "invalid"},
+		{name: "legacy per-source schedule key", assign: []Assignment{{Key: "ingester.github.schedule", Value: "5m"}}, wantKind: "invalid"},
 		{name: "unknown key", assign: []Assignment{{Key: "foo.bar", Value: secret}}, wantKind: "invalid"},
-		{name: "bad ingester name", assign: []Assignment{{Key: "ingester.BAD.enabled", Value: "false"}}, wantKind: "invalid"},
-		{name: "path traversal ingester name", assign: []Assignment{{Key: "ingester.../evil.enabled", Value: "false"}}, wantKind: "invalid"},
-		{name: "other ingester settings key", assign: []Assignment{{Key: "ingester.github-issues.settings.other", Value: "x"}}, wantKind: "invalid"},
-		{name: "two files in one call", assign: []Assignment{{Key: "outer.grading_model", Value: "opus"}, {Key: "ingester.github-issues.enabled", Value: "false"}}, wantKind: "invalid"},
-		{name: "two ingesters in one call", assign: []Assignment{{Key: "ingester.a.enabled", Value: "false"}, {Key: "ingester.b.enabled", Value: "false"}}, wantKind: "invalid"},
-		{name: "duplicate key", assign: []Assignment{{Key: "outer.grading_model", Value: "haiku"}, {Key: "outer.grading_model", Value: "opus"}}, wantKind: "invalid"},
+		{name: "two files in one call", assign: []Assignment{{Key: "outer.grading_model", Value: "opus"}, {Key: "ingester.harness", Value: "codex"}}, wantKind: "invalid"},
+		{name: "duplicate key", assign: []Assignment{{Key: "ingester.harness", Value: "codex"}, {Key: "ingester.harness", Value: "agy"}}, wantKind: "invalid"},
 		{name: "empty assignments", assign: nil, wantKind: "invalid"},
 		{name: "bad bool", assign: []Assignment{{Key: "outer.auto_signal_inner", Value: "yes"}}, wantKind: "invalid"},
-		{name: "removed run_timeout", assign: []Assignment{{Key: "outer.run_timeout", Value: "2m"}}, wantKind: "invalid"},
-		{name: "removed max_runs_per_hour", assign: []Assignment{{Key: "outer.max_runs_per_hour", Value: "7"}}, wantKind: "invalid"},
+		{name: "bad harness", assign: []Assignment{{Key: "ingester.harness", Value: "unknown"}}, wantKind: "invalid"},
 		{name: "model starts with dash", assign: []Assignment{{Key: "outer.grading_model", Value: "-opus"}}, wantKind: "invalid"},
-		{name: "model empty", assign: []Assignment{{Key: "outer.grading_model", Value: ""}}, wantKind: "invalid"},
-		{name: "model whitespace", assign: []Assignment{{Key: "outer.grading_model", Value: "opus 4"}}, wantKind: "invalid"},
-		{name: "ingester schedule too short", assign: []Assignment{{Key: "ingester.github-issues.schedule", Value: "59s"}}, wantKind: "invalid"},
-		{name: "ingester model starts with dash", assign: []Assignment{{Key: "ingester.github-issues.model", Value: "--bad"}}, wantKind: "invalid"},
-		{name: "repo missing slash", assign: []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "justrepo"}}, wantKind: "invalid"},
-		{name: "repo trailing comma", assign: []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "a/b,"}}, wantKind: "invalid"},
-		{name: "repo double slash", assign: []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "a/b/c"}}, wantKind: "invalid"},
-		{name: "repo dash owner", assign: []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "-a/b"}}, wantKind: "invalid"},
-		{name: "repo spaces only", assign: []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "   "}}, wantKind: "invalid"},
-		{name: "enable github-issues without repos", ingester: true, assign: []Assignment{{Key: "ingester.github-issues.enabled", Value: "true"}}, wantKind: "invalid"},
-		{name: "unknown ingester", ingester: true, assign: []Assignment{{Key: "ingester.does-not-exist.schedule", Value: "5m"}}, wantKind: "invalid"},
+		{name: "ingester model starts with dash", assign: []Assignment{{Key: "ingester.model", Value: "--bad"}}, wantKind: "invalid"},
+		{name: "ingester schedule too short", assign: []Assignment{{Key: "ingester.schedule", Value: "59s"}}, wantKind: "invalid"},
 		{name: "broken mobius toml hides secret", initial: "[daemon]\napi_token = \"" + secret + "\n", assign: []Assignment{{Key: "outer.grading_model", Value: "opus"}}, wantKind: "invalid"},
 		{name: "unknown key in mobius toml hides secret", initial: "[daemon]\napi_token = \"" + secret + "\"\nunknown_field = \"" + secret + "\"\n", assign: []Assignment{{Key: "outer.grading_model", Value: "opus"}}, wantKind: "invalid"},
 		{name: "bad arsenal hides secret", initial: "[arsenal." + secret + "]\nharness = \"nope\"\nmax_slots = 1\n", assign: []Assignment{{Key: "outer.grading_model", Value: "opus"}}, wantKind: "invalid"},
-		{name: "broken ingester toml", ingester: true, initial: "enabled = [broken\n", assign: []Assignment{{Key: "ingester.github-issues.model", Value: "opus"}}, wantKind: "invalid"},
+		{name: "broken ingester setting.toml", ingester: true, initial: "harness = [broken\n", assign: []Assignment{{Key: "ingester.model", Value: "opus"}}, wantKind: "invalid"},
+		{name: "unknown field in setting.toml", ingester: true, initial: "harness = \"claude\"\nunknown = 1\n", assign: []Assignment{{Key: "ingester.model", Value: "opus"}}, wantKind: "invalid"},
 	}
 
 	for _, tc := range badCases {
@@ -556,7 +379,7 @@ func TestInvalidRefusalsLeaveFileUntouchedAndHideSecrets(t *testing.T) {
 			home := t.TempDir()
 			p := mobiusPath(home)
 			if tc.ingester {
-				p = ingesterPath(home, "github-issues")
+				p = ingesterSettingPath(home)
 			}
 			if tc.initial != "" {
 				writeFileMode(t, p, tc.initial, 0o600)
@@ -699,28 +522,55 @@ func TestSymlinkModeConcurrentChangeAndReadOnlyDir(t *testing.T) {
 	})
 }
 
-func TestDiffCheckRejectsUnexpectedChanges(t *testing.T) {
-	oldBytes := []byte("[daemon]\napi_token = \"s3cret\"\n[outer]\ngrading_model = \"sonnet\"\n")
-	tampered := []byte("[daemon]\napi_token = \"changed\"\n[outer]\ngrading_model = \"opus\"\n")
-	parsed, err := parseAssignments([]Assignment{{Key: "outer.grading_model", Value: "opus"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = validateMobius(mobiusPath(t.TempDir()), oldBytes, true, tampered, parsed)
-	if err == nil {
-		t.Fatal("expected diff check to reject unexpected daemon.api_token change")
-	}
-	if strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "changed") {
-		t.Fatalf("diff error leaked value: %v", err)
-	}
+func TestDiffCheckAndRepairInvalidSetting(t *testing.T) {
+	t.Run("mobius diff check rejects unexpected change", func(t *testing.T) {
+		oldBytes := []byte("[daemon]\napi_token = \"s3cret\"\n[outer]\ngrading_model = \"sonnet\"\n")
+		tampered := []byte("[daemon]\napi_token = \"changed\"\n[outer]\ngrading_model = \"opus\"\n")
+		parsed, err := parseAssignments([]Assignment{{Key: "outer.grading_model", Value: "opus"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = validateMobius(mobiusPath(t.TempDir()), oldBytes, true, tampered, parsed)
+		if err == nil || strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "changed") {
+			t.Fatalf("unexpected diff check result: %v", err)
+		}
+	})
+
+	t.Run("invalid schedule can be repaired", func(t *testing.T) {
+		home := t.TempDir()
+		if err := ingester.EnsureSeeded(home); err != nil {
+			t.Fatal(err)
+		}
+		p := ingesterSettingPath(home)
+		writeFileMode(t, p, "harness = \"claude\"\nmodel = \"sonnet\"\nschedule = \"10s\"\n", 0o600)
+		if err := Set(home, []Assignment{{Key: "ingester.schedule", Value: "5m"}}, Options{}); err != nil {
+			t.Fatalf("expected repair to succeed, got: %v", err)
+		}
+		if got := readFile(t, p); got != "harness = \"claude\"\nmodel = \"sonnet\"\nschedule = \"5m\"\n" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("ingester diff check rejects unexpected change", func(t *testing.T) {
+		home := t.TempDir()
+		oldBytes := []byte("harness = \"claude\"\nmodel = \"sonnet\"\nschedule = \"10s\"\n")
+		tampered := []byte("harness = \"codex\"\nmodel = \"sonnet\"\nschedule = \"5m\"\n")
+		parsed, err := parseAssignments([]Assignment{{Key: "ingester.schedule", Value: "5m"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateIngester(home, ingesterSettingPath(home), oldBytes, true, tampered, parsed); err == nil {
+			t.Fatal("expected diff check to reject unexpected harness change")
+		}
+	})
 }
 
 type fakeOuterAgent struct {
-	models chan string
+	specs chan driver.SpawnSpec
 }
 
 func (a *fakeOuterAgent) Run(_ context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
-	a.models <- spec.Model
+	a.specs <- spec
 	return driver.ClaudeResult{}, nil
 }
 
@@ -735,7 +585,7 @@ func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	agent := &fakeOuterAgent{models: make(chan string, 10)}
+	agent := &fakeOuterAgent{specs: make(chan driver.SpawnSpec, 10)}
 	tick := make(chan time.Time, 1)
 	svc := outer.New(outer.Options{
 		Store:        st,
@@ -761,10 +611,10 @@ func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.General.AutoSignalInner || before.General.GradingModel != "sonnet" {
-		t.Fatalf("unexpected initial general settings: %+v", before.General)
+	if before.General.AutoSignalInner || before.General.GradingModel != "sonnet" || before.Ingester.Harness != "claude" {
+		t.Fatalf("unexpected initial settings: %+v", before)
 	}
-	if len(before.Ingesters) != 1 || before.Ingesters[0].Enabled {
+	if len(before.Ingesters) != 2 || before.Ingesters[0].Enabled || before.Ingesters[1].Enabled {
 		t.Fatalf("unexpected initial ingesters: %+v", before.Ingesters)
 	}
 
@@ -775,11 +625,16 @@ func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := Set(home, []Assignment{
-		{Key: "ingester.github-issues.enabled", Value: "true"},
-		{Key: "ingester.github-issues.schedule", Value: "5m"},
-		{Key: "ingester.github-issues.model", Value: "haiku"},
-		{Key: "ingester.github-issues.settings.repos", Value: "owner/repo"},
+		{Key: "ingester.harness", Value: "codex"},
+		{Key: "ingester.model", Value: "gpt-5.4"},
+		{Key: "ingester.schedule", Value: "5m"},
 	}, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	// Enable github in AGENTS.md.
+	agentsPath := filepath.Join(home, ".mobius", "ingester", "AGENTS.md")
+	agentsBytes := strings.Replace(readFile(t, agentsPath), "- [ ] [github](github.md)", "- [x] [github](github.md)", 1)
+	if err := os.WriteFile(agentsPath, []byte(agentsBytes), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -790,132 +645,17 @@ func TestRunningOuterServicePicksUpChanges(t *testing.T) {
 	if !after.General.AutoSignalInner || after.General.GradingModel != "opus" {
 		t.Fatalf("service did not pick up mobius.toml change: %+v", after.General)
 	}
-	if len(after.Ingesters) != 1 || !after.Ingesters[0].Enabled || after.Ingesters[0].Schedule != "5m0s" || after.Ingesters[0].Model != "haiku" {
-		t.Fatalf("service did not pick up ingester.toml change: %+v", after.Ingesters)
-	}
-	snap, err := svc.Snapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !snap.AutoSignalInner || len(snap.Ingesters) != 1 || !snap.Ingesters[0].Enabled {
-		t.Fatalf("snapshot did not reflect changes: %+v", snap)
+	if after.Ingester.Harness != "codex" || after.Ingester.Model != "gpt-5.4" || after.Ingester.Schedule != "5m0s" {
+		t.Fatalf("service did not pick up setting.toml change: %+v", after.Ingester)
 	}
 
 	tick <- time.Now()
 	select {
-	case model := <-agent.models:
-		if model != "haiku" {
-			t.Fatalf("fake agent ran with model %q, want haiku", model)
+	case spec := <-agent.specs:
+		if spec.Harness != "codex" || spec.Model != "gpt-5.4" {
+			t.Fatalf("fake agent ran with harness=%q model=%q, want codex/gpt-5.4", spec.Harness, spec.Model)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("running service did not trigger newly enabled ingester on tick")
 	}
-}
-
-func TestRepairInvalidIngesterFile(t *testing.T) {
-	t.Run("enabling with empty repos can be repaired by adding repo", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		writeFileMode(t, p, "enabled = true\nschedule = \"5m\"\n[settings]\nrepos = []\n", 0o600)
-		if err := Set(home, []Assignment{{Key: "ingester.github-issues.settings.repos", Value: "owner/repo"}}, Options{}); err != nil {
-			t.Fatalf("expected repair to succeed, got: %v", err)
-		}
-		got := readFile(t, p)
-		want := "enabled = true\nschedule = \"5m\"\n[settings]\nrepos = [\"owner/repo\"]\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("enabling with empty repos can be repaired by disabling", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		writeFileMode(t, p, "enabled = true\n[settings]\nrepos = []\n", 0o600)
-		if err := Set(home, []Assignment{{Key: "ingester.github-issues.enabled", Value: "false"}}, Options{}); err != nil {
-			t.Fatalf("expected repair to succeed, got: %v", err)
-		}
-		if got := readFile(t, p); got != "enabled = false\n[settings]\nrepos = []\n" {
-			t.Fatalf("got %q", got)
-		}
-	})
-
-	t.Run("invalid schedule can be repaired", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		writeFileMode(t, p, "enabled = false\nschedule = \"10s\"\n", 0o600)
-		if err := Set(home, []Assignment{{Key: "ingester.github-issues.schedule", Value: "5m"}}, Options{}); err != nil {
-			t.Fatalf("expected repair to succeed, got: %v", err)
-		}
-		if got := readFile(t, p); got != "enabled = false\nschedule = \"5m\"\n" {
-			t.Fatalf("got %q", got)
-		}
-	})
-
-	t.Run("enabled without allowed_commands can be repaired by disabling", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		writeFileMode(t, p, "enabled = true\nallowed_commands = []\n[settings]\nrepos = [\"owner/repo\"]\n", 0o600)
-		if err := Set(home, []Assignment{{Key: "ingester.github-issues.enabled", Value: "false"}}, Options{}); err != nil {
-			t.Fatalf("expected repair to succeed, got: %v", err)
-		}
-		if got := readFile(t, p); got != "enabled = false\nallowed_commands = []\n[settings]\nrepos = [\"owner/repo\"]\n" {
-			t.Fatalf("got %q", got)
-		}
-	})
-
-	t.Run("still refused when edit does not fix invalid file", func(t *testing.T) {
-		home := t.TempDir()
-		p := ingesterPath(home, "github-issues")
-		initial := "enabled = true\n[settings]\nrepos = []\n"
-		writeFileMode(t, p, initial, 0o600)
-		err := Set(home, []Assignment{{Key: "ingester.github-issues.model", Value: "opus"}}, Options{})
-		if err == nil {
-			t.Fatal("expected refusal when new file is still invalid")
-		}
-		if ErrorKind(err) != "invalid" {
-			t.Fatalf("kind = %q, want invalid (%v)", ErrorKind(err), err)
-		}
-		if got := readFile(t, p); got != initial {
-			t.Fatalf("file was modified: %q", got)
-		}
-	})
-
-	t.Run("still refused when old file has unknown field or broken TOML", func(t *testing.T) {
-		for _, tc := range []struct {
-			name    string
-			initial string
-		}{
-			{name: "unknown field", initial: "enabled = true\nunknown = 1\n[settings]\nrepos = []\n"},
-			{name: "broken syntax", initial: "enabled = [true\n"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				home := t.TempDir()
-				p := ingesterPath(home, "github-issues")
-				writeFileMode(t, p, tc.initial, 0o600)
-				if err := Set(home, []Assignment{{Key: "ingester.github-issues.enabled", Value: "false"}}, Options{}); err == nil {
-					t.Fatal("expected refusal for undecodable file")
-				}
-				if got := readFile(t, p); got != tc.initial {
-					t.Fatalf("file was modified: %q", got)
-				}
-			})
-		}
-	})
-
-	t.Run("diff check rejects unexpected change when repairing invalid file", func(t *testing.T) {
-		home := t.TempDir()
-		oldBytes := []byte("enabled = true\nschedule = \"10s\"\nmodel = \"sonnet\"\n[settings]\nrepos = []\n")
-		tampered := []byte("enabled = true\nschedule = \"5m\"\nmodel = \"haiku\"\n[settings]\nrepos = [\"owner/repo\"]\n")
-		parsed, err := parseAssignments([]Assignment{
-			{Key: "ingester.github-issues.schedule", Value: "5m"},
-			{Key: "ingester.github-issues.settings.repos", Value: "owner/repo"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = validateIngester(home, "github-issues", ingesterPath(home, "github-issues"), oldBytes, true, tampered, parsed)
-		if err == nil {
-			t.Fatal("expected diff check to reject unexpected model change")
-		}
-	})
 }

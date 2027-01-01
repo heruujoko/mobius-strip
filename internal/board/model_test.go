@@ -71,12 +71,38 @@ func newFakeAPI() *fakeAPI {
 	return &fakeAPI{
 		board: outer.Board{
 			Columns: []outer.Column{{ID: "outer", Cards: []outer.Card{card("1", "P0", "Login broken"), card("2", "P2", "Slow page"), card("3", "", "日本語の長いタイトルはここにあります、とても長い")}}},
-			Ingesters: []outer.IngesterStatus{{Name: "github-issues", Enabled: true, State: "waiting", NextRun: &next,
+			Ingesters: []outer.IngesterStatus{{Name: "github", Enabled: true, State: "waiting", NextRun: &next,
 				LastRun: &outer.LastRun{Status: "success", Found: 3, CostUSD: 0.125, FinishedAt: &finished}}},
 		},
-		settings: outer.SettingsView{ConfigDir: "/home/a/.mobius", General: outer.GeneralSettings{GradingModel: "sonnet"},
-			Ingesters: []outer.IngesterSettings{{Name: "github-issues", Enabled: true, Settings: map[string]any{"repos": []any{"acme/<app>"}}, SettingsSource: "override", Skill: "Read issues"}},
-			Grading:   outer.GradingSettings{Text: "P0 is urgent"}},
+		settings: outer.SettingsView{
+			ConfigDir: "/home/a/.mobius",
+			General:   outer.GeneralSettings{GradingModel: "sonnet"},
+			Ingester: outer.SharedIngesterConfig{
+				Dir:            "/home/a/.mobius/ingester",
+				Harness:        "codex",
+				Model:          "gpt-5.4",
+				Schedule:       "15m0s",
+				SettingsSource: "override",
+				AgentsSource:   "override",
+			},
+			Ingesters: []outer.IngesterSettings{
+				{
+					Name:            "github",
+					File:            "github.md",
+					Enabled:         true,
+					AllowedCommands: []string{"gh issue list"},
+					Skill:           "Read issues",
+				},
+				{
+					Name:       "clickup",
+					File:       "clickup.md",
+					Enabled:    false,
+					MCPServers: []string{"clickup"},
+					Skill:      "Read tasks",
+				},
+			},
+			Grading: outer.GradingSettings{Text: "P0 is urgent"},
+		},
 	}
 }
 
@@ -149,7 +175,7 @@ func TestBoardShowsCardsAndStatus(t *testing.T) {
 	m := newModel(t, newFakeAPI())
 	wantText(t, m, "Loading")
 	finish(m, m.poll())
-	wantText(t, m, "github-issues", "Waiting", "in 5 min", "success · 3 found · $0.12 · 2 hr ago",
+	wantText(t, m, "github", "Waiting", "in 5 min", "success · 3 found · $0.12 · 2 hr ago",
 		"Outer 1/3", "> P0 Login broken", "acme/app#1", "P2 Slow page", "Ungraded · acme/app#3", "TODO", "Inner loop not built", "q quit")
 }
 
@@ -173,7 +199,9 @@ func TestSettingsPage(t *testing.T) {
 	finish(m, m.poll())
 	finish(m, press(m, "tab"))
 	wantText(t, m, "[Settings]", "Read only", "/home/a/.mobius", "Grading model: sonnet", "API token set: No",
-		"Settings · Your override", `"acme/<app>"`, "Ingester instructions · Default", "Read issues", "P0 is urgent")
+		"Harness: codex", "Model: gpt-5.4", "Schedule: 15m0s", "Skills folder: /home/a/.mobius/ingester",
+		"File: github.md", "Allowed commands", "gh issue list", "File: clickup.md", "MCP servers", "clickup",
+		"Ingester instructions · Default", "Read issues", "P0 is urgent")
 	if got := screen(t, m); strings.Contains(got, "Run time limit") || strings.Contains(got, "Max runs per hour") {
 		t.Errorf("removed limit shown in settings:\n%s", got)
 	}
@@ -225,8 +253,8 @@ func TestRunNow(t *testing.T) {
 		t.Error("a second run started while the first is on its way")
 	}
 	finish(m, cmd)
-	wantText(t, m, "Run requested for github-issues.")
-	if len(api.runs) != 1 || api.runs[0] != "/v1/outer/ingesters/github-issues/run" {
+	wantText(t, m, "Run requested for github.")
+	if len(api.runs) != 1 || api.runs[0] != "/v1/outer/ingesters/github/run" {
 		t.Fatalf("runs %v", api.runs)
 	}
 	m.now = func() time.Time { return testNow.Add(6 * time.Second) }
@@ -235,7 +263,7 @@ func TestRunNow(t *testing.T) {
 	}
 	api.change(func() { api.runError = "ingester is\x1b[2J busy" })
 	finish(m, press(m, "r"))
-	wantText(t, m, "Could not start github-issues: ingester is busy")
+	wantText(t, m, "Could not start github: ingester is busy")
 }
 
 func TestRunPicker(t *testing.T) {
@@ -352,7 +380,7 @@ func TestNotices(t *testing.T) {
 	wantText(t, m, "Automatic handoff is enabled")
 	api.change(func() { api.board.Ingesters[0].Enabled = false })
 	finish(m, m.poll())
-	wantText(t, m, "No ingester enabled. Edit /home/a/.mobius/ingesters")
+	wantText(t, m, "No ingester enabled. Check a source in /home/a/.mobius/ingester/AGENTS.md")
 	api.change(func() { api.board.Error = "bad config" })
 	finish(m, m.poll())
 	wantText(t, m, "bad config")
@@ -395,7 +423,7 @@ func TestEveryPageAtEverySize(t *testing.T) {
 		data, _ := json.Marshal(wide)
 		s := string(data)
 		if r.URL.Path == "/v1/outer/settings" {
-			fmt.Fprintf(w, `{"config_dir":%s,"ingesters":[{"name":%s,"skill":%s,"settings":{"a":%s}}],"grading":{"text":%s}}`, s, s, s, s, s)
+			fmt.Fprintf(w, `{"config_dir":%s,"ingester":{"dir":%s,"harness":%s,"model":%s,"schedule":%s},"ingesters":[{"name":%s,"file":%s,"skill":%s,"mcp_servers":[%s]}],"grading":{"text":%s}}`, s, s, s, s, s, s, s, s, s, s)
 			return
 		}
 		fmt.Fprintf(w, `{"error":%s,"columns":[{"id":"outer","cards":[{"id":"1","title":%s,"body":%s,"source_ref":%s,"url":"https://x.test/`+strings.Repeat("a", 500)+`"}]}],"ingesters":[{"name":%s,"enabled":true,"error":%s},{"name":"b","enabled":true}]}`, s, s, s, s, s, s)
@@ -509,10 +537,17 @@ func TestProgram(t *testing.T) {
 	}
 }
 
-func TestDisabledIsShownOnce(t *testing.T) {
+func TestDisabledAndQueuedStates(t *testing.T) {
 	api := newFakeAPI()
-	api.board.Ingesters = []outer.IngesterStatus{{Name: "a", State: "disabled"}, {Name: "b", State: "failed"}}
+	api.board.Ingesters = []outer.IngesterStatus{
+		{Name: "a", State: "disabled"},
+		{Name: "b", State: "failed"},
+		{Name: "c", Enabled: true, State: "queued"},
+	}
 	m := newModel(t, api)
 	finish(m, m.poll())
-	wantText(t, m, "a  Disabled  Next run", "b  Failed (disabled)")
+	wantText(t, m, "a  Disabled  Next run", "b  Failed (disabled)", "c  Queued  Next run")
+	if !busy(api.board.Ingesters[2]) {
+		t.Fatal("queued state should be treated as busy")
+	}
 }

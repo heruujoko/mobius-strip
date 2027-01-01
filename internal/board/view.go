@@ -1,8 +1,6 @@
 package board
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -102,7 +100,7 @@ func (m *Model) notices() []string {
 	case m.board.Error != "":
 		text = m.board.Error
 	case len(m.enabled()) == 0:
-		text = "No ingester enabled. Edit " + m.configDir() + "/ingesters/github-issues/ingester.toml to enable one and configure repositories."
+		text = "No ingester enabled. Check a source in " + m.configDir() + "/ingester/AGENTS.md to enable it."
 	case m.board.AutoSignalInner:
 		text = "Automatic handoff is enabled, but it has no effect until the inner loop is built."
 	}
@@ -399,16 +397,29 @@ func (m *Model) settingsLines() []string {
 	setting("HTTP address", g.HTTPAddr)
 	setting("Database", g.DBPath)
 	setting("API token set", yesNo(g.APITokenSet))
+	ig := s.Ingester
+	heading("Ingester · " + sourceName(ig.SettingsSource))
+	setting("Skills folder", ig.Dir)
+	setting("Harness", ig.Harness)
+	setting("Model", ig.Model)
+	setting("Schedule", ig.Schedule)
+	setting("Sources checklist", sourceName(ig.AgentsSource))
 	for _, in := range s.Ingesters {
 		heading(in.Name)
 		setting("Enabled", yesNo(in.Enabled))
-		setting("Schedule", in.Schedule)
-		setting("Model", in.Model)
+		setting("File", in.File)
 		if in.Error != "" {
 			out = append(out, styled(failure, m.wrap("Error: "+in.Error, w))...)
 		}
-		block("Allowed commands", strings.Join(in.AllowedCommands, "\n"))
-		block("Settings · "+sourceName(in.SettingsSource), settingsJSON(in.Settings))
+		if len(in.AllowedCommands) > 0 {
+			block("Allowed commands", strings.Join(in.AllowedCommands, "\n"))
+		}
+		if len(in.MCPServers) > 0 {
+			block("MCP servers", strings.Join(in.MCPServers, "\n"))
+		}
+		if len(in.AllowedTools) > 0 {
+			block("Allowed tools", strings.Join(in.AllowedTools, "\n"))
+		}
 		block("Ingester instructions · "+sourceName(in.SkillSource), in.Skill)
 	}
 	heading("Grading instructions · " + sourceName(s.Grading.Source))
@@ -491,18 +502,6 @@ func capitalize(s string) string {
 		r[0] = unicode.ToUpper(r[0])
 	}
 	return string(r)
-}
-
-func settingsJSON(v map[string]any) string {
-	if v == nil {
-		return "{}"
-	}
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false) // this is a terminal, so keep < and & readable
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(v)
-	return strings.TrimSpace(b.String())
 }
 
 func styled(style lipgloss.Style, lines []string) []string {

@@ -178,7 +178,7 @@ func TestEveryFieldIsCleaned(t *testing.T) {
 func TestOnlyLongTextsKeepLineBreaks(t *testing.T) {
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/outer/settings" {
-			io.WriteString(w, `{"ingesters":[{"skill":"a\nb","model":"a\nb"}],"grading":{"text":"a\nb"}}`)
+			io.WriteString(w, `{"ingester":{"model":"a\nb","harness":"a\nb"},"ingesters":[{"skill":"a\nb","file":"a\nb"}],"grading":{"text":"a\nb"}}`)
 			return
 		}
 		io.WriteString(w, `{"columns":[{"id":"outer","cards":[{"title":"a\nb","body":"a\nb","grade_reason":"a\nb"}]}]}`)
@@ -188,7 +188,7 @@ func TestOnlyLongTextsKeepLineBreaks(t *testing.T) {
 		t.Errorf("card %+v", card)
 	}
 	s, _ := c.Settings(context.Background())
-	if in := s.Ingesters[0]; in.Skill != "a\nb" || in.Model != "a b" || s.Grading.Text != "a\nb" {
+	if in := s.Ingesters[0]; in.Skill != "a\nb" || in.File != "a b" || s.Ingester.Model != "a b" || s.Ingester.Harness != "a b" || s.Grading.Text != "a\nb" {
 		t.Errorf("settings %+v", s)
 	}
 }

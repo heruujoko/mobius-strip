@@ -6,13 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/heruujoko/mobius-strip/internal/domain"
 	"github.com/heruujoko/mobius-strip/internal/driver"
 	"github.com/heruujoko/mobius-strip/internal/ingester"
 )
 
-func safeAgentError(ctx context.Context, err error) error {
+func harnessDisplayName(harness string) string {
+	switch strings.ToLower(strings.TrimSpace(harness)) {
+	case "codex":
+		return "Codex"
+	case "agy":
+		return "Agy"
+	default:
+		return "Claude"
+	}
+}
+
+func safeAgentError(ctx context.Context, harness string, err error) error {
 	if ctx.Err() != nil {
 		return errors.New("stopped before it finished; it will run again on schedule")
 	}
@@ -25,16 +37,27 @@ func safeAgentError(ctx context.Context, err error) error {
 		return limited
 	}
 	if err != nil {
-		return errors.New("agent run failed; check Claude and retry")
+		return fmt.Errorf("agent run failed; check %s and retry", harnessDisplayName(harness))
 	}
 	return nil
 }
-func (s *Service) fetch(ctx context.Context, in ingester.Ingester, run domain.OuterRun) (int, float64, error) {
+
+func (s *Service) fetch(ctx context.Context, ingCfg ingester.Config, in ingester.Ingester, run domain.OuterRun) (int, float64, error) {
+	harness := ingCfg.Harness
+	if harness == "" {
+		harness = "claude"
+	}
+	resolved, err := resolveUserMCP(s.opts.Home, harness, in.MCPServers, s.opts.MobiusBinary, run.ID, s.opts.SocketPath)
+	if err != nil {
+		return 0, 0, safeAgentError(ctx, harness, err)
+	}
+
 	dir, err := os.MkdirTemp("", "mobius-outer-")
 	if err != nil {
 		return 0, 0, errors.New("cannot create temporary folder; check disk permissions")
 	}
 	defer os.RemoveAll(dir)
+
 	problems, err := s.opts.Store.ListProblems(ctx, in.Name)
 	if err != nil {
 		return 0, 0, errors.New("cannot load known problems; check the store")
@@ -43,27 +66,53 @@ func (s *Service) fetch(ctx context.Context, in ingester.Ingester, run domain.Ou
 	for _, p := range problems {
 		known = append(known, map[string]string{"source_ref": p.SourceRef, "revision": p.Revision})
 	}
-	data, err := json.Marshal(map[string]any{"settings": in.Settings, "known_problems": known})
+	data, err := json.Marshal(map[string]any{"known_problems": known})
 	if err != nil {
-		return 0, 0, errors.New("cannot encode ingester settings; fix the settings file")
+		return 0, 0, errors.New("cannot encode known problems; check the store")
 	}
-	mcp, err := json.Marshal(map[string]any{"mcpServers": map[string]any{"mobius": map[string]any{"command": s.opts.MobiusBinary, "args": []string{"mcp", "--ingester-run", run.ID, "--socket", s.opts.SocketPath}}}})
-	if err != nil {
-		return 0, 0, errors.New("cannot configure fetch tools; check service settings")
-	}
+
 	if err = s.runs.Begin(ctx, ActiveRun{ID: run.ID, Ingester: in.Name, AllowedCommands: in.AllowedCommands, WorkDir: dir}); err != nil {
 		return 0, 0, errors.New("cannot activate fetch tools; retry the run")
 	}
-	result, runErr := s.opts.Agent.Run(ctx, driver.SpawnSpec{SessionID: run.ID, Model: in.Model, WorkDir: dir, Stdin: fmt.Sprintf("Ingester instructions:\n%s\n\nSettings and known problems (JSON):\n%s", in.Skill, data), ExtraEnv: []string{"MAX_MCP_OUTPUT_TOKENS=100000"}, Restricted: &driver.RestrictedClaude{SystemPrompt: fetchSystem, MCPConfig: string(mcp), AllowedTools: []string{"mcp__mobius__mobius_run_command", "mcp__mobius__mobius_submit"}}})
+
+	hasCommands := false
+	for _, cmd := range in.AllowedCommands {
+		if strings.TrimSpace(cmd) != "" {
+			hasCommands = true
+			break
+		}
+	}
+	allowedTools := buildClaudeAllowedTools(hasCommands, in.MCPServers, in.AllowedTools)
+
+	spec := driver.SpawnSpec{
+		SessionID: run.ID,
+		Harness:   harness,
+		Model:     ingCfg.Model,
+		WorkDir:   dir,
+		Stdin:     fmt.Sprintf("Ingester instructions:\n%s\n\nKnown problems (JSON):\n%s", in.Skill, data),
+		ExtraEnv:  []string{"MAX_MCP_OUTPUT_TOKENS=100000"},
+		Restricted: &driver.RestrictedRun{
+			SystemPrompt:    fetchSystem,
+			MCPConfig:       resolved.ClaudeMCPConfig,
+			AllowedTools:    allowedTools,
+			MobiusBinary:    s.opts.MobiusBinary,
+			AgyMCPConfig:    resolved.AgyMCPConfig,
+			MCPServers:      in.MCPServers,
+			AllowRunCommand: hasCommands,
+			CodexConfig:     resolved.CodexConfig,
+		},
+	}
+
+	result, runErr := s.agentFor(harness).Run(ctx, spec)
 	totals := s.runs.End(run.ID)
-	if err = safeAgentError(ctx, runErr); err != nil {
+	if err = safeAgentError(ctx, harness, runErr); err != nil {
 		return totals.New + totals.Changed, result.CostUSD, err
 	}
 	if result.IsError {
-		return totals.New + totals.Changed, result.CostUSD, errors.New("agent reported an error; retry the run")
+		return totals.New + totals.Changed, result.CostUSD, fmt.Errorf("%s reported an error; retry the run", harnessDisplayName(harness))
 	}
-	if totals.CommandsOK+totals.CommandsFailed == 0 && totals.New+totals.Changed+totals.Unchanged+totals.Closed+totals.Rejected == 0 {
-		return 0, result.CostUSD, errors.New("Claude did not use the fetch tools; check that mobius can start its MCP server")
+	if totals.CommandsOK+totals.CommandsFailed == 0 && totals.SubmitCalls == 0 && totals.New+totals.Changed+totals.Unchanged+totals.Closed+totals.Rejected == 0 {
+		return 0, result.CostUSD, fmt.Errorf("%s did not use the fetch tools; check that mobius can start its MCP server", harnessDisplayName(harness))
 	}
 	if totals.CommandsFailed > 0 && totals.CommandsOK == 0 {
 		return totals.New + totals.Changed, result.CostUSD, fmt.Errorf("every %s command failed; check that %s is installed and logged in", totals.FirstCommand, totals.FirstCommand)
@@ -72,4 +121,23 @@ func (s *Service) fetch(ctx context.Context, in ingester.Ingester, run domain.Ou
 		s.setMessage(in.Name, fmt.Sprintf("%d of %d commands failed; some problems may be missing", totals.CommandsFailed, totals.CommandsOK+totals.CommandsFailed))
 	}
 	return totals.New + totals.Changed, result.CostUSD, nil
+}
+
+func buildClaudeAllowedTools(hasCommands bool, mcpServers, extraTools []string) []string {
+	var tools []string
+	if hasCommands {
+		tools = append(tools, "mcp__mobius__mobius_run_command")
+	}
+	tools = append(tools, "mcp__mobius__mobius_submit")
+	for _, srv := range mcpServers {
+		if s := strings.TrimSpace(srv); s != "" {
+			tools = append(tools, "mcp__"+s+"__*")
+		}
+	}
+	for _, tool := range extraTools {
+		if t := strings.TrimSpace(tool); t != "" {
+			tools = append(tools, t)
+		}
+	}
+	return tools
 }

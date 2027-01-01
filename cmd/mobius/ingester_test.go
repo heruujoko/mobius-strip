@@ -23,26 +23,47 @@ func (testIngesterAgent) Run(ctx context.Context, spec driver.SpawnSpec) (driver
 	return driver.ClaudeResult{}, nil
 }
 
-func TestNewIngesterNoOverwrite(t *testing.T) {
+func TestNewIngesterNoOverwriteAndUpdatesAgents(t *testing.T) {
 	home := t.TempDir()
 	if got := runIngester([]string{"new", "example", "--home", home}); got != 0 {
 		t.Fatalf("new: %d", got)
 	}
-	dir := filepath.Join(home, ".mobius", "ingesters", "example")
-	for _, n := range []string{"SKILL.md", "ingester.toml"} {
+	dir := filepath.Join(home, ".mobius", "ingester")
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("directory mode: %v %v", info, err)
+	}
+	for _, n := range []string{"AGENTS.md", "setting.toml", "github.md", "clickup.md", "example.md"} {
 		info, err := os.Stat(filepath.Join(dir, n))
-		if err != nil || info.Mode().Perm() != 0600 {
+		if err != nil || info.Mode().Perm() != 0o600 {
 			t.Fatalf("%s: %v %v", n, info, err)
 		}
 	}
-	if info, _ := os.Stat(dir); info.Mode().Perm() != 0700 {
-		t.Fatalf("directory mode: %v", info.Mode())
+	agentsData, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agentsData), "- [ ] [example](example.md)") {
+		t.Fatalf("AGENTS.md missing checklist entry:\n%s", agentsData)
+	}
+	if !strings.Contains(string(agentsData), "## Adding a Source") {
+		t.Fatalf("AGENTS.md lost docs section:\n%s", agentsData)
 	}
 	if got := runIngester([]string{"new", "--home", home, "example"}); got == 0 {
 		t.Fatal("overwrote existing ingester")
 	}
 	if got := runIngester([]string{"new", "../bad", "--home", home}); got == 0 {
 		t.Fatal("accepted invalid name")
+	}
+
+	// list works and prints shared config + sources in AGENTS.md order.
+	var listOut bytes.Buffer
+	if err := listIngesters(home, &listOut); err != nil {
+		t.Fatalf("listIngesters: %v", err)
+	}
+	for _, want := range []string{"claude", "sonnet", "15m0s", "github", "clickup", "example"} {
+		if !strings.Contains(listOut.String(), want) {
+			t.Errorf("list output missing %q:\n%s", want, listOut.String())
+		}
 	}
 }
 

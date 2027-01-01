@@ -481,7 +481,11 @@ func buildMobiusEnv(base []string, driverName string, spec SpawnSpec, driverExtr
 
 	overrides["MOBIUS_SESSION_ID"] = spec.SessionID
 	overrides["MOBIUS_SOCK"] = spec.SocketPath
-	overrides["MOBIUS_MANAGED"] = "1"
+	if spec.Restricted != nil {
+		overrides["MOBIUS_MANAGED"] = "0"
+	} else {
+		overrides["MOBIUS_MANAGED"] = "1"
+	}
 	overrides["MOBIUS_HARNESS"] = harness
 	overrides["MOBIUS_ROLE"] = role
 	overrides["MOBIUS_ARSENAL_ID"] = spec.ArsenalID

@@ -22,23 +22,33 @@ type SpawnSpec struct {
 	Timeout    time.Duration
 	ExtraEnv   []string
 	Stdin      string
-	Restricted *RestrictedClaude
+	Restricted *RestrictedRun
 }
 
-// RestrictedClaude configures a Claude run with no built-in tools or personal settings.
-type RestrictedClaude struct {
-	SystemPrompt string
-	MCPConfig    string
-	AllowedTools []string
-	JSONSchema   string
+// RestrictedRun configures an isolated outer-loop run with no built-in tools or
+// unmanaged personal settings across Claude, Codex, and Agy drivers.
+type RestrictedRun struct {
+	SystemPrompt    string
+	MCPConfig       string   // Claude --mcp-config JSON
+	AllowedTools    []string // Claude --allowedTools / Agy extra allowlist patterns
+	JSONSchema      string   // Structured output schema for grading
+	MobiusBinary    string   // Path to mobius binary (for Agy outer-guard hook)
+	AgyMCPConfig    string   // Agy ephemeral plugin mcp_config.json (empty for grade runs)
+	MCPServers      []string // Declared user MCP server names
+	AllowRunCommand bool     // Allow mobius_run_command on Agy outer guard
+	OuterAllow      string   // Optional explicit MOBIUS_OUTER_ALLOW override
+	CodexConfig     []string // Flattened dotted -c key=tomlVal overrides for Codex
 }
+
+// RestrictedClaude is a backwards-compatible alias for RestrictedRun.
+type RestrictedClaude = RestrictedRun
 
 // RunResult captures the terminal outcome of a headless harness execution.
 type RunResult struct {
 	SessionID   string
 	ExitCode    int
 	Output      string
-	ResultLine  string // Final Claude result, independent of the output cap.
+	ResultLine  string // Final result payload, independent of the output cap.
 	RateLimited bool
 	ResetAt     *time.Time
 	Err         error

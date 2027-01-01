@@ -225,8 +225,91 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate approvals schema: %w", err)
 	}
+	if err := migrateLegacyIngesterNames(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate legacy ingester names: %w", err)
+	}
 
 	return &Store{db: db}, nil
+}
+
+func migrateLegacyIngesterNames(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(
+		`UPDATE outer_runs
+		 SET ingester = 'github',
+		     payload_json = json_set(payload_json, '$.ingester', 'github')
+		 WHERE ingester = 'github-issues' OR json_extract(payload_json, '$.ingester') = 'github-issues'`,
+	); err != nil {
+		return fmt.Errorf("migrate outer_runs: %w", err)
+	}
+
+	rows, err := tx.Query(
+		`SELECT id, idempotency_key, payload_json
+		 FROM signals
+		 WHERE idempotency_key LIKE 'ingester:github-issues:%'
+		    OR json_extract(payload_json, '$.ingester') = 'github-issues'`,
+	)
+	if err != nil {
+		return fmt.Errorf("query legacy signals: %w", err)
+	}
+	type legacyRow struct {
+		id      string
+		key     string
+		payload string
+	}
+	var legacy []legacyRow
+	for rows.Next() {
+		var r legacyRow
+		if err := rows.Scan(&r.id, &r.key, &r.payload); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan legacy signal: %w", err)
+		}
+		legacy = append(legacy, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate legacy signals: %w", err)
+	}
+	_ = rows.Close()
+
+	for _, r := range legacy {
+		newKey := r.key
+		if rest, ok := strings.CutPrefix(r.key, "ingester:github-issues:"); ok {
+			newKey = "ingester:github:" + rest
+		}
+		var collisionID string
+		err := tx.QueryRow(
+			`SELECT id FROM signals WHERE idempotency_key = ? AND id <> ? LIMIT 1`,
+			newKey, r.id,
+		).Scan(&collisionID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check signal collision %q: %w", newKey, err)
+		}
+		if err == nil {
+			// A canonical ingester:github:<ref> row already exists; drop the superseded legacy duplicate.
+			if _, err := tx.Exec(`DELETE FROM signals WHERE id = ?`, r.id); err != nil {
+				return fmt.Errorf("delete superseded legacy signal %s: %w", r.id, err)
+			}
+			continue
+		}
+		if _, err := tx.Exec(
+			`UPDATE signals
+			 SET idempotency_key = ?,
+			     payload_json = json_set(payload_json, '$.ingester', 'github', '$.idempotency_key', ?)
+			 WHERE id = ?`,
+			newKey, newKey, r.id,
+		); err != nil {
+			return fmt.Errorf("update legacy signal %s: %w", r.id, err)
+		}
+	}
+
+	return tx.Commit()
 }
 
 func ensureApprovalColumns(db *sql.DB) error {

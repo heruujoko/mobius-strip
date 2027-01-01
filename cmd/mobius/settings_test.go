@@ -57,8 +57,23 @@ func TestSettingsCLI(t *testing.T) {
 		t.Fatalf("plain ok: exit=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// Removed limit keys are rejected as invalid unknown keys.
-	for _, kv := range []string{"outer.run_timeout=2m", "outer.max_runs_per_hour=7"} {
+	// Shared ingester.* settings auto-seed ~/.mobius/ingester/setting.toml.
+	code, out, errOut = runSettingsTest("set", "--json", "ingester.harness=codex", "ingester.model=gpt-5.4", "ingester.schedule=5m")
+	if code != 0 || errOut != "" {
+		t.Fatalf("ingester set ok: exit=%d out=%q err=%q", code, out, errOut)
+	}
+	settingData, err := os.ReadFile(filepath.Join(home, ".mobius", "ingester", "setting.toml"))
+	if err != nil {
+		t.Fatalf("read setting.toml: %v", err)
+	}
+	for _, want := range []string{`harness = "codex"`, `model = "gpt-5.4"`, `schedule = "5m"`} {
+		if !strings.Contains(string(settingData), want) {
+			t.Fatalf("setting.toml missing %q:\n%s", want, settingData)
+		}
+	}
+
+	// Removed per-source and limit keys are rejected as invalid unknown keys.
+	for _, kv := range []string{"outer.run_timeout=2m", "outer.max_runs_per_hour=7", "ingester.github.enabled=true", "ingester.harness=nope"} {
 		code, out, errOut = runSettingsTest("set", "--json", kv)
 		if code != 1 || errOut != "" {
 			t.Fatalf("%s: exit=%d out=%q err=%q", kv, code, out, errOut)

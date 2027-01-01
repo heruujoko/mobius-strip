@@ -90,11 +90,32 @@ func TestSubmitLimitsAndClose(t *testing.T) {
 		t.Fatal(w.Body)
 	}
 	tot := runs.End("r")
-	if tot.New != 1 || tot.Closed != 1 {
+	if tot.New != 1 || tot.Closed != 1 || tot.SubmitCalls != 2 {
 		t.Fatalf("totals %+v", tot)
 	}
 	ps, err = st.ListProblems(context.Background(), "source")
 	if err != nil || len(ps) != 0 {
 		t.Fatalf("closed problem remains: %v %v", ps, err)
+	}
+}
+
+func TestSubmitEmptyCallIncrementsSubmitCalls(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	runs := NewRunTable()
+	if err := runs.Begin(context.Background(), ActiveRun{ID: "r", Ingester: "clickup"}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	NewToolHandler(runs, st, nil).ServeHTTP(rec, httptest.NewRequest("POST", "/internal/outer/runs/r/submit", strings.NewReader(`{"problems":[],"resolved":[]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("status %d %s", rec.Code, rec.Body)
+	}
+	tot := runs.End("r")
+	if tot.SubmitCalls != 1 || tot.New != 0 || tot.Closed != 0 {
+		t.Fatalf("unexpected empty submit totals: %+v", tot)
 	}
 }

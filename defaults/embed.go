@@ -3,7 +3,7 @@ package defaults
 
 import "embed"
 
-// Files contains the default grading rules and ingester folders.
+// Files contains the default grading rules and ingester skills folder.
 //
-//go:embed grading.md ingesters
+//go:embed grading.md ingester
 var Files embed.FS

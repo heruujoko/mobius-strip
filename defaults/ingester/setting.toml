@@ -1,0 +1,3 @@
+harness = "claude" # "claude" | "codex" | "agy"
+model = "sonnet"
+schedule = "15m"

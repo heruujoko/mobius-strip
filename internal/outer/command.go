@@ -25,8 +25,8 @@ type ActiveRun struct {
 	WorkDir         string
 }
 type SubmitTotals struct {
-	New, Changed, Unchanged, Closed, Rejected, CommandsOK, CommandsFailed int
-	FirstCommand                                                          string
+	New, Changed, Unchanged, Closed, Rejected, SubmitCalls, CommandsOK, CommandsFailed int
+	FirstCommand                                                                       string
 }
 type activeRun struct {
 	ActiveRun

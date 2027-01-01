@@ -12,11 +12,17 @@ import (
 )
 
 type stubDriver struct {
+	name   string
 	result driver.RunResult
 	err    error
 }
 
-func (stubDriver) Name() string { return "claude" }
+func (d stubDriver) Name() string {
+	if d.name != "" {
+		return d.name
+	}
+	return "claude"
+}
 func (d stubDriver) Spawn(context.Context, driver.SpawnSpec) (driver.RunHandle, error) {
 	if d.err != nil {
 		return nil, d.err
@@ -68,5 +74,25 @@ func TestDriverAgentFailuresAndRateLimit(t *testing.T) {
 	result, err := (DriverAgent{Driver: stubDriver{result: driver.RunResult{ResultLine: `{"type":"result","result":"ok","total_cost_usd":0.1}`}}}).Run(context.Background(), driver.SpawnSpec{})
 	if err != nil || result.Text != "ok" || result.CostUSD != 0.1 {
 		t.Fatalf("result %+v %v", result, err)
+	}
+
+	// Codex DriverAgent
+	codexRes, err := (DriverAgent{Driver: stubDriver{name: "codex", result: driver.RunResult{ResultLine: `{"grades":[]}`}}}).Run(context.Background(), driver.SpawnSpec{Harness: "codex"})
+	if err != nil || string(codexRes.StructuredOutput) != `{"grades":[]}` {
+		t.Fatalf("codex DriverAgent: %+v %v", codexRes, err)
+	}
+	_, err = (DriverAgent{Driver: stubDriver{name: "codex", err: errors.New("secret")}}).Run(context.Background(), driver.SpawnSpec{Harness: "codex"})
+	if err == nil || !strings.Contains(err.Error(), "Codex") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("codex error: %v", err)
+	}
+
+	// Agy DriverAgent
+	agyRes, err := (DriverAgent{Driver: stubDriver{name: "agy", result: driver.RunResult{Output: `{"status":"SUCCESS","response":"ok","structured_output":{"grades":[]}}`}}}).Run(context.Background(), driver.SpawnSpec{Harness: "agy"})
+	if err != nil || agyRes.Text != "ok" || string(agyRes.StructuredOutput) != `{"grades":[]}` {
+		t.Fatalf("agy DriverAgent: %+v %v", agyRes, err)
+	}
+	_, err = (DriverAgent{Driver: stubDriver{name: "agy", err: errors.New("secret")}}).Run(context.Background(), driver.SpawnSpec{Harness: "agy"})
+	if err == nil || !strings.Contains(err.Error(), "Agy") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("agy error: %v", err)
 	}
 }

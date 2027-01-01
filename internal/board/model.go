@@ -362,4 +362,6 @@ func (m *Model) run(name string) tea.Cmd {
 	}
 }
 
-func busy(in outer.IngesterStatus) bool { return in.State == "fetching" || in.State == "grading" }
+func busy(in outer.IngesterStatus) bool {
+	return in.State == "fetching" || in.State == "grading" || in.State == "queued"
+}

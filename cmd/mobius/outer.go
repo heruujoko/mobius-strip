@@ -136,6 +136,29 @@ func protectOuterDatabase(path string) error {
 	return nil
 }
 
+func outerRequiredBinaries(home string) map[string]bool {
+	names := map[string]bool{}
+	ingCfg, list, err := ingester.Load(home)
+	if err == nil {
+		if h := strings.TrimSpace(ingCfg.Harness); h != "" {
+			names[h] = true
+		}
+		for _, in := range list {
+			if in.Enabled {
+				for _, cmd := range in.AllowedCommands {
+					if f := strings.Fields(cmd); len(f) > 0 {
+						names[f[0]] = true
+					}
+				}
+			}
+		}
+	}
+	if len(names) == 0 {
+		names["claude"] = true
+	}
+	return names
+}
+
 func runOuter(args []string) int {
 	fs := flag.NewFlagSet("outer", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -190,19 +213,11 @@ func runOuter(args []string) int {
 		fmt.Fprintf(os.Stderr, "mobius outer: locate executable: %v\n", err)
 		return 1
 	}
-	names := map[string]bool{"claude": true}
-	if list, e := ingester.Load(home); e == nil {
-		for _, in := range list {
-			if in.Enabled {
-				for _, cmd := range in.AllowedCommands {
-					if f := strings.Fields(cmd); len(f) > 0 {
-						names[f[0]] = true
-					}
-				}
-			}
-		}
+	if err := ingester.EnsureSeeded(home); err != nil {
+		fmt.Fprintf(os.Stderr, "mobius outer: seed ingester folder: %v\n", err)
+		return 1
 	}
-	for name := range names {
+	for name := range outerRequiredBinaries(home) {
 		if _, e := exec.LookPath(name); e != nil {
 			fmt.Fprintf(os.Stderr, "mobius outer: warning: %s is not on PATH; install it before running ingesters\n", name)
 		}

@@ -1,5 +1,5 @@
 // Package settings validates and applies targeted edits to mobius.toml and
-// ingester.toml files without disturbing comments, key order or secrets.
+// ~/.mobius/ingester/setting.toml without disturbing comments, key order or secrets.
 package settings
 
 import (
@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -51,27 +50,21 @@ func ErrorKind(err error) string {
 	return "other"
 }
 
-var (
-	validModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$`)
-	validRepo  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
-)
-
 type parsedAssignment struct {
-	key          string
-	ingesterName string // empty for mobius.toml
-	table        []string
-	leaf         string
-	boolVal      bool
-	strVal       string
-	listVal      []string
-	tomlValue    string
+	key        string
+	isIngester bool // false => mobius.toml, true => ~/.mobius/ingester/setting.toml
+	table      []string
+	leaf       string
+	boolVal    bool
+	strVal     string
+	tomlValue  string
 }
 
 func (p parsedAssignment) targetKey() string {
-	if p.ingesterName == "" {
-		return "mobius"
+	if p.isIngester {
+		return "ingester"
 	}
-	return "ingester:" + p.ingesterName
+	return "mobius"
 }
 
 // Set validates and applies assignments to a single settings file under home.
@@ -80,10 +73,13 @@ func Set(home string, assignments []Assignment, opts Options) error {
 	if err != nil {
 		return err
 	}
-	ingesterName := parsed[0].ingesterName
+	isIngester := parsed[0].isIngester
 	path := filepath.Join(home, ".mobius", "mobius.toml")
-	if ingesterName != "" {
-		path = filepath.Join(home, ".mobius", "ingesters", ingesterName, "ingester.toml")
+	if isIngester {
+		if err := ingester.EnsureSeeded(home); err != nil {
+			return fmt.Errorf("seed ingester folder; check permissions: %w", err)
+		}
+		path = filepath.Join(ingester.Dir(home), "setting.toml")
 	}
 
 	realPath, oldBytes, oldInfo, existed, err := readTarget(path)
@@ -92,15 +88,15 @@ func Set(home string, assignments []Assignment, opts Options) error {
 	}
 
 	// Check the existing file before editing so broken TOML fails cleanly
-	// without modifying disk. Valid TOML that fails ingester validation (such
-	// as enabled = true with repos = []) is allowed here so it can be repaired;
+	// without modifying disk. Valid TOML that fails semantic validation (such
+	// as schedule = "10s") is allowed here so it can be repaired;
 	// validateIngester still requires the new content to load cleanly.
-	if ingesterName == "" {
+	if !isIngester {
 		if _, err := parseMobiusSafe(oldBytes, existed, realPath); err != nil {
 			return err
 		}
 	} else {
-		if err := checkIngesterSafe(ingesterName, oldBytes, existed, realPath); err != nil {
+		if err := checkIngesterSafe(oldBytes, existed, realPath); err != nil {
 			return err
 		}
 	}
@@ -119,12 +115,12 @@ func Set(home string, assignments []Assignment, opts Options) error {
 		return err
 	}
 
-	if ingesterName == "" {
+	if !isIngester {
 		if err := validateMobius(realPath, oldBytes, existed, newBytes, parsed); err != nil {
 			return err
 		}
 	} else {
-		if err := validateIngester(home, ingesterName, realPath, oldBytes, existed, newBytes, parsed); err != nil {
+		if err := validateIngester(home, realPath, oldBytes, existed, newBytes, parsed); err != nil {
 			return err
 		}
 	}
@@ -173,41 +169,25 @@ func parseOne(a Assignment) (parsedAssignment, error) {
 		}
 		return parsedAssignment{key: a.Key, table: []string{"outer"}, leaf: "auto_signal_inner", boolVal: b, tomlValue: strconv.FormatBool(b)}, nil
 	case "outer.grading_model":
-		if !validModel.MatchString(a.Value) {
+		if !ingester.ValidModel(a.Value) {
 			return parsedAssignment{}, invalidf("%s must be a valid model name and must not start with '-'", a.Key)
 		}
 		return parsedAssignment{key: a.Key, table: []string{"outer"}, leaf: "grading_model", strVal: a.Value, tomlValue: strconv.Quote(a.Value)}, nil
-	}
-
-	if rest, ok := strings.CutPrefix(a.Key, "ingester."); ok {
-		name, field, ok := strings.Cut(rest, ".")
-		if !ok || !ingester.ValidName(name) {
-			return parsedAssignment{}, invalidf("unknown or invalid setting %q; use ingester.NAME.<field> with a valid ingester name", termtext.Line(a.Key))
+	case "ingester.harness":
+		if !ingester.ValidHarness(a.Value) {
+			return parsedAssignment{}, invalidf("%s must be one of %s", a.Key, strings.Join(ingester.ValidHarnesses, ", "))
 		}
-		switch field {
-		case "enabled":
-			b, err := parseBool(a.Key, a.Value)
-			if err != nil {
-				return parsedAssignment{}, err
-			}
-			return parsedAssignment{key: a.Key, ingesterName: name, leaf: "enabled", boolVal: b, tomlValue: strconv.FormatBool(b)}, nil
-		case "schedule":
-			if err := validateDuration(a.Key, a.Value, time.Minute, 0); err != nil {
-				return parsedAssignment{}, err
-			}
-			return parsedAssignment{key: a.Key, ingesterName: name, leaf: "schedule", strVal: a.Value, tomlValue: strconv.Quote(a.Value)}, nil
-		case "model":
-			if !validModel.MatchString(a.Value) {
-				return parsedAssignment{}, invalidf("%s must be a valid model name and must not start with '-'", a.Key)
-			}
-			return parsedAssignment{key: a.Key, ingesterName: name, leaf: "model", strVal: a.Value, tomlValue: strconv.Quote(a.Value)}, nil
-		case "settings.repos":
-			repos, err := parseRepos(a.Key, a.Value)
-			if err != nil {
-				return parsedAssignment{}, err
-			}
-			return parsedAssignment{key: a.Key, ingesterName: name, table: []string{"settings"}, leaf: "repos", listVal: repos, tomlValue: formatStringList(repos)}, nil
+		return parsedAssignment{key: a.Key, isIngester: true, leaf: "harness", strVal: a.Value, tomlValue: strconv.Quote(a.Value)}, nil
+	case "ingester.model":
+		if !ingester.ValidModel(a.Value) {
+			return parsedAssignment{}, invalidf("%s must be a valid model name and must not start with '-'", a.Key)
 		}
+		return parsedAssignment{key: a.Key, isIngester: true, leaf: "model", strVal: a.Value, tomlValue: strconv.Quote(a.Value)}, nil
+	case "ingester.schedule":
+		if err := validateDuration(a.Key, a.Value, time.Minute, 0); err != nil {
+			return parsedAssignment{}, err
+		}
+		return parsedAssignment{key: a.Key, isIngester: true, leaf: "schedule", strVal: a.Value, tomlValue: strconv.Quote(a.Value)}, nil
 	}
 
 	return parsedAssignment{}, invalidf("setting %q is unknown or read-only; run \"mobius settings --help\" for allowed keys", termtext.Line(a.Key))
@@ -242,33 +222,6 @@ func validateDuration(key, val string, min, max time.Duration) error {
 		return invalidf("%s must be between %s and %s", key, min, max)
 	}
 	return nil
-}
-
-func parseRepos(key, val string) ([]string, error) {
-	if val == "" {
-		return []string{}, nil
-	}
-	parts := strings.Split(val, ",")
-	repos := make([]string, 0, len(parts))
-	for _, part := range parts {
-		repo := strings.Trim(part, " \t")
-		if !validRepo.MatchString(repo) {
-			return nil, invalidf("%s must be a comma-separated list of owner/repo entries (or empty)", key)
-		}
-		repos = append(repos, repo)
-	}
-	return repos, nil
-}
-
-func formatStringList(items []string) string {
-	if len(items) == 0 {
-		return "[]"
-	}
-	quoted := make([]string, len(items))
-	for i, s := range items {
-		quoted[i] = strconv.Quote(s)
-	}
-	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 func parseMobiusSafe(data []byte, existed bool, path string) (config.Config, error) {
@@ -306,50 +259,34 @@ func validateMobius(path string, oldBytes []byte, oldExisted bool, newBytes []by
 	return nil
 }
 
-func checkIngesterSafe(name string, data []byte, existed bool, path string) error {
-	if _, err := ingester.DecodeBytes(name, data, existed); err != nil {
+func checkIngesterSafe(data []byte, existed bool, path string) error {
+	if _, err := ingester.DecodeSettingsBytes(data, existed); err != nil {
 		return invalidError{sanitizeTOMLError(err, path, false)}
 	}
 	return nil
 }
 
-func validateIngester(home, name, path string, oldBytes []byte, oldExisted bool, newBytes []byte, parsed []parsedAssignment) error {
-	oldCfg, err := ingester.DecodeBytes(name, oldBytes, oldExisted)
+func validateIngester(home, path string, oldBytes []byte, oldExisted bool, newBytes []byte, parsed []parsedAssignment) error {
+	oldCfg, err := ingester.DecodeSettingsBytes(oldBytes, oldExisted)
 	if err != nil {
 		return invalidError{sanitizeTOMLError(err, path, false)}
 	}
-	newCfg, err := ingester.DecodeBytes(name, newBytes, true)
+	newCfg, err := ingester.DecodeSettingsBytes(newBytes, true)
 	if err != nil {
 		return invalidError{sanitizeTOMLError(err, path, false)}
 	}
-	newIn := ingester.LoadBytes(home, name, newBytes, true)
-	if newIn.Err != nil {
-		return invalidError{sanitizeTOMLError(newIn.Err, path, false)}
+	if _, err := ingester.LoadSettingsBytes(home, newBytes, true); err != nil {
+		return invalidError{sanitizeTOMLError(err, path, false)}
 	}
 	expected := oldCfg
-	if oldCfg.Settings != nil {
-		expected.Settings = make(map[string]any, len(oldCfg.Settings))
-		for k, v := range oldCfg.Settings {
-			expected.Settings[k] = v
-		}
-	}
 	for _, p := range parsed {
 		switch p.leaf {
-		case "enabled":
-			expected.Enabled = p.boolVal
-		case "schedule":
-			expected.Schedule = p.strVal
+		case "harness":
+			expected.Harness = p.strVal
 		case "model":
 			expected.Model = p.strVal
-		case "repos":
-			if expected.Settings == nil {
-				expected.Settings = map[string]any{}
-			}
-			vals := make([]any, len(p.listVal))
-			for i, s := range p.listVal {
-				vals[i] = s
-			}
-			expected.Settings["repos"] = vals
+		case "schedule":
+			expected.Schedule = p.strVal
 		}
 	}
 	if !reflect.DeepEqual(newCfg, expected) {

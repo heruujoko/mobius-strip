@@ -145,3 +145,131 @@ func TestLastIngesterRunUsesStartOrderForTies(t *testing.T) {
 		t.Fatalf("last: %+v %v", last, err)
 	}
 }
+
+func TestMigrateGitHubIssues(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-outer.db")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+
+	// Seed legacy github-issues problem + grade.
+	legacy, outcome, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester:  "github-issues",
+		Source:    "github",
+		SourceRef: "owner/repo#1",
+		Revision:  "r1",
+		Summary:   "Legacy issue",
+	})
+	if err != nil || outcome != "new" {
+		t.Fatalf("seed legacy problem: %+v %s %v", legacy, outcome, err)
+	}
+	if ok, err := st.SetGrade(ctx, legacy.ID, "r1", domain.Grade("P1"), "important"); err != nil || !ok {
+		t.Fatalf("grade legacy problem: %v %v", ok, err)
+	}
+
+	// Seed a collision pair: both github-issues and github exist for owner/repo#2.
+	if _, _, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester:  "github-issues",
+		Source:    "github",
+		SourceRef: "owner/repo#2",
+		Revision:  "old",
+		Summary:   "Duplicate legacy",
+	}); err != nil {
+		t.Fatalf("seed dup legacy: %v", err)
+	}
+	if _, _, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester:  "github",
+		Source:    "github",
+		SourceRef: "owner/repo#2",
+		Revision:  "new",
+		Summary:   "Canonical github",
+	}); err != nil {
+		t.Fatalf("seed canonical: %v", err)
+	}
+
+	// Seed legacy outer_runs row.
+	if err := st.SaveOuterRun(ctx, domain.OuterRun{
+		ID:        "run_legacy_1",
+		Ingester:  "github-issues",
+		Kind:      "fetch",
+		Status:    "succeeded",
+		StartedAt: now,
+		Found:     1,
+	}); err != nil {
+		t.Fatalf("seed legacy run: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen triggers idempotent migration.
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen with migration: %v", err)
+	}
+	defer st.Close()
+
+	list, err := st.ListProblems(ctx, "github")
+	if err != nil {
+		t.Fatalf("ListProblems(github): %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected 2 migrated github problems, got %d: %+v", len(list), list)
+	}
+	var found1, found2 bool
+	for _, p := range list {
+		if p.Ingester != "github" {
+			t.Fatalf("expected ingester=github, got %+v", p)
+		}
+		if p.SourceRef == "owner/repo#1" {
+			found1 = true
+			if p.Grade != "P1" || p.GradeReason != "important" {
+				t.Fatalf("lost grade on migration: %+v", p)
+			}
+		}
+		if p.SourceRef == "owner/repo#2" {
+			found2 = true
+			if p.Revision != "new" {
+				t.Fatalf("expected canonical row kept on collision, got %+v", p)
+			}
+		}
+	}
+	if !found1 || !found2 {
+		t.Fatalf("missing expected problems after migration: %+v", list)
+	}
+
+	// Upserting owner/repo#1 under "github" must NOT duplicate it.
+	_, outcome, err = st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester:  "github",
+		Source:    "github",
+		SourceRef: "owner/repo#1",
+		Revision:  "r1",
+		Summary:   "Legacy issue",
+	})
+	if err != nil || outcome != "unchanged" {
+		t.Fatalf("upsert migrated problem: outcome=%q err=%v", outcome, err)
+	}
+	all, err := st.ListProblems(ctx, "")
+	if err != nil || len(all) != 2 {
+		t.Fatalf("expected 2 total problems without duplicates, got %d (%v): %+v", len(all), err, all)
+	}
+
+	lastRun, err := st.LastOuterRun(ctx, "github", "fetch")
+	if err != nil || lastRun == nil || lastRun.ID != "run_legacy_1" || lastRun.Ingester != "github" {
+		t.Fatalf("migrated outer run: %+v err=%v", lastRun, err)
+	}
+
+	// Reopening a second time must be idempotent.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("second reopen: %v", err)
+	}
+	defer st.Close()
+}

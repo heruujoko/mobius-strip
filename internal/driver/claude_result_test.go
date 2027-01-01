@@ -3,8 +3,11 @@ package driver_test
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -148,5 +151,243 @@ func TestClaudeOversizedResultIsDiscarded(t *testing.T) {
 	}
 	if _, err := driver.ParseClaudeResult(res.ResultLine); err == nil {
 		t.Fatal("oversized result was retained")
+	}
+}
+
+func TestRestrictedRunSetsMobiusManagedZero(t *testing.T) {
+	var capturedEnv []string
+	d := driver.NewClaudeDriver(driver.DriverOptions{
+		CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+			return exec.CommandContext(ctx, "printf", `{"type":"result","result":"ok"}`+"\n")
+		},
+		OnCmdPrepared: func(cmd *exec.Cmd) {
+			capturedEnv = slices.Clone(cmd.Env)
+		},
+	})
+	h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+		Model:      "sonnet",
+		Stdin:      "hi",
+		Restricted: &driver.RestrictedRun{SystemPrompt: "sys"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Wait(context.Background())
+	env := envMap(capturedEnv)
+	if env["MOBIUS_MANAGED"] != "0" {
+		t.Fatalf("restricted run MOBIUS_MANAGED = %q, want 0", env["MOBIUS_MANAGED"])
+	}
+}
+
+func TestCodexDriver_RestrictedFetchAndGrade(t *testing.T) {
+	var (
+		capturedName string
+		capturedArgs []string
+		capturedEnv  []string
+		schemaBody   string
+	)
+	workDir := t.TempDir()
+	d := driver.NewCodexDriver(driver.DriverOptions{
+		CmdFactory: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			capturedName = name
+			capturedArgs = slices.Clone(args)
+			var outFile string
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "-o" {
+					outFile = args[i+1]
+				}
+				if args[i] == "--output-schema" {
+					if b, err := os.ReadFile(args[i+1]); err == nil {
+						schemaBody = string(b)
+					}
+				}
+			}
+			script := `cat >/dev/null; printf '{"grades":[{"id":"p1","grade":"P1","reason":"ok"}]}' > "$1"; printf '{"type":"turn.completed"}\n'`
+			return exec.CommandContext(ctx, "sh", "-c", script, "sh", outFile)
+		},
+		OnCmdPrepared: func(cmd *exec.Cmd) {
+			capturedEnv = slices.Clone(cmd.Env)
+		},
+	})
+	if d.Name() != "codex" {
+		t.Fatalf("Name() = %q, want codex", d.Name())
+	}
+
+	h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+		SessionID: "outer_codex_1",
+		Model:     "gpt-5.4",
+		WorkDir:   workDir,
+		Stdin:     "grade these",
+		Restricted: &driver.RestrictedRun{
+			SystemPrompt: "Grade strictly.",
+			JSONSchema:   `{"type":"object"}`,
+			CodexConfig:  []string{`mcp_servers.mobius.command="/usr/bin/mobius"`, `mcp_servers.clickup.url="https://mcp.clickup.com/mcp"`},
+		},
+	})
+	if err != nil {
+		t.Fatalf("codex spawn: %v", err)
+	}
+	res := h.Wait(context.Background())
+	if res.Err != nil || res.ExitCode != 0 {
+		t.Fatalf("codex wait: code=%d err=%v", res.ExitCode, res.Err)
+	}
+	if capturedName != "codex" {
+		t.Fatalf("binary = %q, want codex", capturedName)
+	}
+	for _, wantFlag := range []string{
+		"exec",
+		"--dangerously-bypass-approvals-and-sandbox",
+		"--skip-git-repo-check",
+		"--ephemeral",
+		"--ignore-user-config",
+		"--no-subagents",
+		"--web-search", "disabled",
+		"--json",
+		"-m", "gpt-5.4",
+		"-o",
+		"--output-schema",
+		"-c", `mcp_servers.mobius.command="/usr/bin/mobius"`,
+		"-c", `mcp_servers.clickup.url="https://mcp.clickup.com/mcp"`,
+	} {
+		if !slices.Contains(capturedArgs, wantFlag) {
+			t.Fatalf("codex args missing %q: %v", wantFlag, capturedArgs)
+		}
+	}
+	if schemaBody != `{"type":"object"}` {
+		t.Fatalf("schema file content = %q", schemaBody)
+	}
+	if envMap(capturedEnv)["MOBIUS_MANAGED"] != "0" {
+		t.Fatalf("codex MOBIUS_MANAGED = %q, want 0", envMap(capturedEnv)["MOBIUS_MANAGED"])
+	}
+	parsed, err := driver.ParseCodexResult(res.ResultLine, res.Output)
+	if err != nil {
+		t.Fatalf("ParseCodexResult: %v", err)
+	}
+	if parsed.IsError || string(parsed.StructuredOutput) != `{"grades":[{"id":"p1","grade":"P1","reason":"ok"}]}` {
+		t.Fatalf("unexpected parsed codex result: %+v", parsed)
+	}
+
+	// Rate limit detection on Codex stderr.
+	rlDriver := driver.NewCodexDriver(driver.DriverOptions{
+		CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+			return exec.CommandContext(ctx, "sh", "-c", "echo '429 usage limit exceeded' >&2; exit 1")
+		},
+	})
+	rh, err := rlDriver.Spawn(context.Background(), driver.SpawnSpec{
+		WorkDir:    t.TempDir(),
+		Stdin:      "hi",
+		Restricted: &driver.RestrictedRun{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rlRes := rh.Wait(context.Background())
+	if !rlRes.RateLimited {
+		t.Fatalf("expected Codex RateLimited=true, got %+v", rlRes)
+	}
+}
+
+func TestAgyDriver_RestrictedStagingAndParsing(t *testing.T) {
+	workDir := t.TempDir()
+	var (
+		capturedArgs []string
+		capturedEnv  []string
+	)
+	d := driver.NewAgyDriver(driver.DriverOptions{
+		CmdFactory: func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+			capturedArgs = slices.Clone(args)
+			return exec.CommandContext(ctx, "sh", "-c", `cat >/dev/null; printf '{"status":"SUCCESS","response":"ok","structured_output":{"grades":[]}}\n'`)
+		},
+		OnCmdPrepared: func(cmd *exec.Cmd) {
+			capturedEnv = slices.Clone(cmd.Env)
+		},
+	})
+
+	h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+		SessionID: "outer_agy_1",
+		Model:     "gemini-2.5-pro",
+		WorkDir:   workDir,
+		Stdin:     "fetch tasks",
+		Restricted: &driver.RestrictedRun{
+			SystemPrompt:    "Fetch carefully.",
+			MobiusBinary:    "/opt/mobius",
+			AgyMCPConfig:    `{"mcpServers":{"mobius":{"command":"/opt/mobius","args":["mcp"]}}}`,
+			MCPServers:      []string{"clickup"},
+			AllowRunCommand: true,
+			AllowedTools:    []string{"clickup:get_tasks"},
+			JSONSchema:      `{"type":"object"}`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("agy restricted spawn: %v", err)
+	}
+	res := h.Wait(context.Background())
+	if res.Err != nil || res.ExitCode != 0 {
+		t.Fatalf("agy restricted wait: code=%d err=%v", res.ExitCode, res.Err)
+	}
+
+	pluginDir := filepath.Join(workDir, ".agents", "plugins", "mobius-outer")
+	for _, fn := range []string{"plugin.json", "hooks.json", "mcp_config.json"} {
+		data, err := os.ReadFile(filepath.Join(pluginDir, fn))
+		if err != nil || len(data) == 0 {
+			t.Fatalf("missing staged %s: err=%v", fn, err)
+		}
+		if fn == "hooks.json" && !strings.Contains(string(data), "--outer-guard") {
+			t.Fatalf("hooks.json missing --outer-guard: %s", data)
+		}
+	}
+
+	for _, wantFlag := range []string{
+		"--model", "gemini-2.5-pro",
+		"--dangerously-skip-permissions",
+		"--disable-slash-commands",
+		"--output-format", "json",
+		"--json-schema", `{"type":"object"}`,
+		"-p",
+	} {
+		if !slices.Contains(capturedArgs, wantFlag) {
+			t.Fatalf("agy restricted args missing %q: %v", wantFlag, capturedArgs)
+		}
+	}
+
+	env := envMap(capturedEnv)
+	if env["MOBIUS_MANAGED"] != "0" {
+		t.Fatalf("agy restricted MOBIUS_MANAGED = %q, want 0", env["MOBIUS_MANAGED"])
+	}
+	allow := env["MOBIUS_OUTER_ALLOW"]
+	for _, wantToken := range []string{"mobius_submit", "mobius_run_command", "server:clickup", "tool:clickup:get_tasks"} {
+		if !strings.Contains(allow, wantToken) {
+			t.Fatalf("MOBIUS_OUTER_ALLOW = %q missing %q", allow, wantToken)
+		}
+	}
+
+	parsed, err := driver.ParseAgyResult(res.Output)
+	if err != nil || parsed.IsError || parsed.Text != "ok" || string(parsed.StructuredOutput) != `{"grades":[]}` {
+		t.Fatalf("ParseAgyResult: %+v err=%v", parsed, err)
+	}
+
+	// Grade run (no AgyMCPConfig) must set MOBIUS_OUTER_ALLOW=none and skip mcp_config.json.
+	gradeDir := t.TempDir()
+	gh, err := d.Spawn(context.Background(), driver.SpawnSpec{
+		Model:      "gemini-2.5-pro",
+		WorkDir:    gradeDir,
+		Stdin:      "grade",
+		Restricted: &driver.RestrictedRun{MobiusBinary: "/opt/mobius", JSONSchema: `{"type":"object"}`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gh.Wait(context.Background())
+	if envMap(capturedEnv)["MOBIUS_OUTER_ALLOW"] != "none" {
+		t.Fatalf("grade run MOBIUS_OUTER_ALLOW = %q, want none", envMap(capturedEnv)["MOBIUS_OUTER_ALLOW"])
+	}
+	if _, err := os.Stat(filepath.Join(gradeDir, ".agents", "plugins", "mobius-outer", "mcp_config.json")); !os.IsNotExist(err) {
+		t.Fatalf("grade run must not stage mcp_config.json (stat err=%v)", err)
+	}
+
+	// Denied actions with empty response must be flagged as an error.
+	denied, err := driver.ParseAgyResult(`{"status":"SUCCESS","response":"","denied_actions":[{"tool":"run_command"}]}`)
+	if err != nil || !denied.IsError {
+		t.Fatalf("expected denied_actions with empty response to set IsError=true, got %+v err=%v", denied, err)
 	}
 }

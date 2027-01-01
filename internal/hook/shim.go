@@ -349,3 +349,143 @@ func normalizeEvent(ev string) string {
 		return "pre"
 	}
 }
+
+var agyBuiltinTools = map[string]bool{
+	"run_command":                true,
+	"read_file":                  true,
+	"view_file":                  true,
+	"write_file":                 true,
+	"edit_file":                  true,
+	"search_web":                 true,
+	"list_dir":                   true,
+	"find_by_name":               true,
+	"grep_search":                true,
+	"invoke_subagent":            true,
+	"define_subagent":            true,
+	"run_workflow":               true,
+	"swarm":                      true,
+	"schedule":                   true,
+	"manage_task":                true,
+	"write_to_file":              true,
+	"replace_file_content":       true,
+	"multi_replace_file_content": true,
+	"multi_edit":                 true,
+	"ask_question":               true,
+	"update_steps":               true,
+	"send_message":               true,
+	"manage_subagents":           true,
+	"command_status":             true,
+	"send_command_input":         true,
+	"read_terminal":              true,
+}
+
+func isDeniedAgyBuiltin(toolName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(toolName))
+	if agyBuiltinTools[lower] {
+		return true
+	}
+	return strings.HasPrefix(lower, "browser_")
+}
+
+// RunOuterGuard enforces the outer-loop tool allowlist for Agy PreToolUse hooks.
+// Built-in Agy tools are always denied first, and empty/"none" allowEnv denies
+// every tool.
+func RunOuterGuard(stdin io.Reader, stdout io.Writer, allowEnv string) int {
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes))
+	if err != nil {
+		writeDeny(stdout, "agy", "pre", "[MOBIUS OUTER GUARD] failed to read hook stdin")
+		return 0
+	}
+	var payload struct {
+		ToolCall struct {
+			Name string `json:"name"`
+		} `json:"toolCall"`
+		ToolName string `json:"tool_name"`
+	}
+	_ = json.Unmarshal(bytes.TrimSpace(raw), &payload)
+	toolName := strings.TrimSpace(payload.ToolCall.Name)
+	if toolName == "" {
+		toolName = strings.TrimSpace(payload.ToolName)
+	}
+	if toolName == "" {
+		writeDeny(stdout, "agy", "pre", "[MOBIUS OUTER GUARD] missing tool name")
+		return 0
+	}
+
+	if isDeniedAgyBuiltin(toolName) {
+		writeDeny(stdout, "agy", "pre", fmt.Sprintf("[MOBIUS OUTER GUARD] built-in tool %q is denied in outer runs", toolName))
+		return 0
+	}
+
+	allowTrim := strings.TrimSpace(allowEnv)
+	if allowTrim == "" || strings.EqualFold(allowTrim, "none") {
+		writeDeny(stdout, "agy", "pre", fmt.Sprintf("[MOBIUS OUTER GUARD] tool %q is not allowed in this outer run", toolName))
+		return 0
+	}
+
+	for _, rawTok := range strings.Split(allowTrim, ",") {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" {
+			continue
+		}
+		if matchOuterAllowToken(tok, toolName) {
+			writeAllow(stdout, "agy", "pre")
+			return 0
+		}
+	}
+
+	writeDeny(stdout, "agy", "pre", fmt.Sprintf("[MOBIUS OUTER GUARD] tool %q is not allowed in this outer run", toolName))
+	return 0
+}
+
+func matchOuterAllowToken(tok, toolName string) bool {
+	switch tok {
+	case "mobius_submit":
+		return matchMobiusTool("mobius_submit", toolName)
+	case "mobius_run_command":
+		return matchMobiusTool("mobius_run_command", toolName)
+	}
+	if srv, ok := strings.CutPrefix(tok, "server:"); ok {
+		srv = strings.TrimSpace(srv)
+		if srv == "" {
+			return false
+		}
+		return strings.HasPrefix(toolName, "mcp_"+srv+"_") ||
+			strings.HasPrefix(toolName, "mcp__"+srv+"__") ||
+			strings.HasPrefix(toolName, srv+":") ||
+			strings.Contains(toolName, ":"+srv+":")
+	}
+	pat := strings.TrimPrefix(tok, "tool:")
+	pat = strings.TrimSpace(pat)
+	if pat == "" {
+		return false
+	}
+	return globMatch(pat, toolName)
+}
+
+func matchMobiusTool(want, toolName string) bool {
+	return toolName == want ||
+		toolName == "mcp_mobius_"+want ||
+		toolName == "mcp__mobius__"+want ||
+		toolName == "mobius:"+want ||
+		strings.HasSuffix(toolName, ":mobius:"+want)
+}
+
+func globMatch(pattern, s string) bool {
+	if !strings.Contains(pattern, "*") {
+		return pattern == s
+	}
+	parts := strings.Split(pattern, "*")
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	rest := s[len(parts[0]):]
+	for i := 1; i < len(parts)-1; i++ {
+		idx := strings.Index(rest, parts[i])
+		if idx < 0 {
+			return false
+		}
+		rest = rest[idx+len(parts[i]):]
+	}
+	return strings.HasSuffix(rest, parts[len(parts)-1])
+}

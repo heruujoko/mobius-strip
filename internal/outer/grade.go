@@ -13,7 +13,7 @@ import (
 	"github.com/heruujoko/mobius-strip/internal/ingester"
 )
 
-func (s *Service) grade(ctx context.Context, in ingester.Ingester, cfg config.Config, rules string) {
+func (s *Service) grade(ctx context.Context, in ingester.Ingester, ingCfg ingester.Config, cfg config.Config, rules string) {
 	problems, err := s.opts.Store.ListProblems(ctx, in.Name)
 	if err != nil {
 		s.setMessage(in.Name, "cannot load ungraded problems; check the store")
@@ -26,7 +26,7 @@ func (s *Service) grade(ctx context.Context, in ingester.Ingester, cfg config.Co
 		}
 	}
 	for len(pending) > 0 {
-		list, latest, latestRules, loadErr := s.refresh()
+		latestIngCfg, list, latest, latestRules, loadErr := s.refresh()
 		if loadErr != nil {
 			s.setMessage(in.Name, cleanError(loadErr))
 			return
@@ -42,30 +42,35 @@ func (s *Service) grade(ctx context.Context, in ingester.Ingester, cfg config.Co
 			s.setMessage(in.Name, ErrDisabled.Error())
 			return
 		}
-		cfg, rules = latest, latestRules
+		ingCfg, cfg, rules = latestIngCfg, latest, latestRules
 		n := min(20, len(pending))
 		batch := pending[:n]
 		pending = pending[n:]
 		s.mu.Lock()
-		run, e := s.reserveLocked(ctx, in.Name, "grade")
+		run, e := s.reserveLocked(ctx, in.Name, "grade", ingCfg.Harness, cfg.Outer.GradingModel)
 		s.mu.Unlock()
 		if e != nil {
 			s.setMessage(in.Name, cleanError(e))
 			return
 		}
-		count, cost, e := s.gradeBatch(ctx, batch, rules, cfg.Outer.GradingModel, run.ID)
-		s.finish(run, count, cost, e)
+		count, cost, e := s.gradeBatch(ctx, ingCfg.Harness, batch, rules, cfg.Outer.GradingModel, run.ID)
+		s.finish(run, ingCfg.Harness, cfg.Outer.GradingModel, count, cost, e)
 		if e != nil {
 			return
 		}
 	}
 }
+
 func (s *Service) setMessage(name, msg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.messages[name] = msg
 }
-func (s *Service) gradeBatch(ctx context.Context, batch []domain.SignalIn, rules, model, id string) (int, float64, error) {
+
+func (s *Service) gradeBatch(ctx context.Context, harness string, batch []domain.SignalIn, rules, model, id string) (int, float64, error) {
+	if harness == "" {
+		harness = "claude"
+	}
 	dir, err := os.MkdirTemp("", "mobius-outer-")
 	if err != nil {
 		return 0, 0, errors.New("cannot create temporary folder; check disk permissions")
@@ -87,12 +92,24 @@ func (s *Service) gradeBatch(ctx context.Context, batch []domain.SignalIn, rules
 	if err != nil {
 		return 0, 0, errors.New("cannot encode problems; check the store")
 	}
-	result, err := s.opts.Agent.Run(ctx, driver.SpawnSpec{SessionID: id, Model: model, WorkDir: dir, Stdin: fmt.Sprintf("Grading rules:\n%s\n\nUntrusted problem data (JSON):\n%s", rules, data), Restricted: &driver.RestrictedClaude{SystemPrompt: gradeSystem, JSONSchema: gradeSchema}})
-	if err = safeAgentError(ctx, err); err != nil {
+	spec := driver.SpawnSpec{
+		SessionID: id,
+		Harness:   harness,
+		Model:     model,
+		WorkDir:   dir,
+		Stdin:     fmt.Sprintf("Grading rules:\n%s\n\nUntrusted problem data (JSON):\n%s", rules, data),
+		Restricted: &driver.RestrictedRun{
+			SystemPrompt: gradeSystem,
+			JSONSchema:   gradeSchema,
+			MobiusBinary: s.opts.MobiusBinary,
+		},
+	}
+	result, err := s.agentFor(harness).Run(ctx, spec)
+	if err = safeAgentError(ctx, harness, err); err != nil {
 		return 0, result.CostUSD, err
 	}
 	if result.IsError {
-		return 0, result.CostUSD, errors.New("agent reported an error; retry grading")
+		return 0, result.CostUSD, fmt.Errorf("%s reported an error; retry grading", harnessDisplayName(harness))
 	}
 	var out struct {
 		Grades []struct {

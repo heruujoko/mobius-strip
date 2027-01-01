@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHTTPRoutesAndProtection(t *testing.T) {
@@ -93,7 +94,9 @@ func TestHTTPRunStatuses(t *testing.T) {
 	}
 	s.Stop()
 	s2, _, _ := fixture(t)
-	s2.opts.LoadIngesters = func(string) ([]ingester.Ingester, error) { return []ingester.Ingester{{Name: "disabled"}}, nil }
+	s2.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{Harness: "claude", Model: "sonnet", Schedule: time.Hour}, []ingester.Ingester{{Name: "disabled", File: "disabled.md"}}, nil
+	}
 	h = NewHTTPHandler(s2, "127.0.0.1:7745", "")
 	if code := post("disabled"); code != 422 {
 		t.Fatalf("disabled: %d", code)
@@ -131,5 +134,58 @@ func TestLoopbackHostAddresses(t *testing.T) {
 				t.Fatalf("got %d want %d", w.Code, tc.status)
 			}
 		})
+	}
+}
+
+func TestHTTPSettingsViewShape(t *testing.T) {
+	s, _, _ := fixture(t)
+	s.opts.LoadIngesters = func(string) (ingester.Config, []ingester.Ingester, error) {
+		return ingester.Config{
+			Dir:                "/tmp/.mobius/ingester",
+			Harness:            "codex",
+			Model:              "gpt-5.4",
+			Schedule:           15 * 60 * 1e9,
+			SettingsOverridden: true,
+			AgentsOverridden:   true,
+		}, []ingester.Ingester{
+			{
+				Name:            "clickup",
+				File:            "clickup.md",
+				Enabled:         true,
+				MCPServers:      []string{"clickup"},
+				AllowedTools:    []string{"clickup:get_tasks"},
+				Skill:           "Read ClickUp tasks",
+				SkillOverridden: true,
+			},
+		}, nil
+	}
+	h := NewHTTPHandler(s, "127.0.0.1:7745", "")
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "http://localhost:7745/v1/outer/settings", nil)
+	h.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	shared, ok := payload["ingester"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing top-level ingester block: %s", w.Body.String())
+	}
+	if shared["harness"] != "codex" || shared["model"] != "gpt-5.4" || shared["schedule"] != "15m0s" || shared["dir"] != "/tmp/.mobius/ingester" || shared["settings_source"] != "override" || shared["agents_source"] != "override" {
+		t.Fatalf("unexpected shared ingester settings: %+v", shared)
+	}
+	list, ok := payload["ingesters"].([]any)
+	if !ok || len(list) != 1 {
+		t.Fatalf("unexpected ingesters list: %s", w.Body.String())
+	}
+	item := list[0].(map[string]any)
+	if item["name"] != "clickup" || item["file"] != "clickup.md" || item["enabled"] != true || item["skill_source"] != "override" {
+		t.Fatalf("unexpected ingester item: %+v", item)
+	}
+	if _, hasOldSettings := item["settings"]; hasOldSettings {
+		t.Fatalf("legacy per-source settings map must not appear: %+v", item)
 	}
 }

@@ -8,8 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-
-	"github.com/pelletier/go-toml/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 	"github.com/heruujoko/mobius-strip/internal/driver"
 	"github.com/heruujoko/mobius-strip/internal/ingester"
 	"github.com/heruujoko/mobius-strip/internal/store"
+	"github.com/pelletier/go-toml/v2"
 )
 
 var (
@@ -32,23 +32,38 @@ type Agent interface {
 	Run(context.Context, driver.SpawnSpec) (driver.ClaudeResult, error)
 }
 
-// DriverAgent wraps a Claude harness driver and hides its potentially sensitive output.
+// DriverAgent wraps a harness driver (claude, codex, or agy) and hides its
+// potentially sensitive output behind safe errors.
 type DriverAgent struct{ Driver driver.HarnessDriver }
-type rateLimitError struct{ reset time.Time }
+
+type rateLimitError struct {
+	reset   time.Time
+	harness string
+}
+
 type safeError struct{ message string }
 
 func (e safeError) Error() string { return e.message }
 
 func (e rateLimitError) Error() string {
-	return "Claude rate limit reached; retry after " + e.reset.UTC().Format(time.RFC3339)
+	return harnessDisplayName(e.harness) + " rate limit reached; retry after " + e.reset.UTC().Format(time.RFC3339)
 }
+
 func (a DriverAgent) Run(ctx context.Context, spec driver.SpawnSpec) (driver.ClaudeResult, error) {
+	harness := strings.TrimSpace(spec.Harness)
+	if a.Driver != nil && harness == "" {
+		harness = a.Driver.Name()
+	}
+	if harness == "" {
+		harness = "claude"
+	}
+	display := harnessDisplayName(harness)
 	if a.Driver == nil {
-		return driver.ClaudeResult{}, safeError{"Claude driver unavailable; check the installation"}
+		return driver.ClaudeResult{}, safeError{display + " driver unavailable; check the installation"}
 	}
 	h, err := a.Driver.Spawn(ctx, spec)
 	if err != nil {
-		return driver.ClaudeResult{}, safeError{"could not start Claude; check the installation"}
+		return driver.ClaudeResult{}, safeError{"could not start " + display + "; check the installation"}
 	}
 	r := h.Wait(ctx)
 	if r.RateLimited {
@@ -56,24 +71,37 @@ func (a DriverAgent) Run(ctx context.Context, spec driver.SpawnSpec) (driver.Cla
 		if r.ResetAt != nil {
 			reset = *r.ResetAt
 		}
-		return driver.ClaudeResult{}, rateLimitError{reset}
+		return driver.ClaudeResult{}, rateLimitError{reset: reset, harness: harness}
 	}
 	if ctx.Err() != nil {
 		return driver.ClaudeResult{}, ctx.Err()
 	}
-	result, parseErr := driver.ParseClaudeResult(r.ResultLine)
+
+	var (
+		result   driver.ClaudeResult
+		parseErr error
+	)
+	switch strings.ToLower(harness) {
+	case "codex":
+		result, parseErr = driver.ParseCodexResult(r.ResultLine, r.Output)
+	case "agy":
+		result, parseErr = driver.ParseAgyResult(r.Output)
+	default:
+		result, parseErr = driver.ParseClaudeResult(r.ResultLine)
+	}
+
 	if parseErr == nil && result.IsError {
 		text := strings.ToLower(result.Text)
-		if strings.Contains(text, "login") || strings.Contains(text, "log in") || strings.Contains(text, "authentication") || strings.Contains(text, "api key") || strings.Contains(text, "api_key") {
-			return driver.ClaudeResult{}, safeError{"Claude is not logged in; run claude and sign in"}
+		if strings.Contains(text, "login") || strings.Contains(text, "log in") || strings.Contains(text, "authentication") || strings.Contains(text, "api key") || strings.Contains(text, "api_key") || strings.Contains(text, "unauthorized") {
+			return driver.ClaudeResult{}, safeError{fmt.Sprintf("%s is not logged in; run %s and sign in", display, strings.ToLower(harness))}
 		}
-		return driver.ClaudeResult{}, safeError{"Claude reported an error; retry the run"}
+		return driver.ClaudeResult{}, safeError{display + " reported an error; retry the run"}
 	}
 	if r.Err != nil || r.ExitCode != 0 {
-		return driver.ClaudeResult{}, safeError{"Claude run failed; check the installation and retry"}
+		return driver.ClaudeResult{}, safeError{display + " run failed; check the installation and retry"}
 	}
 	if parseErr != nil {
-		return driver.ClaudeResult{}, safeError{"Claude result missing; retry the run"}
+		return driver.ClaudeResult{}, safeError{display + " result missing; retry the run"}
 	}
 
 	return result, nil
@@ -82,6 +110,7 @@ func (a DriverAgent) Run(ctx context.Context, spec driver.SpawnSpec) (driver.Cla
 type Options struct {
 	Store         *store.Store
 	Agent         Agent
+	Agents        map[string]Agent
 	Home          string
 	MobiusBinary  string
 	SocketPath    string
@@ -90,33 +119,39 @@ type Options struct {
 	APITokenSet   bool
 	Logger        *slog.Logger
 	LoadConfig    func() (config.Config, error)
-	LoadIngesters func(string) ([]ingester.Ingester, error)
+	LoadIngesters func(string) (ingester.Config, []ingester.Ingester, error)
 	LoadGrading   func(string) (string, bool, error)
 	Now           func() time.Time
 	Tick          <-chan time.Time
 }
+
 type Service struct {
-	opts      Options
-	runs      *RunTable
+	opts          Options
+	defaultAgents map[string]Agent
+	runs          *RunTable
+
 	mu        sync.Mutex
 	ctx       context.Context
 	cancel    context.CancelFunc
 	started   bool
-	busy      map[string]bool
+	active    string
+	queue     []string
+	queued    map[string]bool
 	states    map[string]string
 	messages  map[string]string
+	ingCfg    ingester.Config
 	ingesters []ingester.Ingester
 	cfg       config.Config
 	loadErr   string
 	reset     time.Time
-	wg        sync.WaitGroup
-	loopDone  chan struct{}
+
+	notify     chan struct{}
+	wg         sync.WaitGroup
+	loopDone   chan struct{}
+	workerDone chan struct{}
 }
 
 func New(o Options) *Service {
-	if o.Agent == nil {
-		o.Agent = DriverAgent{Driver: driver.NewClaudeDriver(driver.DriverOptions{})}
-	}
 	if o.LoadConfig == nil {
 		o.LoadConfig = func() (config.Config, error) { return config.Default(), nil }
 	}
@@ -132,11 +167,47 @@ func New(o Options) *Service {
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Service{opts: o, runs: NewRunTable(), busy: map[string]bool{}, states: map[string]string{}, messages: map[string]string{}, loopDone: make(chan struct{})}
+	defaults := map[string]Agent{
+		"claude": DriverAgent{Driver: driver.NewClaudeDriver(driver.DriverOptions{})},
+		"codex":  DriverAgent{Driver: driver.NewCodexDriver(driver.DriverOptions{})},
+		"agy":    DriverAgent{Driver: driver.NewAgyDriver(driver.DriverOptions{})},
+	}
+	return &Service{
+		opts:          o,
+		defaultAgents: defaults,
+		runs:          NewRunTable(),
+		queued:        map[string]bool{},
+		states:        map[string]string{},
+		messages:      map[string]string{},
+		notify:        make(chan struct{}, 1),
+		loopDone:      make(chan struct{}),
+		workerDone:    make(chan struct{}),
+	}
 }
+
+func (s *Service) agentFor(harness string) Agent {
+	h := strings.ToLower(strings.TrimSpace(harness))
+	if h == "" {
+		h = "claude"
+	}
+	if s.opts.Agents != nil {
+		if a, ok := s.opts.Agents[h]; ok && a != nil {
+			return a
+		}
+	}
+	if s.opts.Agent != nil {
+		return s.opts.Agent
+	}
+	if a, ok := s.defaultAgents[h]; ok {
+		return a
+	}
+	return s.defaultAgents["claude"]
+}
+
 func (s *Service) ToolHandler() http.Handler {
 	return NewToolHandler(s.runs, s.opts.Store, s.opts.Logger)
 }
+
 func (s *Service) Start(ctx context.Context) error {
 	if s.opts.Store == nil {
 		return errors.New("outer store missing; configure the store")
@@ -154,9 +225,11 @@ func (s *Service) Start(ctx context.Context) error {
 	}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	s.started = true
+	go s.worker()
 	go s.loop()
 	return nil
 }
+
 func (s *Service) loop() {
 	defer close(s.loopDone)
 	ch := s.opts.Tick
@@ -169,8 +242,7 @@ func (s *Service) loop() {
 	for {
 		select {
 		case <-s.ctx.Done():
-			s.mu.Lock()
-			s.mu.Unlock()
+			<-s.workerDone
 			s.wg.Wait()
 			return
 		case _, ok := <-ch:
@@ -178,6 +250,7 @@ func (s *Service) loop() {
 				s.mu.Lock()
 				s.cancel()
 				s.mu.Unlock()
+				<-s.workerDone
 				s.wg.Wait()
 				return
 			}
@@ -185,6 +258,60 @@ func (s *Service) loop() {
 		}
 	}
 }
+
+func (s *Service) worker() {
+	defer close(s.workerDone)
+	for {
+		s.mu.Lock()
+		if s.ctx.Err() != nil {
+			s.drainQueueLocked()
+			s.mu.Unlock()
+			return
+		}
+		if len(s.queue) == 0 {
+			s.mu.Unlock()
+			select {
+			case <-s.ctx.Done():
+				s.mu.Lock()
+				s.drainQueueLocked()
+				s.mu.Unlock()
+				return
+			case <-s.notify:
+				continue
+			}
+		}
+		name := s.queue[0]
+		s.queue = s.queue[1:]
+		delete(s.queued, name)
+		s.active = name
+		s.mu.Unlock()
+
+		s.runQueuedItem(name)
+
+		s.mu.Lock()
+		s.active = ""
+		delete(s.states, name)
+		s.mu.Unlock()
+		s.wg.Done()
+	}
+}
+
+func (s *Service) drainQueueLocked() {
+	for _, name := range s.queue {
+		delete(s.queued, name)
+		delete(s.states, name)
+		s.wg.Done()
+	}
+	s.queue = nil
+}
+
+func (s *Service) signalWorker() {
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Service) Stop() {
 	s.mu.Lock()
 	if !s.started {
@@ -194,9 +321,12 @@ func (s *Service) Stop() {
 	s.cancel()
 	done := s.loopDone
 	s.mu.Unlock()
+	s.signalWorker()
 	<-done
 }
+
 func (s *Service) waitIdle() { s.wg.Wait() }
+
 func cleanError(err error) string {
 	if err == nil {
 		return ""
@@ -204,46 +334,51 @@ func cleanError(err error) string {
 	v := strings.Join(strings.Fields(err.Error()), " ")
 	return limitChars(v, 300)
 }
-func (s *Service) loadBasic() ([]ingester.Ingester, config.Config, error) {
+
+func (s *Service) loadBasic() (ingester.Config, []ingester.Ingester, config.Config, error) {
 	cfg, err := s.opts.LoadConfig()
 	if err != nil {
-		return nil, config.Config{}, configError(err)
+		return ingester.Config{}, nil, config.Config{}, configError(err)
 	}
 	if err = cfg.Validate(); err != nil {
-		return nil, config.Config{}, validationError(err)
+		return ingester.Config{}, nil, config.Config{}, validationError(err)
 	}
-	list, err := s.opts.LoadIngesters(s.opts.Home)
+	ingCfg, list, err := s.opts.LoadIngesters(s.opts.Home)
 	if err != nil {
-		return nil, cfg, errors.New("cannot load ingesters; check ingester files")
+		return ingCfg, nil, cfg, fmt.Errorf("cannot load ingesters: %s", cleanError(err))
 	}
-	return list, cfg, nil
+	return ingCfg, list, cfg, nil
 }
-func (s *Service) load() ([]ingester.Ingester, config.Config, string, error) {
-	list, cfg, err := s.loadBasic()
+
+func (s *Service) load() (ingester.Config, []ingester.Ingester, config.Config, string, error) {
+	ingCfg, list, cfg, err := s.loadBasic()
 	if err != nil {
-		return nil, cfg, "", err
+		return ingCfg, nil, cfg, "", err
 	}
 	rules, _, err := s.opts.LoadGrading(s.opts.Home)
 	if err != nil {
-		return list, cfg, "", errors.New("cannot load grading rules; fix grading.md")
+		return ingCfg, list, cfg, "", errors.New("cannot load grading rules; fix grading.md")
 	}
-	return list, cfg, rules, nil
+	return ingCfg, list, cfg, rules, nil
 }
-func (s *Service) refresh() ([]ingester.Ingester, config.Config, string, error) {
-	list, cfg, rules, err := s.load()
+
+func (s *Service) refresh() (ingester.Config, []ingester.Ingester, config.Config, string, error) {
+	ingCfg, list, cfg, rules, err := s.load()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
 		s.loadErr = cleanError(err)
-		return nil, cfg, "", err
+		return ingCfg, nil, cfg, "", err
 	}
+	s.ingCfg = ingCfg
 	s.ingesters = list
 	s.cfg = cfg
 	s.loadErr = ""
-	return list, cfg, rules, nil
+	return ingCfg, list, cfg, rules, nil
 }
+
 func (s *Service) tick(ctx context.Context) {
-	list, _, _, err := s.refresh()
+	ingCfg, list, _, _, err := s.refresh()
 	if err != nil {
 		return
 	}
@@ -260,7 +395,7 @@ func (s *Service) tick(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		if last == nil || !s.opts.Now().Before(last.StartedAt.Add(in.Schedule)) {
+		if last == nil || !s.opts.Now().Before(last.StartedAt.Add(ingCfg.Schedule)) {
 			lastRun, err := s.opts.Store.LastIngesterRun(ctx, in.Name)
 			if err != nil {
 				continue
@@ -278,12 +413,14 @@ func (s *Service) tick(ctx context.Context) {
 		return due[i].last.StartedAt.Before(due[j].last.StartedAt)
 	})
 	for _, item := range due {
-		_ = s.runNow(item.ingester.Name)
+		_ = s.enqueue(item.ingester.Name)
 	}
 }
+
 func (s *Service) RunNow(name string) error { return s.runNow(name) }
+
 func (s *Service) runNow(name string) error {
-	list, cfg, rules, err := s.refresh()
+	_, list, _, _, err := s.refresh()
 	if err != nil {
 		return fmt.Errorf("%w: %s", ErrDisabled, cleanError(err))
 	}
@@ -300,28 +437,64 @@ func (s *Service) runNow(name string) error {
 	if found.Err != nil || !found.Enabled {
 		return ErrDisabled
 	}
+	return s.enqueue(name)
+}
+
+func (s *Service) enqueue(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.started || s.ctx.Err() != nil {
 		return errors.New("outer service is stopped; start it first")
 	}
-	if s.busy[name] {
+	if s.active == name || s.queued[name] {
 		return ErrBusy
 	}
 	if s.opts.Now().Before(s.reset) {
-		s.messages[name] = rateLimitError{s.reset}.Error()
-		return errors.New(s.messages[name])
+		msg := rateLimitError{reset: s.reset, harness: s.ingCfg.Harness}.Error()
+		s.messages[name] = msg
+		return errors.New(msg)
 	}
+	s.queue = append(s.queue, name)
+	s.queued[name] = true
+	s.states[name] = "queued"
+	s.messages[name] = ""
+	s.wg.Add(1)
+	s.signalWorker()
+	return nil
+}
+
+func (s *Service) runQueuedItem(name string) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	ingCfg, list, cfg, rules, err := s.refresh()
+	if err != nil {
+		s.setMessage(name, cleanError(err))
+		return
+	}
+	var found *ingester.Ingester
+	for i := range list {
+		if list[i].Name == name {
+			found = &list[i]
+			break
+		}
+	}
+	if found == nil || !found.Enabled || found.Err != nil {
+		return
+	}
+
 	kind := "fetch"
 	var pending []domain.SignalIn
 	last, e := s.opts.Store.LastIngesterRun(s.ctx, name)
 	if e != nil {
-		return errors.New("cannot check last run; check the store")
+		s.setMessage(name, "cannot check last run; check the store")
+		return
 	}
 	if last != nil && last.Kind == "fetch" {
 		problems, e := s.opts.Store.ListProblems(s.ctx, name)
 		if e != nil {
-			return errors.New("cannot load ungraded problems; check the store")
+			s.setMessage(name, "cannot load ungraded problems; check the store")
+			return
 		}
 		for _, p := range problems {
 			if !p.Grade.Valid() {
@@ -332,23 +505,65 @@ func (s *Service) runNow(name string) error {
 			kind = "grade"
 		}
 	}
-	run, err := s.reserveLocked(s.ctx, name, kind)
-	if err != nil {
-		return err
-	}
-	s.busy[name] = true
-	s.states[name] = "fetching"
+
+	model := ingCfg.Model
 	if kind == "grade" {
-		s.states[name] = "grading"
+		model = cfg.Outer.GradingModel
 	}
-	s.messages[name] = ""
-	s.wg.Add(1)
-	go s.execute(*found, cfg, rules, run, pending)
-	return nil
+
+	s.mu.Lock()
+	run, err := s.reserveLocked(s.ctx, name, kind, ingCfg.Harness, model)
+	if err == nil {
+		if kind == "grade" {
+			s.states[name] = "grading"
+		} else {
+			s.states[name] = "fetching"
+		}
+		s.messages[name] = ""
+	}
+	s.mu.Unlock()
+	if err != nil {
+		s.setMessage(name, cleanError(err))
+		return
+	}
+
+	if run.Kind == "grade" {
+		foundCount, cost, gradeErr := s.gradeBatch(s.ctx, ingCfg.Harness, pending[:min(20, len(pending))], rules, cfg.Outer.GradingModel, run.ID)
+		if s.ctx.Err() != nil {
+			gradeErr = safeAgentError(s.ctx, ingCfg.Harness, gradeErr)
+		}
+		s.finish(run, ingCfg.Harness, cfg.Outer.GradingModel, foundCount, cost, gradeErr)
+		return
+	}
+
+	foundCount, cost, fetchErr := s.fetch(s.ctx, ingCfg, *found, run)
+	if s.ctx.Err() != nil {
+		fetchErr = safeAgentError(s.ctx, ingCfg.Harness, fetchErr)
+	}
+	s.finish(run, ingCfg.Harness, ingCfg.Model, foundCount, cost, fetchErr)
+	if s.ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	s.states[name] = "grading"
+	s.mu.Unlock()
+	s.grade(s.ctx, *found, ingCfg, cfg, rules)
 }
-func (s *Service) reserveLocked(ctx context.Context, name, kind string) (domain.OuterRun, error) {
+
+func (s *Service) reserveLocked(ctx context.Context, name, kind string, harnessAndModel ...string) (domain.OuterRun, error) {
+	harness := s.ingCfg.Harness
+	model := s.ingCfg.Model
+	if len(harnessAndModel) > 0 && harnessAndModel[0] != "" {
+		harness = harnessAndModel[0]
+	}
+	if len(harnessAndModel) > 1 && harnessAndModel[1] != "" {
+		model = harnessAndModel[1]
+	}
+	if harness == "" {
+		harness = "claude"
+	}
 	if s.opts.Now().Before(s.reset) {
-		return domain.OuterRun{}, rateLimitError{s.reset}
+		return domain.OuterRun{}, rateLimitError{reset: s.reset, harness: harness}
 	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
@@ -358,10 +573,14 @@ func (s *Service) reserveLocked(ctx context.Context, name, kind string) (domain.
 	if err := s.opts.Store.SaveOuterRun(ctx, run); err != nil {
 		return domain.OuterRun{}, errors.New("cannot save run; check the store")
 	}
-	s.opts.Logger.Info("outer run started", "ingester", run.Ingester, "kind", run.Kind)
+	s.opts.Logger.Info("outer run started", "ingester", run.Ingester, "harness", harness, "model", model, "kind", run.Kind)
 	return run, nil
 }
-func (s *Service) finish(run domain.OuterRun, found int, cost float64, err error) {
+
+func (s *Service) finish(run domain.OuterRun, harness, model string, found int, cost float64, err error) {
+	if harness == "" {
+		harness = "claude"
+	}
 	now := s.opts.Now().UTC()
 	run.FinishedAt = &now
 	run.Found = found
@@ -374,7 +593,17 @@ func (s *Service) finish(run domain.OuterRun, found int, cost float64, err error
 	if e := s.opts.Store.SaveOuterRun(context.Background(), run); e != nil {
 		s.opts.Logger.Error("cannot save outer run; check the store")
 	}
-	s.opts.Logger.Info("outer run finished", "ingester", run.Ingester, "kind", run.Kind, "status", run.Status, "found", run.Found, "cost_usd", run.CostUSD, "duration", now.Sub(run.StartedAt), "error", run.Error)
+	s.opts.Logger.Info("outer run finished",
+		"ingester", run.Ingester,
+		"harness", harness,
+		"model", model,
+		"kind", run.Kind,
+		"status", run.Status,
+		"found", run.Found,
+		"cost_usd", run.CostUSD,
+		"duration", now.Sub(run.StartedAt),
+		"error", run.Error,
+	)
 	if err != nil {
 		s.mu.Lock()
 		var rate rateLimitError
@@ -384,30 +613,6 @@ func (s *Service) finish(run domain.OuterRun, found int, cost float64, err error
 		s.messages[run.Ingester] = cleanError(err)
 		s.mu.Unlock()
 	}
-}
-func (s *Service) execute(in ingester.Ingester, cfg config.Config, rules string, run domain.OuterRun, pending []domain.SignalIn) {
-	defer s.wg.Done()
-	defer func() { s.mu.Lock(); delete(s.busy, in.Name); delete(s.states, in.Name); s.mu.Unlock() }()
-	if run.Kind == "grade" {
-		found, cost, err := s.gradeBatch(s.ctx, pending[:min(20, len(pending))], rules, cfg.Outer.GradingModel, run.ID)
-		if s.ctx.Err() != nil {
-			err = safeAgentError(s.ctx, err)
-		}
-		s.finish(run, found, cost, err)
-		return
-	}
-	found, cost, err := s.fetch(s.ctx, in, run)
-	if s.ctx.Err() != nil {
-		err = safeAgentError(s.ctx, err)
-	}
-	s.finish(run, found, cost, err)
-	if s.ctx.Err() != nil {
-		return
-	}
-	s.mu.Lock()
-	s.states[in.Name] = "grading"
-	s.mu.Unlock()
-	s.grade(s.ctx, in, cfg, rules)
 }
 
 type Board struct {
@@ -450,9 +655,10 @@ type LastRun struct {
 }
 
 func (s *Service) Snapshot(ctx context.Context) (Board, error) {
-	_, _, _, _ = s.refresh()
+	_, _, _, _, _ = s.refresh()
 	s.mu.Lock()
-	list := append([]ingester.Ingester(nil), s.ingesters...)
+	ingCfg := s.ingCfg
+	list := slices.Clone(s.ingesters)
 	cfg := s.cfg
 	loadErr := s.loadErr
 	states := map[string]string{}
@@ -513,8 +719,10 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error) {
 			return b, e
 		}
 		if last != nil {
-			next := last.StartedAt.Add(in.Schedule)
-			item.NextRun = &next
+			if ingCfg.Schedule > 0 {
+				next := last.StartedAt.Add(ingCfg.Schedule)
+				item.NextRun = &next
+			}
 			cost, costErr := s.opts.Store.OuterGradeCostSince(ctx, in.Name, last.StartedAt)
 			if costErr != nil {
 				return b, costErr
@@ -543,6 +751,7 @@ func validationError(err error) error {
 	}
 	return err
 }
+
 func configError(err error) error {
 	var strict *toml.StrictMissingError
 	if errors.As(err, &strict) && len(strict.Errors) > 0 {
