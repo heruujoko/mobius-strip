@@ -332,8 +332,32 @@ func TestAgyDriver_RestrictedStagingAndParsing(t *testing.T) {
 		if err != nil || len(data) == 0 {
 			t.Fatalf("missing staged %s: err=%v", fn, err)
 		}
-		if fn == "hooks.json" && !strings.Contains(string(data), "--outer-guard") {
-			t.Fatalf("hooks.json missing --outer-guard: %s", data)
+		if fn == "hooks.json" {
+			var doc map[string]struct {
+				PreToolUse []struct {
+					Matcher string `json:"matcher"`
+					Hooks   []struct {
+						Type    string `json:"type"`
+						Command string `json:"command"`
+					} `json:"hooks"`
+				} `json:"PreToolUse"`
+			}
+			if err := json.Unmarshal(data, &doc); err != nil {
+				t.Fatalf("unmarshal hooks.json: %v\n%s", err, data)
+			}
+			if _, wrong := doc["hooks"]; wrong {
+				t.Fatalf("hooks.json must not use top-level \"hooks\" key: %s", data)
+			}
+			guard, ok := doc["mobius-outer-guard"]
+			if !ok || len(guard.PreToolUse) != 1 {
+				t.Fatalf("hooks.json missing mobius-outer-guard.PreToolUse: %s", data)
+			}
+			if guard.PreToolUse[0].Matcher != "*" {
+				t.Fatalf("hooks.json PreToolUse matcher = %q, want \"*\"", guard.PreToolUse[0].Matcher)
+			}
+			if len(guard.PreToolUse[0].Hooks) != 1 || !strings.Contains(guard.PreToolUse[0].Hooks[0].Command, "--outer-guard") {
+				t.Fatalf("hooks.json missing --outer-guard command: %s", data)
+			}
 		}
 	}
 
@@ -354,11 +378,37 @@ func TestAgyDriver_RestrictedStagingAndParsing(t *testing.T) {
 	if env["MOBIUS_MANAGED"] != "0" {
 		t.Fatalf("agy restricted MOBIUS_MANAGED = %q, want 0", env["MOBIUS_MANAGED"])
 	}
-	allow := env["MOBIUS_OUTER_ALLOW"]
-	for _, wantToken := range []string{"mobius_submit", "mobius_run_command", "server:clickup", "tool:clickup:get_tasks"} {
-		if !strings.Contains(allow, wantToken) {
-			t.Fatalf("MOBIUS_OUTER_ALLOW = %q missing %q", allow, wantToken)
+	// When AllowedTools is set, MOBIUS_OUTER_ALLOW must keep mobius tools + tool:<t> and OMIT server:<srv> wildcards.
+	allowTokens := strings.Split(env["MOBIUS_OUTER_ALLOW"], ",")
+	for _, wantToken := range []string{"mobius_submit", "mobius_run_command", "tool:clickup:get_tasks"} {
+		if !slices.Contains(allowTokens, wantToken) {
+			t.Fatalf("MOBIUS_OUTER_ALLOW = %q missing %q", env["MOBIUS_OUTER_ALLOW"], wantToken)
 		}
+	}
+	if slices.Contains(allowTokens, "server:clickup") {
+		t.Fatalf("MOBIUS_OUTER_ALLOW = %q must omit server:clickup when AllowedTools is set", env["MOBIUS_OUTER_ALLOW"])
+	}
+
+	// When AllowedTools has no non-empty entries, MOBIUS_OUTER_ALLOW emits mobius_submit + server:<srv> wildcards.
+	wildcardDir := t.TempDir()
+	wh, err := d.Spawn(context.Background(), driver.SpawnSpec{
+		Model:   "gemini-2.5-pro",
+		WorkDir: wildcardDir,
+		Stdin:   "fetch tasks",
+		Restricted: &driver.RestrictedRun{
+			MobiusBinary:    "/opt/mobius",
+			AgyMCPConfig:    `{"mcpServers":{"mobius":{"command":"/opt/mobius","args":["mcp"]}}}`,
+			MCPServers:      []string{"clickup"},
+			AllowRunCommand: false,
+			AllowedTools:    []string{"", "  "},
+		},
+	})
+	if err != nil {
+		t.Fatalf("agy wildcard spawn: %v", err)
+	}
+	_ = wh.Wait(context.Background())
+	if got := envMap(capturedEnv)["MOBIUS_OUTER_ALLOW"]; got != "mobius_submit,server:clickup" {
+		t.Fatalf("agy wildcard MOBIUS_OUTER_ALLOW = %q, want %q", got, "mobius_submit,server:clickup")
 	}
 
 	parsed, err := driver.ParseAgyResult(res.Output)

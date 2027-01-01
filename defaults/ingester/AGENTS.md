@@ -35,7 +35,7 @@ allowed_tools: []
 
 - `allowed_commands`: exact command prefixes executable through `mobius_run_command` (prefer read-only commands; no shell interpolation).
 - `mcp_servers`: names of MCP servers already configured in your chosen harness (`~/.claude.json`, `~/.codex/config.toml`, or `~/.gemini/config/mcp_config.json`). Never put tokens or secrets in skill files.
-- `allowed_tools`: optional extra tool allowlist entries for the declared MCP servers.
+- `allowed_tools`: optional tool allowlist that narrows the declared MCP servers to specific tools (replaces server-wide MCP wildcards when set).
 
 ### Submitting Problems (`mobius_submit`)
 

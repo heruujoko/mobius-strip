@@ -81,10 +81,10 @@ func stageAgyOuterPlugin(workDir string, r *RestrictedRun) (string, error) {
 	}
 	guardCmd := shellQuotePosix(mobiusBin) + " hook --outer-guard"
 	hooksPayload := map[string]any{
-		"hooks": map[string]any{
+		"mobius-outer-guard": map[string]any{
 			"PreToolUse": []map[string]any{
 				{
-					"matcher": ".*",
+					"matcher": "*",
 					"hooks": []map[string]any{
 						{
 							"type":    "command",
@@ -119,14 +119,19 @@ func stageAgyOuterPlugin(workDir string, r *RestrictedRun) (string, error) {
 	if r.AllowRunCommand {
 		tokens = append(tokens, "mobius_run_command")
 	}
+	var cleanedTools []string
+	for _, tool := range r.AllowedTools {
+		if t := strings.TrimSpace(tool); t != "" {
+			cleanedTools = append(cleanedTools, "tool:"+t)
+		}
+	}
+	if len(cleanedTools) > 0 {
+		tokens = append(tokens, cleanedTools...)
+		return strings.Join(tokens, ","), nil
+	}
 	for _, srv := range r.MCPServers {
 		if s := strings.TrimSpace(srv); s != "" {
 			tokens = append(tokens, "server:"+s)
-		}
-	}
-	for _, tool := range r.AllowedTools {
-		if t := strings.TrimSpace(tool); t != "" {
-			tokens = append(tokens, "tool:"+t)
 		}
 	}
 	return strings.Join(tokens, ","), nil

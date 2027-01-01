@@ -116,6 +116,67 @@ enabled = false
 	}
 }
 
+func TestResolveUserMCP_CodexRejectsUnsupportedArrayElement(t *testing.T) {
+	home := t.TempDir()
+	codexHome := filepath.Join(home, "custom-codex")
+	t.Setenv("CODEX_HOME", codexHome)
+	if err := os.MkdirAll(codexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tomlCfg := `
+[mcp_servers.bad_arr]
+url = "https://mcp.example.com/mcp"
+extra = ["ok", { nested = "secret-val" }]
+`
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(tomlCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := resolveUserMCP(home, "codex", []string{"bad_arr"}, "/usr/bin/mobius", "run_arr", "/tmp/o.sock")
+	if err == nil {
+		t.Fatal("expected error for codex MCP array containing unsupported nested table element, got nil")
+	}
+	if !strings.Contains(err.Error(), "bad_arr") || !strings.Contains(err.Error(), "unsupported configuration value") {
+		t.Fatalf("unexpected error for unsupported array element: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-val") {
+		t.Fatalf("error leaked secret value: %v", err)
+	}
+}
+
+func TestBuildClaudeAllowedTools_Narrowing(t *testing.T) {
+	// Without allowed_tools, emit mobius tools + server-wide wildcards.
+	gotDefault := buildClaudeAllowedTools(true, []string{"clickup", "linear"}, nil)
+	wantDefault := []string{"mcp__mobius__mobius_run_command", "mcp__mobius__mobius_submit", "mcp__clickup__*", "mcp__linear__*"}
+	if !slices.Equal(gotDefault, wantDefault) {
+		t.Fatalf("default allowed tools = %v, want %v", gotDefault, wantDefault)
+	}
+
+	// Whitespace-only allowed_tools still emits server-wide wildcards.
+	gotBlank := buildClaudeAllowedTools(false, []string{"clickup"}, []string{"", "   "})
+	wantBlank := []string{"mcp__mobius__mobius_submit", "mcp__clickup__*"}
+	if !slices.Equal(gotBlank, wantBlank) {
+		t.Fatalf("whitespace-only allowed tools = %v, want %v", gotBlank, wantBlank)
+	}
+
+	// Non-empty allowed_tools narrows access: omits server-wide wildcards while keeping mobius tools.
+	gotNarrow := buildClaudeAllowedTools(false, []string{"clickup", "linear"}, []string{"mcp__clickup__get_tasks"})
+	wantNarrow := []string{"mcp__mobius__mobius_submit", "mcp__clickup__get_tasks"}
+	if !slices.Equal(gotNarrow, wantNarrow) {
+		t.Fatalf("narrowed allowed tools = %v, want %v", gotNarrow, wantNarrow)
+	}
+	if slices.Contains(gotNarrow, "mcp__clickup__*") || slices.Contains(gotNarrow, "mcp__linear__*") {
+		t.Fatalf("narrowed allowed tools must omit server-wide wildcards: %v", gotNarrow)
+	}
+
+	// Narrowed with commands keeps mobius_run_command + mobius_submit + narrowed tools only.
+	gotNarrowCmd := buildClaudeAllowedTools(true, []string{"clickup"}, []string{" mcp__clickup__list_tasks ", ""})
+	wantNarrowCmd := []string{"mcp__mobius__mobius_run_command", "mcp__mobius__mobius_submit", "mcp__clickup__list_tasks"}
+	if !slices.Equal(gotNarrowCmd, wantNarrowCmd) {
+		t.Fatalf("narrowed+cmd allowed tools = %v, want %v", gotNarrowCmd, wantNarrowCmd)
+	}
+}
+
 func TestResolveUserMCP_Agy(t *testing.T) {
 	home := t.TempDir()
 	cfgDir := filepath.Join(home, ".gemini", "config")

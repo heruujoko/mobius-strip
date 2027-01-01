@@ -82,7 +82,12 @@ func (s *Service) fetch(ctx context.Context, ingCfg ingester.Config, in ingester
 			break
 		}
 	}
-	allowedTools := buildClaudeAllowedTools(hasCommands, in.MCPServers, in.AllowedTools)
+	var allowedTools []string
+	if harness == "agy" {
+		allowedTools = in.AllowedTools
+	} else {
+		allowedTools = buildClaudeAllowedTools(hasCommands, in.MCPServers, in.AllowedTools)
+	}
 
 	spec := driver.SpawnSpec{
 		SessionID: run.ID,
@@ -129,14 +134,18 @@ func buildClaudeAllowedTools(hasCommands bool, mcpServers, extraTools []string) 
 		tools = append(tools, "mcp__mobius__mobius_run_command")
 	}
 	tools = append(tools, "mcp__mobius__mobius_submit")
+	var cleanedExtra []string
+	for _, tool := range extraTools {
+		if t := strings.TrimSpace(tool); t != "" {
+			cleanedExtra = append(cleanedExtra, t)
+		}
+	}
+	if len(cleanedExtra) > 0 {
+		return append(tools, cleanedExtra...)
+	}
 	for _, srv := range mcpServers {
 		if s := strings.TrimSpace(srv); s != "" {
 			tools = append(tools, "mcp__"+s+"__*")
-		}
-	}
-	for _, tool := range extraTools {
-		if t := strings.TrimSpace(tool); t != "" {
-			tools = append(tools, t)
 		}
 	}
 	return tools

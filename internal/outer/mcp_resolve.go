@@ -69,10 +69,14 @@ func resolveUserMCP(home, harness string, declared []string, mobiusBin, runID, s
 		out.ClaudeMCPConfig = string(raw)
 
 	case "codex":
+		mobiusArgs, err := formatTOMLArray([]any{"mcp", "--ingester-run", runID, "--socket", socketPath})
+		if err != nil {
+			return resolvedMCP{}, safeError{message: "cannot configure codex fetch tools; check service settings"}
+		}
 		var entries []string
 		entries = append(entries,
 			"mcp_servers.mobius.command="+strconv.Quote(mobiusBin),
-			"mcp_servers.mobius.args="+formatTOMLArray([]any{"mcp", "--ingester-run", runID, "--socket", socketPath}),
+			"mcp_servers.mobius.args="+mobiusArgs,
 		)
 		if len(cleaned) > 0 {
 			userServers, displayPath, err := loadCodexMCPServers(home)
@@ -283,27 +287,29 @@ func formatTOMLValue(v any) (string, error) {
 	case float64:
 		return strconv.FormatFloat(x, 'f', -1, 64), nil
 	case []any:
-		return formatTOMLArray(x), nil
+		return formatTOMLArray(x)
 	case []string:
 		items := make([]any, len(x))
 		for i, s := range x {
 			items[i] = s
 		}
-		return formatTOMLArray(items), nil
+		return formatTOMLArray(items)
 	default:
 		return "", fmt.Errorf("unsupported TOML value type %T", v)
 	}
 }
 
-func formatTOMLArray(items []any) string {
+func formatTOMLArray(items []any) (string, error) {
 	if len(items) == 0 {
-		return "[]"
+		return "[]", nil
 	}
 	parts := make([]string, 0, len(items))
 	for _, it := range items {
-		if formatted, err := formatTOMLValue(it); err == nil {
-			parts = append(parts, formatted)
+		formatted, err := formatTOMLValue(it)
+		if err != nil {
+			return "", err
 		}
+		parts = append(parts, formatted)
 	}
-	return "[" + strings.Join(parts, ", ") + "]"
+	return "[" + strings.Join(parts, ", ") + "]", nil
 }
