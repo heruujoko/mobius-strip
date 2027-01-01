@@ -13,8 +13,9 @@ export const board = () => ({
     ...Array.from({ length: 40 }, (_, i) => ({ id: `m${i}`, grade: `P${i % 4}`, title: `Card ${i}`, source_ref: `acme/app#${i}`, updated_at: at(-i) })),
   ] }],
   ingesters: [
-    { name: "github-issues", run_name: "github-issues", enabled: true, state: "waiting", next_run: at(5), error: "", last_run: { status: "ok", found: 3, cost_usd: 0.0123, finished_at: at(-10), error: "" } },
+    { name: "github", run_name: "github", enabled: true, state: "waiting", next_run: at(5), error: "", last_run: { status: "ok", found: 3, cost_usd: 0.0123, finished_at: at(-10), error: "" } },
     { name: "busy", run_name: "busy\u202e", enabled: true, state: "grading", next_run: null, last_run: null, error: "" },
+    { name: "clickup", run_name: "clickup", enabled: true, state: "queued", next_run: null, last_run: null, error: "" },
     { name: "off", run_name: "off", enabled: false, state: "disabled", next_run: null, last_run: null, error: "" },
     { name: "bad", run_name: "bad", enabled: true, state: "failed", next_run: at(1), last_run: { status: "failed", found: 0, cost_usd: 0, error: long }, error: "" },
   ],
@@ -22,9 +23,17 @@ export const board = () => ({
 export const settings = () => ({
   config_dir: "/home/u/.mobius",
   general: { auto_signal_inner: false, grading_model: "sonnet", http_addr: "127.0.0.1:7745", db_path: "/home/u/.mobius/outer.db", api_token_set: true },
+  ingester: {
+    dir: "/home/u/.mobius/ingester",
+    harness: "claude",
+    model: "sonnet",
+    schedule: "15m0s",
+    settings_source: "default",
+    agents_source: "override",
+  },
   ingesters: [
-    { name: "github-issues", enabled: true, schedule: "10m0s", model: "haiku", allowed_commands: ["gh issue list", "gh issue view"], settings: { repos: ["a/b", "c/d"] }, settings_source: "override", skill: "# Skill\n\nDo it.", skill_source: "default", error: "bad" },
-    { name: "custom", enabled: false, schedule: "15m0s", model: "sonnet", allowed_commands: ["custom list"], settings: { mode: "fast" }, settings_source: "override", skill: "# Custom", skill_source: "override", error: "" },
+    { name: "github", file: "github.md", enabled: true, allowed_commands: ["gh issue list", "gh issue view"], mcp_servers: [], allowed_tools: [], skill: "# Skill\n\nDo it.", skill_source: "default", error: "bad" },
+    { name: "clickup", file: "clickup.md", enabled: false, allowed_commands: [], mcp_servers: ["clickup"], allowed_tools: ["mcp__clickup__list_tasks"], skill: "# ClickUp", skill_source: "override", error: "" },
   ],
   grading: { text: "Grade it.\n" + long, source: "default" },
 });
@@ -32,8 +41,7 @@ export const settings = () => ({
 const draftState = () => ({
   drafts: {
     general: { "outer.grading_model": "opus", "outer.auto_signal_inner": true },
-    "ingester:custom": { "ingester.custom.enabled": true },
-    "ingester:github-issues": { "ingester.github-issues.settings.repos": ["a/b", "org/new"] },
+    ingester: { "ingester.harness": "codex", "ingester.model": "gpt-5.4", "ingester.schedule": "5m" },
   },
 });
 
@@ -54,10 +62,10 @@ export const states = {
   narrowSettings: () => ({ ...narrow, data: data(), page: "settings", ...problem("unreachable") }),
   settingsDrafts400: () => ({ ...sized(400), data: data(), page: "settings", ...draftState() }),
   settingsDrafts1200: () => ({ ...sized(1200), data: data(), page: "settings", ...draftState() }),
-  settingsSaving400: () => ({ ...sized(400), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: true, error: "" } } }),
-  settingsSaving1200: () => ({ ...sized(1200), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: true, error: "" } } }),
-  settingsError400: () => ({ ...sized(400), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: false, error: "outer.grading_model must be a valid model name" } } }),
-  settingsError1200: () => ({ ...sized(1200), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: false, error: "outer.grading_model must be a valid model name" } } }),
+  settingsSaving400: () => ({ ...sized(400), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: true, error: "" }, ingester: { saving: true, error: "" } } }),
+  settingsSaving1200: () => ({ ...sized(1200), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: true, error: "" }, ingester: { saving: true, error: "" } } }),
+  settingsError400: () => ({ ...sized(400), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: false, error: "outer.grading_model must be a valid model name" }, ingester: { saving: false, error: "ingester.harness must be claude, codex, or agy" } } }),
+  settingsError1200: () => ({ ...sized(1200), data: data(), page: "settings", ...draftState(), sectionState: { general: { saving: false, error: "outer.grading_model must be a valid model name" }, ingester: { saving: false, error: "ingester.harness must be claude, codex, or agy" } } }),
   offline: () => ({ data: data(), ...problem("unreachable") }),
   unreachable: () => problem("unreachable"),
   auth: () => problem("auth"),

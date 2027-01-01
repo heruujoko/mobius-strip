@@ -161,7 +161,7 @@ page=$(as_user curl -fsS "$dashboard/")
 script=$(as_user curl -fsS "$dashboard/app.js")
 [[ $script == *"/v1/outer/board"* ]] || die "the dashboard's script is missing"
 board=$(as_user curl -fsS "$dashboard/v1/outer/board")
-[[ $board == *'"columns":'*'"github-issues"'* ]] || die "unexpected board: $board"
+[[ $board == *'"columns":'*'"github"'* && $board == *'"clickup"'* ]] || die "unexpected board: $board"
 printf 'Page: %s bytes. Board: %s\n' "${#page}" "$board"
 
 step "Stop it"

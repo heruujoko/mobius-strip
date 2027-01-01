@@ -35,7 +35,7 @@ function notice() {
  else if (runMessage) message = runMessage;
  else if (!board) message = 'Loading board…';
  else if (board.error) message = board.error;
- else if (!(board.ingesters || []).some(i => i.enabled)) message = `No ingester enabled. Edit ${settings?.config_dir || '~/.mobius'}/ingesters/github-issues/ingester.toml to enable one and configure repositories.`;
+ else if (!(board.ingesters || []).some(i => i.enabled)) message = `No ingester enabled. Check a source in ${settings?.ingester?.dir || `${settings?.config_dir || '~/.mobius'}/ingester`}/AGENTS.md to enable it.`;
  else if (board.auto_signal_inner) message = 'Automatic handoff is enabled, but it has no effect until the inner loop is built.';
  if (message) { n.className = 'notice'; n.textContent = message; if (authCanceled) { const retry = add(n, 'button', 'auth-retry', 'Enter token'); retry.addEventListener('click', () => { authCanceled = false; askToken(); }); } } else n.className = '';
 }
@@ -47,11 +47,17 @@ function renderBoard() {
  for (const ing of board.ingesters || []) {
   const row = add($('statuses'), 'div', 'panel status');
   const field = (label, value, cls) => { const box = add(row, 'div'); add(box, 'div', 'small-label', label); add(box, 'span', cls || '', value); };
-  field('INGESTER', ing.name); field('STATUS', (ing.state || 'waiting').replace(/^./, c => c.toUpperCase()), ['fetching','grading'].includes(ing.state) ? 'running' : '');
+  const state = ing.state || 'waiting';
+  const busy = ['fetching', 'grading'].includes(state);
+  const queued = state === 'queued';
+  const stateCls = busy ? 'running' : queued ? 'queued' : state === 'failed' ? 'failed' : '';
+  field('INGESTER', ing.name);
+  const stBox = add(row, 'div'); add(stBox, 'div', 'small-label', 'STATUS');
+  const stVal = add(stBox, 'span', stateCls); add(stVal, 'span', 'dot'); stVal.append(document.createTextNode(state.replace(/^./, c => c.toUpperCase())));
   const next = add(row, 'div'); add(next, 'div', 'small-label', 'NEXT RUN'); const time = add(next, 'span', 'mono relative', relative(ing.next_run)); time.dataset.time = ing.next_run || '';
   let result = 'No runs yet'; if (ing.last_run) { const last = ing.last_run; result = `${last.status || 'unknown'} · ${last.found || 0} found · $${Number(last.cost_usd || 0).toFixed(2)}`; if (last.finished_at) result += ` · ${relative(last.finished_at)}`; }
   const lastBox = add(row, 'div'); add(lastBox, 'div', 'small-label', 'LAST RESULT'); const lastText = add(lastBox, 'span', 'mono', result); if (ing.last_run?.finished_at) { lastText.dataset.lastTime = ing.last_run.finished_at; lastText.dataset.lastPrefix = `${ing.last_run.status || 'unknown'} · ${ing.last_run.found || 0} found · $${Number(ing.last_run.cost_usd || 0).toFixed(2)}`; }
-  const button = add(row, 'button', 'run', running.has(ing.name) ? 'Starting…' : 'Run now'); button.type = 'button'; button.dataset.focusKey = `run:${ing.name}`; button.disabled = !ing.enabled || ['fetching','grading'].includes(ing.state) || running.has(ing.name); button.addEventListener('click', () => run(ing.name));
+  const button = add(row, 'button', 'run', running.has(ing.name) ? 'Starting…' : 'Run now'); button.type = 'button'; button.dataset.focusKey = `run:${ing.name}`; button.disabled = !ing.enabled || busy || queued || running.has(ing.name); button.addEventListener('click', () => run(ing.name));
   if (ing.error || ing.last_run?.error) add(row, 'div', 'status-error', ing.error || ing.last_run.error);
  }
  const cards = (board.columns || []).find(c => c.id === 'outer')?.cards || []; $('count').textContent = String(cards.length); $('empty-board').textContent = cards.length ? '' : 'Nothing found yet.';
@@ -84,13 +90,30 @@ async function poll() {
  catch (error) { if (error.message !== 'Authentication required.') offline = true; notice(); }
  finally { pollPending = false; }
 }
-function setting(root, label, value) { const row = add(root, 'div', 'setting'); add(row, 'strong', '', label); add(row, 'span', 'mono', value == null ? '—' : String(value)); }
+function setting(root, label, value, cls) { const row = add(root, 'div', 'setting'); add(row, 'strong', '', label); add(row, 'span', cls || 'mono', value == null || value === '' ? '—' : String(value)); }
 function source(value) { return value === 'override' ? 'Your override' : 'Default'; }
 function renderSettings() {
- const s = $('settings-content'); s.replaceChildren(); add(s, 'h2', '', 'General · Read only'); add(s, 'p', '', `Edit files in ${settings.config_dir || '~/.mobius'} to change settings. Changes apply on the next tick.`);
+ const s = $('settings-content'); s.replaceChildren(); add(s, 'h2', '', 'General · Read only'); add(s, 'p', '', `Edit files in ${settings.config_dir || '~/.mobius'} or run "mobius settings set" to change settings. Changes apply on the next tick.`);
  const g = settings.general || {}; setting(s, 'Auto-send to inner loop', g.auto_signal_inner ? 'On · no effect until the inner loop is built' : 'Off');
- for (const [key, label] of [['grading_model','Grading model'],['http_addr','HTTP address'],['db_path','Database'],['api_token_set','API token set']]) setting(s, label, key === 'api_token_set' ? (g[key] ? 'Yes' : 'No') : g[key]);
- for (const ing of settings.ingesters || []) { add(s, 'h2', '', ing.name); setting(s, 'Enabled', ing.enabled ? 'Yes' : 'No'); setting(s, 'Schedule', ing.schedule); setting(s, 'Model', ing.model); setting(s, 'Allowed commands', (ing.allowed_commands || []).join('\n')); setting(s, `Settings · ${source(ing.settings_source)}`, JSON.stringify(ing.settings || {}, null, 2)); if (ing.error) setting(s, 'Error', ing.error); add(s, 'h3', '', `Ingester instructions · ${source(ing.skill_source)}`); add(s, 'pre', '', ing.skill || ''); }
+ for (const [key, label] of [['grading_model','Grading model'],['http_addr','HTTP address'],['db_path','Database'],['api_token_set','API token']]) setting(s, label, key === 'api_token_set' ? (g[key] ? 'Set' : 'Not set') : g[key]);
+ const ig = settings.ingester || {};
+ add(s, 'h2', '', `Ingester · ${source(ig.settings_source)}`);
+ setting(s, 'Harness', ig.harness);
+ setting(s, 'Model', ig.model);
+ setting(s, 'Schedule', ig.schedule);
+ setting(s, 'Skills folder', ig.dir || `${settings.config_dir || '~/.mobius'}/ingester`);
+ setting(s, 'Entry file', `AGENTS.md · ${source(ig.agents_source)}`);
+ for (const ing of settings.ingesters || []) {
+  add(s, 'h2', '', ing.name);
+  setting(s, 'Status', ing.enabled ? 'Enabled in AGENTS.md' : 'Disabled in AGENTS.md');
+  setting(s, 'File', ing.file);
+  if ((ing.allowed_commands || []).length > 0) setting(s, 'Allowed commands', ing.allowed_commands.join('\n'));
+  if ((ing.mcp_servers || []).length > 0) setting(s, 'MCP servers', ing.mcp_servers.join('\n'));
+  if ((ing.allowed_tools || []).length > 0) setting(s, 'Allowed tools', ing.allowed_tools.join('\n'));
+  if (ing.error) setting(s, 'Error', ing.error, 'mono setting-error');
+  add(s, 'h3', '', `Instructions · ${source(ing.skill_source)}`);
+  add(s, 'pre', '', ing.skill || '');
+ }
  add(s, 'h2', '', `Grading instructions · ${source(settings.grading?.source)}`); add(s, 'pre', '', settings.grading?.text || '');
 }
 async function loadSettings() { if (settingsPending) return; settingsPending = true; try { const data = await api('/v1/outer/settings'); const json = JSON.stringify(data); if (json !== settingsJSON) { settings = data; settingsJSON = json; renderSettings(); notice(); } } catch (error) { if (!settings && error.message !== 'Authentication required.') $('settings-content').textContent = `Could not load settings: ${error.message}`; } finally { settingsPending = false; } }

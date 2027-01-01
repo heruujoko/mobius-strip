@@ -5,10 +5,10 @@ import { v_flex, h_flex, Button, Switch, InputState, Input, Scrollbar, ScrollHan
 import { checking, closeOverlay, exec, focused, nextCommand, panes, props, run, settings, theme, window } from "herdr";
 import { MOBIUS } from "./config.js";
 import {
-  CLOSE_UNKNOWN_PANE, INNER, OUTER, Problem, QUOTA_NOTE, STALE_MESSAGE, STALE_MS,
+  CLOSE_UNKNOWN_PANE, INNER, OUTER, Problem, STALE_MESSAGE, STALE_MS,
   changedFields, closeAction, effectiveValue, explain, explainSave, grade, gradeGroups,
-  isEnablingSource, isWebAddress, notice, outerCards, parse, parseSave, reconcilePending,
-  relative, setDraftValue, settingsSections, status, updated, validateRepoLoose, valuesEqual,
+  isWebAddress, notice, outerCards, parse, parseSave, reconcilePending,
+  relative, setDraftValue, settingsSections, status, updated, valuesEqual,
 } from "./model.js";
 
 const POLL = 4000;
@@ -64,8 +64,6 @@ export default class Mobius extends View {
     this.drafts = {}; // sectionId -> { key: draftValue }
     this.pending = {}; // sectionId -> { values: { key: savedValue }, savedAt, stale }
     this.sectionState = {}; // sectionId -> { saving, error }
-    this.repoAdd = {}; // sectionId -> text in the add-repository field
-    this.repoAddError = {}; // sectionId -> inline validation message
     this.inputs = {}; // inputKey -> InputState
     this.inputValues = {}; // inputKey -> last synced string value
     this.focusedInput = null; // { id, state }
@@ -193,16 +191,11 @@ export default class Mobius extends View {
 
   currentField(sectionId, fieldKey) {
     if (!this.data.settings) return null;
-    const section = settingsSections(this.data.settings, this.data.board).find(s => s.id === sectionId);
+    const section = settingsSections(this.data.settings).find(s => s.id === sectionId);
     if (!section) return null;
     if (fieldKey === undefined) return { section, field: null };
     const field = section.editable.find(f => f.key === fieldKey);
     return field ? { section, field } : null;
-  }
-
-  pendingRepoText(section) {
-    if (!section.editable.some(f => f.kind === "repos")) return "";
-    return String(this.repoAdd[section.id] ?? "");
   }
 
   // Creates, updates (only without a draft or focus) and releases text states.
@@ -212,76 +205,46 @@ export default class Mobius extends View {
       this.releaseAllInputs();
       return;
     }
-    const sections = settingsSections(this.data.settings, this.data.board);
+    const sections = settingsSections(this.data.settings);
     const active = new Set();
     for (const section of sections) {
       const sectionId = section.id;
       for (const field of section.editable) {
+        if (field.kind !== "text") continue;
         const fieldKey = field.key;
-        if (field.kind === "text") {
-          const id = fieldKey;
-          active.add(id);
-          const value = String(effectiveValue(sectionId, field, this.drafts, this.pending) ?? "");
-          const existing = this.inputs[id];
-          if (!existing) {
-            const state = InputState.new({ value, placeholder: field.placeholder });
-            state.on("change", (_e, cx) => {
-              const cur = this.currentField(sectionId, fieldKey);
-              if (!cur) return;
-              this.setField(cur.section, cur.field, state.value(), cx);
-            });
-            state.on("submit", (_e, cx) => {
-              const cur = this.currentField(sectionId, fieldKey);
-              if (!cur) return;
-              if (changedFields(cur.section, this.drafts, this.pending).length > 0 || this.pendingRepoText(cur.section).trim() !== "") {
-                this.saveSection(cur.section, cx);
-              }
-            });
-            state.on("focus", (_e, cx) => {
-              if (!this.currentField(sectionId, fieldKey)) return;
-              this.focusedInput = { id, state };
-              cx.notify();
-            });
-            state.on("blur", (_e, cx) => {
-              if (!this.currentField(sectionId, fieldKey)) return;
-              if (this.focusedInput?.id === id) { this.focusedInput = null; cx.notify(); }
-            });
-            this.inputs[id] = state;
-            this.inputValues[id] = value;
-          } else {
-            const hasDraft = Boolean(this.drafts[sectionId] && Object.hasOwn(this.drafts[sectionId], fieldKey));
-            if (!hasDraft && this.focusedInput?.id !== id && value !== this.inputValues[id]) {
-              if (existing.value() !== value) existing.set_value(value);
-              this.inputValues[id] = value;
+        const id = fieldKey;
+        active.add(id);
+        const value = String(effectiveValue(sectionId, field, this.drafts, this.pending) ?? "");
+        const existing = this.inputs[id];
+        if (!existing) {
+          const state = InputState.new({ value, placeholder: field.placeholder });
+          state.on("change", (_e, cx) => {
+            const cur = this.currentField(sectionId, fieldKey);
+            if (!cur) return;
+            this.setField(cur.section, cur.field, state.value(), cx);
+          });
+          state.on("submit", (_e, cx) => {
+            const cur = this.currentField(sectionId, fieldKey);
+            if (!cur) return;
+            if (changedFields(cur.section, this.drafts, this.pending).length > 0) {
+              this.saveSection(cur.section, cx);
             }
-          }
-        } else if (field.kind === "repos") {
-          const id = `${sectionId}:repo-add`;
-          active.add(id);
-          if (!this.inputs[id]) {
-            const value = this.repoAdd[sectionId] ?? "";
-            const state = InputState.new({ value, placeholder: field.placeholder });
-            state.on("change", (_e, cx) => {
-              if (!this.currentField(sectionId, fieldKey)) return;
-              this.repoAdd[sectionId] = state.value();
-              if (this.repoAddError[sectionId]) delete this.repoAddError[sectionId];
-              cx.notify();
-            });
-            state.on("submit", (_e, cx) => {
-              const cur = this.currentField(sectionId, fieldKey);
-              if (!cur) return;
-              this.addRepo(cur.section, cur.field, cx);
-            });
-            state.on("focus", (_e, cx) => {
-              if (!this.currentField(sectionId, fieldKey)) return;
-              this.focusedInput = { id, state };
-              cx.notify();
-            });
-            state.on("blur", (_e, cx) => {
-              if (!this.currentField(sectionId, fieldKey)) return;
-              if (this.focusedInput?.id === id) { this.focusedInput = null; cx.notify(); }
-            });
-            this.inputs[id] = state;
+          });
+          state.on("focus", (_e, cx) => {
+            if (!this.currentField(sectionId, fieldKey)) return;
+            this.focusedInput = { id, state };
+            cx.notify();
+          });
+          state.on("blur", (_e, cx) => {
+            if (!this.currentField(sectionId, fieldKey)) return;
+            if (this.focusedInput?.id === id) { this.focusedInput = null; cx.notify(); }
+          });
+          this.inputs[id] = state;
+          this.inputValues[id] = value;
+        } else {
+          const hasDraft = Boolean(this.drafts[sectionId] && Object.hasOwn(this.drafts[sectionId], fieldKey));
+          if (!hasDraft && this.focusedInput?.id !== id && value !== this.inputValues[id]) {
+            if (existing.value() !== value) existing.set_value(value);
             this.inputValues[id] = value;
           }
         }
@@ -313,51 +276,12 @@ export default class Mobius extends View {
     cx.notify();
   }
 
-  addRepo(section, field, cx) {
-    const cur = this.currentField(section.id, field.key);
-    if (!cur) return false;
-    section = cur.section;
-    field = cur.field;
-    const check = validateRepoLoose(this.repoAdd[section.id] ?? "");
-    if (!check.ok) {
-      this.repoAddError[section.id] = check.error;
-      cx.notify();
-      return false;
-    }
-    const list = effectiveValue(section.id, field, this.drafts, this.pending);
-    if (list.includes(check.repo)) {
-      this.repoAddError[section.id] = "Already listed.";
-      cx.notify();
-      return false;
-    }
-    delete this.repoAddError[section.id];
-    this.repoAdd[section.id] = "";
-    const addId = `${section.id}:repo-add`;
-    if (this.inputs[addId]) {
-      this.inputs[addId].set_value("");
-      this.inputValues[addId] = "";
-    }
-    this.setField(section, field, [...list, check.repo], cx);
-    return true;
-  }
-
-  removeRepo(section, field, index, cx) {
-    const cur = this.currentField(section.id, field.key);
-    if (!cur) return;
-    const list = effectiveValue(cur.section.id, cur.field, this.drafts, this.pending);
-    this.setField(cur.section, cur.field, list.filter((_, i) => i !== index), cx);
-  }
-
   saveSection(section, cx) {
     const sectionId = section.id;
     if (this.sectionState[sectionId]?.saving) return;
     const cur = this.currentField(sectionId);
     if (!cur) return;
     section = cur.section;
-    const repoField = section.editable.find(f => f.kind === "repos");
-    if (repoField && this.pendingRepoText(section).trim() !== "") {
-      if (!this.addRepo(section, repoField, cx)) return;
-    }
     const changes = changedFields(section, this.drafts, this.pending);
     if (changes.length === 0) return;
     this.sectionState[sectionId] = { saving: true, error: "" };
@@ -380,7 +304,7 @@ export default class Mobius extends View {
         const savedValues = { ...(this.pending[sectionId]?.values ?? {}) };
         for (const c of changes) {
           if (after.section.editable.some(f => f.key === c.field.key)) {
-            savedValues[c.field.key] = c.field.kind === "repos" ? [...c.value] : c.value;
+            savedValues[c.field.key] = c.value;
           }
         }
         if (Object.keys(savedValues).length > 0) {
@@ -396,7 +320,7 @@ export default class Mobius extends View {
           if (!field) continue;
           const saved = savedMap.get(key);
           if (!saved || !valuesEqual(field, val, saved.value)) {
-            remaining[key] = field.kind === "repos" ? [...val] : val;
+            remaining[key] = val;
           }
         }
         if (Object.keys(remaining).length > 0) nextDrafts[sectionId] = remaining;
@@ -428,13 +352,6 @@ export default class Mobius extends View {
     delete nextDrafts[sectionId];
     this.drafts = nextDrafts;
     delete this.sectionState[sectionId];
-    delete this.repoAddError[sectionId];
-    delete this.repoAdd[sectionId];
-    const addId = `${sectionId}:repo-add`;
-    if (this.inputs[addId]) {
-      this.inputs[addId].set_value("");
-      this.inputValues[addId] = "";
-    }
     for (const field of section.editable) {
       if (field.kind !== "text") continue;
       const state = this.inputs[field.key];
@@ -589,7 +506,7 @@ export default class Mobius extends View {
       .child(h_flex().h(24).gap(8).items_center()
         .child(dot(color))
         .child(div().flex_shrink(1).min_w(0).truncate().text_size(12.5).font_medium().child(s.name))
-        .child(text(s.state).flex_none().when(s.tone === "working" || s.tone === "blocked", el => el.text_color(color)))
+        .child(text(s.state).flex_none().when(s.tone === "working" || s.tone === "blocked" || s.tone === "accent", el => el.text_color(color)))
         .when(!narrow, el => el.child(text(next).flex_none().pl(8)).child(text(last).flex_1().min_w(0).truncate().pl(8)))
         .when(narrow, el => el.child(div().flex_1()))
         .child(Button.new(`run-${ingester.run_name}`).flex().items_center().justify_center().flex_none().h(22).w(68).rounded(5).text_size(11.5).font_medium()
@@ -758,6 +675,27 @@ export default class Mobius extends View {
       .child(div().text_size(12).text_color(checked ? t.foreground : t.muted).child(checked ? "On" : "Off"));
   }
 
+  choiceControl(t, section, field, value, disabled) {
+    return h_flex().w_full().child(
+      h_flex().flex_wrap().p(2).gap(2).rounded(7).bg(t.background).border_1().border_color(t.input)
+        .when(disabled, el => el.opacity(0.5))
+        .children(field.choices.map(choice => {
+          const active = String(value ?? "") === choice;
+          return Button.new(`choice-${field.key}-${choice}`).flex().items_center().flex_none().h(24).px(9).rounded(5)
+            .border_1().border_color(active ? t.selected : t.background)
+            .text_size(12).font_medium().text_color(active ? t.foreground : t.dim)
+            .disabled(disabled)
+            .accessibility_label(`${field.label}: ${choice}`)
+            .when(active, el => el.bg(t.selected))
+            .when(!disabled, el => el.cursor_pointer())
+            .when(!active && !disabled, el => el.hover(s => s.text_color(t.foreground)))
+            .focus(s => s.border_color(t.accent))
+            .on_click((_e, cx) => this.setField(section, field, choice, cx))
+            .child(choice);
+        })),
+    );
+  }
+
   fieldInput(t, id, value, placeholder) {
     const state = this.inputs[id];
     const focusedNow = this.focusedInput?.id === id;
@@ -778,27 +716,8 @@ export default class Mobius extends View {
       control = v_flex().w_full().gap(3)
         .child(this.switchControl(t, `switch-${field.key}`, field.label, Boolean(val), saving, (next, cx) => this.setField(section, field, next, cx)))
         .when(Boolean(field.hint && val), el => el.child(div().text_size(11.5).text_color(t.dim).child(field.hint)));
-    } else if (field.kind === "repos") {
-      const repos = Array.isArray(val) ? val : [];
-      const addId = `${section.id}:repo-add`;
-      const addErr = this.repoAddError[section.id];
-      control = v_flex().w_full().gap(5)
-        .when(repos.length === 0, el => el.child(div().text_size(12).text_color(t.dim).child("No repositories configured.")))
-        .children(repos.map((repo, index) => h_flex().w_full().gap(6).items_center()
-          .child(this.mono(div().flex_1().min_w(0).truncate(), 12).text_color(t.foreground).child(repo))
-          .child(this.actionButton(t, `repo-remove-${section.runName}-${index}`, "Remove", {
-            disabled: saving,
-            aria: `Remove ${repo}`,
-            onClick: (_e, cx) => this.removeRepo(section, field, index, cx),
-          }))))
-        .child(h_flex().w_full().gap(6).items_center()
-          .child(div().flex_1().min_w(0).child(this.fieldInput(t, addId, this.repoAdd[section.id] ?? "", field.placeholder)))
-          .child(this.actionButton(t, `repo-add-${section.runName}`, "Add", {
-            disabled: saving,
-            aria: `Add repository for ${section.title}`,
-            onClick: (_e, cx) => this.addRepo(section, field, cx),
-          })))
-        .when(Boolean(addErr), el => el.child(div().text_size(11.5).text_color(t.blocked).child(addErr)));
+    } else if (field.kind === "choice") {
+      control = this.choiceControl(t, section, field, val, saving);
     } else {
       control = this.fieldInput(t, field.key, String(val ?? ""), field.placeholder);
     }
@@ -819,8 +738,7 @@ export default class Mobius extends View {
     const sectionView = s => {
       const state = this.sectionState[s.id] ?? {};
       const changes = changedFields(s, this.drafts, this.pending);
-      const showBar = changes.length > 0 || this.pendingRepoText(s).trim() !== "" || Boolean(state.saving) || Boolean(state.error);
-      const enabling = isEnablingSource(s, this.drafts, this.pending);
+      const showBar = s.editable.length > 0 && (changes.length > 0 || Boolean(state.saving) || Boolean(state.error));
       const stale = Boolean(this.pending[s.id]?.stale);
       return v_flex().id(`section-${s.id}`).w_full().pb(20)
         .child(div().pb(8).font_semibold().child(s.title))
@@ -840,7 +758,6 @@ export default class Mobius extends View {
             aria: `Cancel ${s.title} changes`,
             onClick: (_e, cx) => this.cancelSection(s, cx),
           }))
-          .when(enabling, el => el.child(div().text_size(12).text_color(t.working).child(QUOTA_NOTE)))
           .when(Boolean(state.error), el => el.child(div().text_size(12).text_color(t.blocked).child(state.error)))))
         .when(stale, el => el.child(div().w_full().mt(4).px(10).py(6).rounded(6).border_1().border_color(t.working)
           .bg(tint(t.working, "14")).text_size(12).line_height("18px").text_color(t.foreground).child(STALE_MESSAGE)))
@@ -853,7 +770,7 @@ export default class Mobius extends View {
     return v_flex().flex_1().min_w(0).min_h(0).p(PAD).gap(10)
       .when(Boolean(line), el => el.child(line))
       .child(data
-        ? scrolling("settings", v_flex().w_full().max_w(850).pr(10).children(settingsSections(data, this.data.board).map(sectionView)))
+        ? scrolling("settings", v_flex().w_full().max_w(850).pr(10).children(settingsSections(data).map(sectionView)))
         : div().text_size(12).text_color(t.muted).child(line ? "" : "Loading settings…"));
   }
 }

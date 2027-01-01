@@ -13,7 +13,6 @@ export const INNER = [
 
 export const STALE_MS = 10000;
 export const STALE_MESSAGE = "Saved, but the daemon does not use it yet. It may run on another machine or with another home folder.";
-export const QUOTA_NOTE = "Each check uses Claude quota.";
 export const CLOSE_UNKNOWN_PANE = "Could not tell which pane is the board. Close it with the pane's close button.";
 
 // A failure to get or change something, with a kind that explain() knows.
@@ -81,7 +80,8 @@ export function notice({ board, settings, problem, message }, mobius) {
   if (!board) return info("Loading board…");
   if (board.error) return bad(board.error);
   if (!(board.ingesters ?? []).some(i => i.enabled)) {
-    return info(`No ingester enabled. Edit ${settings?.config_dir || "~/.mobius"}/ingesters/github-issues/ingester.toml to enable one and configure repositories.`);
+    const dir = settings?.ingester?.dir || `${settings?.config_dir || "~/.mobius"}/ingester`;
+    return info(`No ingester enabled. Check a source in ${dir}/AGENTS.md to enable it.`);
   }
   if (board.auto_signal_inner) return info("Automatic handoff is enabled, but it has no effect until the inner loop is built.");
   return null;
@@ -91,6 +91,7 @@ export function notice({ board, settings, problem, message }, mobius) {
 export function status(ingester, starting, now) {
   const { state, last_run: last } = ingester;
   const busy = state === "fetching" || state === "grading";
+  const queued = state === "queued";
   let result = "No runs yet";
   if (last) {
     result = `${last.status || "unknown"} · ${last.found || 0} found · $${Number(last.cost_usd || 0).toFixed(2)}`;
@@ -99,12 +100,12 @@ export function status(ingester, starting, now) {
   return {
     name: ingester.name,
     state: (state || "waiting").replace(/^./, c => c.toUpperCase()),
-    tone: busy || starting ? "working" : state === "failed" ? "blocked" : ingester.enabled ? "ansi2" : "dim",
+    tone: busy || starting ? "working" : queued ? "accent" : state === "failed" ? "blocked" : ingester.enabled ? "ansi2" : "dim",
     next: relative(ingester.next_run, now),
     result,
     error: ingester.error || last?.error || "",
     button: starting ? "Starting…" : "Run now",
-    disabled: !ingester.enabled || busy || starting,
+    disabled: !ingester.enabled || busy || queued || starting,
   };
 }
 
@@ -151,34 +152,12 @@ export function parseDurationMs(raw) {
   return Number.isFinite(total) ? sign * total : null;
 }
 
-// Finds the original ingester name for CLI commands. settings.ingesters omits
-// run_name, so match the unique entry with the same cleaned name in board.
-export function ingesterRunName(ing, board) {
-  if (typeof ing?.run_name === "string" && ing.run_name) return ing.run_name;
-  const matches = (board?.ingesters ?? []).filter(b => b.name === ing?.name && typeof b.run_name === "string" && b.run_name);
-  if (matches.length === 1) return matches[0].run_name;
-  return ing?.name ?? "";
-}
-
-export const hasReposSetting = ing => Boolean(ing?.settings && typeof ing.settings === "object" && Object.hasOwn(ing.settings, "repos") && Array.isArray(ing.settings.repos));
-
-export function validateRepoLoose(raw) {
-  const repo = String(raw ?? "").trim();
-  if (!repo) return { ok: false, error: "Enter owner/repo." };
-  if (!/^[^\s/]+\/[^\s/]+$/.test(repo)) return { ok: false, error: "Use owner/repo format." };
-  return { ok: true, repo };
-}
-
 const source = value => value === "override" ? "Your override" : "Default";
-const shown = value => value === null || value === undefined ? "—" : String(value);
+const shown = value => value === null || value === undefined || value === "" ? "—" : String(value);
 const isDurationKey = key => key.endsWith(".schedule");
 
 export function valuesEqual(field, a, b) {
   if (field.kind === "switch") return Boolean(a) === Boolean(b);
-  if (field.kind === "repos") {
-    const la = Array.isArray(a) ? a : [], lb = Array.isArray(b) ? b : [];
-    return la.length === lb.length && la.every((v, i) => v === lb[i]);
-  }
   const sa = String(a ?? ""), sb = String(b ?? "");
   if (sa === sb) return true;
   if (isDurationKey(field.key)) {
@@ -190,18 +169,18 @@ export function valuesEqual(field, a, b) {
 
 export function formatAssignmentValue(field, value) {
   if (field.kind === "switch") return value ? "true" : "false";
-  if (field.kind === "repos") return (Array.isArray(value) ? value : []).join(",");
   return String(value ?? "");
 }
 
 // Structured settings sections: editable controls plus grouped read-only text.
-export function settingsSections(settings, board) {
+export function settingsSections(settings) {
   const g = settings?.general ?? {};
+  const ig = settings?.ingester ?? {};
   const dir = settings?.config_dir || "~/.mobius";
   const general = {
     id: "general",
     title: "General",
-    intro: `Change editable settings below. Read-only values are changed in the files under ${dir}. Saved changes apply on the next tick.`,
+    intro: `Change editable settings below. Read-only values and source skills are managed in ${dir}. Saved changes apply on the next tick.`,
     editable: [
       { key: "outer.auto_signal_inner", label: "Auto-send to inner loop", kind: "switch", value: Boolean(g.auto_signal_inner), hint: "No effect until the inner loop is built." },
       { key: "outer.grading_model", label: "Grading model", kind: "text", value: g.grading_model ?? "", placeholder: "model name" },
@@ -210,39 +189,45 @@ export function settingsSections(settings, board) {
     readOnlyRows: [
       ["HTTP address", shown(g.http_addr)],
       ["Database", shown(g.db_path)],
-      ["API token set", g.api_token_set ? "Yes" : "No"],
+      ["API token", g.api_token_set ? "Set" : "Not set"],
     ],
   };
-  const ingesters = (settings?.ingesters ?? []).map(ing => {
-    const runName = ingesterRunName(ing, board);
-    const hasRepos = hasReposSetting(ing);
-    const otherSettings = {};
-    if (ing.settings && typeof ing.settings === "object") {
-      for (const [k, v] of Object.entries(ing.settings)) {
-        if (!hasRepos || k !== "repos") otherSettings[k] = v;
-      }
-    }
-    const editable = [
-      { key: `ingester.${runName}.enabled`, label: "Enabled", kind: "switch", value: Boolean(ing.enabled) },
-      { key: `ingester.${runName}.schedule`, label: "Schedule", kind: "text", value: ing.schedule ?? "", placeholder: "1m or more" },
-      { key: `ingester.${runName}.model`, label: "Model", kind: "text", value: ing.model ?? "", placeholder: "model name" },
+  const ingester = {
+    id: "ingester",
+    title: "Ingester",
+    editable: [
+      { key: "ingester.harness", label: "Harness", kind: "choice", choices: ["claude", "codex", "agy"], value: ig.harness ?? "claude" },
+      { key: "ingester.model", label: "Model", kind: "text", value: ig.model ?? "", placeholder: "model name" },
+      { key: "ingester.schedule", label: "Schedule", kind: "text", value: ig.schedule ?? "", placeholder: "e.g. 15m" },
+    ],
+    readOnlyTitle: "Read only",
+    readOnlyRows: [
+      ["Skills folder", shown(ig.dir || `${dir}/ingester`)],
+      ["Entry file", `AGENTS.md · ${source(ig.agents_source)}`],
+    ],
+  };
+  const sources = (settings?.ingesters ?? []).map(ing => {
+    const readOnlyRows = [
+      ["Status", ing.enabled ? "Enabled in AGENTS.md" : "Disabled in AGENTS.md"],
+      ["File", shown(ing.file)],
     ];
-    if (hasRepos) {
-      editable.push({ key: `ingester.${runName}.settings.repos`, label: "Repositories", kind: "repos", value: ing.settings.repos.map(String), placeholder: "owner/repo" });
+    if ((ing.allowed_commands ?? []).length > 0) {
+      readOnlyRows.push(["Allowed commands", ing.allowed_commands.join("\n")]);
     }
-    const readOnlyRows = [["Allowed commands", (ing.allowed_commands ?? []).join("\n")]];
-    if (!hasRepos || Object.keys(otherSettings).length > 0) {
-      readOnlyRows.push([`Settings · ${source(ing.settings_source)}`, JSON.stringify(hasRepos ? otherSettings : (ing.settings ?? {}), null, 2)]);
+    if ((ing.mcp_servers ?? []).length > 0) {
+      readOnlyRows.push(["MCP servers", ing.mcp_servers.join("\n")]);
+    }
+    if ((ing.allowed_tools ?? []).length > 0) {
+      readOnlyRows.push(["Allowed tools", ing.allowed_tools.join("\n")]);
     }
     return {
-      id: `ingester:${runName}`,
-      runName,
+      id: `source:${ing.name}`,
       title: ing.name,
       error: ing.error || "",
-      editable,
-      readOnlyTitle: "Read only",
+      editable: [],
+      readOnlyTitle: "",
       readOnlyRows,
-      textTitle: `Ingester instructions · ${source(ing.skill_source)}`,
+      textTitle: `Instructions · ${source(ing.skill_source)}`,
       text: ing.skill ?? "",
     };
   });
@@ -254,7 +239,7 @@ export function settingsSections(settings, board) {
     readOnlyRows: [],
     text: settings?.grading?.text ?? "",
   };
-  return [general, ...ingesters, grading];
+  return [general, ingester, ...sources, grading];
 }
 
 export function effectiveValue(sectionId, field, drafts, pending) {
@@ -276,7 +261,7 @@ export function setDraftValue(drafts, sectionId, field, nextValue, pending) {
   const base = baselineValue(sectionId, field, pending);
   const current = { ...(next[sectionId] ?? {}) };
   if (valuesEqual(field, nextValue, base)) delete current[field.key];
-  else current[field.key] = field.kind === "repos" ? [...nextValue] : nextValue;
+  else current[field.key] = nextValue;
   if (Object.keys(current).length > 0) next[sectionId] = current;
   else delete next[sectionId];
   return next;
@@ -295,17 +280,9 @@ export function changedFields(section, drafts, pending) {
   return changes;
 }
 
-export function isEnablingSource(section, drafts, pending) {
-  if (!section.id.startsWith("ingester:")) return false;
-  const field = section.editable.find(f => f.key.endsWith(".enabled"));
-  if (!field) return false;
-  const d = drafts?.[section.id];
-  return Boolean(d && Object.hasOwn(d, field.key) && d[field.key] === true && !baselineValue(section.id, field, pending));
-}
-
 // Reconciles saved values waiting for the daemon to report them.
-export function reconcilePending(pending, settings, board, now, staleMs = STALE_MS) {
-  const sections = settings ? settingsSections(settings, board) : [];
+export function reconcilePending(pending, settings, _board, now, staleMs = STALE_MS) {
+  const sections = settings ? settingsSections(settings) : [];
   const byId = new Map(sections.map(s => [s.id, s]));
   const next = {};
   let changed = false;
