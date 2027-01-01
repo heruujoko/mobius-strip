@@ -16,27 +16,121 @@ import (
 )
 
 func TestRestrictedClaudeArgumentsAndStdin(t *testing.T) {
-	var args []string
-	d := driver.NewClaudeDriver(driver.DriverOptions{CmdFactory: func(ctx context.Context, _ string, a ...string) *exec.Cmd {
-		args = append([]string(nil), a...)
-		return exec.CommandContext(ctx, "sh", "-c", "cat")
-	}})
-	spec := driver.SpawnSpec{Model: "sonnet", Prompt: "must not appear in args", Stdin: "input prompt", Restricted: &driver.RestrictedClaude{SystemPrompt: "system", MCPConfig: `{"mcpServers":{}}`, AllowedTools: []string{"mcp__x__a", "mcp__x__b"}, JSONSchema: `{"type":"object"}`}}
-	h, err := d.Spawn(context.Background(), spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res := h.Wait(context.Background())
-	if res.Err != nil {
-		t.Fatal(res.Err)
-	}
-	want := []string{"-p", "--output-format", "stream-json", "--verbose", "--model", "sonnet", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands", "--permission-mode", "dontAsk", "--system-prompt", "system", "--mcp-config", `{"mcpServers":{}}`, "--allowedTools", "mcp__x__a,mcp__x__b", "--json-schema", `{"type":"object"}`}
-	if !reflect.DeepEqual(args, want) {
-		t.Errorf("args = %#v, want %#v", args, want)
-	}
-	if res.Output != spec.Stdin {
-		t.Errorf("stdin = %q", res.Output)
-	}
+	t.Run("with_workdir", func(t *testing.T) {
+		workDir := t.TempDir()
+		var (
+			args       []string
+			mcpArg     string
+			mcpMode    os.FileMode
+			mcpContent string
+		)
+		d := driver.NewClaudeDriver(driver.DriverOptions{CmdFactory: func(ctx context.Context, _ string, a ...string) *exec.Cmd {
+			args = append([]string(nil), a...)
+			for i := 0; i < len(a)-1; i++ {
+				if a[i] == "--mcp-config" {
+					mcpArg = a[i+1]
+					if info, err := os.Stat(mcpArg); err == nil {
+						mcpMode = info.Mode().Perm()
+					}
+					if data, err := os.ReadFile(mcpArg); err == nil {
+						mcpContent = string(data)
+					}
+				}
+			}
+			return exec.CommandContext(ctx, "sh", "-c", "cat")
+		}})
+		mcpJSON := `{"mcpServers":{"clickup":{"env":{"SECRET":"shh-token"}}}}`
+		spec := driver.SpawnSpec{
+			Model:   "sonnet",
+			WorkDir: workDir,
+			Prompt:  "must not appear in args",
+			Stdin:   "input prompt",
+			Restricted: &driver.RestrictedClaude{
+				SystemPrompt: "system",
+				MCPConfig:    mcpJSON,
+				AllowedTools: []string{"mcp__x__a", "mcp__x__b"},
+				JSONSchema:   `{"type":"object"}`,
+			},
+		}
+		h, err := d.Spawn(context.Background(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := h.Wait(context.Background())
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		wantPath := filepath.Join(workDir, ".mobius-mcp.json")
+		if mcpArg != wantPath {
+			t.Fatalf("--mcp-config arg = %q, want file path %q", mcpArg, wantPath)
+		}
+		if strings.Contains(mcpArg, "shh-token") || strings.HasPrefix(strings.TrimSpace(mcpArg), "{") {
+			t.Fatalf("--mcp-config leaked raw JSON onto argv: %q", mcpArg)
+		}
+		if mcpMode != 0o600 {
+			t.Fatalf("--mcp-config file mode = %o, want 0600", mcpMode)
+		}
+		if mcpContent != mcpJSON {
+			t.Fatalf("--mcp-config file content = %q, want %q", mcpContent, mcpJSON)
+		}
+		want := []string{"-p", "--output-format", "stream-json", "--verbose", "--model", "sonnet", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands", "--permission-mode", "dontAsk", "--system-prompt", "system", "--mcp-config", wantPath, "--allowedTools", "mcp__x__a,mcp__x__b", "--json-schema", `{"type":"object"}`}
+		if !reflect.DeepEqual(args, want) {
+			t.Errorf("args = %#v, want %#v", args, want)
+		}
+		if res.Output != spec.Stdin {
+			t.Errorf("stdin = %q", res.Output)
+		}
+	})
+
+	t.Run("without_workdir_cleans_up_temp_dir", func(t *testing.T) {
+		var (
+			mcpArg     string
+			mcpMode    os.FileMode
+			mcpContent string
+		)
+		d := driver.NewClaudeDriver(driver.DriverOptions{CmdFactory: func(ctx context.Context, _ string, a ...string) *exec.Cmd {
+			for i := 0; i < len(a)-1; i++ {
+				if a[i] == "--mcp-config" {
+					mcpArg = a[i+1]
+					if info, err := os.Stat(mcpArg); err == nil {
+						mcpMode = info.Mode().Perm()
+					}
+					if data, err := os.ReadFile(mcpArg); err == nil {
+						mcpContent = string(data)
+					}
+				}
+			}
+			return exec.CommandContext(ctx, "sh", "-c", "cat")
+		}})
+		mcpJSON := `{"mcpServers":{}}`
+		h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+			Model: "sonnet",
+			Stdin: "hi",
+			Restricted: &driver.RestrictedClaude{
+				SystemPrompt: "system",
+				MCPConfig:    mcpJSON,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := h.Wait(context.Background())
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		if mcpArg == "" || strings.HasPrefix(strings.TrimSpace(mcpArg), "{") {
+			t.Fatalf("expected temp file path for --mcp-config, got %q", mcpArg)
+		}
+		if mcpMode != 0o600 {
+			t.Fatalf("temp --mcp-config file mode = %o, want 0600", mcpMode)
+		}
+		if mcpContent != mcpJSON {
+			t.Fatalf("temp --mcp-config content = %q, want %q", mcpContent, mcpJSON)
+		}
+		if _, err := os.Stat(filepath.Dir(mcpArg)); !os.IsNotExist(err) {
+			t.Fatalf("temp dir %q was not cleaned up (stat err=%v)", filepath.Dir(mcpArg), err)
+		}
+	})
 }
 
 func TestParseClaudeResult(t *testing.T) {
@@ -234,24 +328,66 @@ func TestCodexDriver_RestrictedFetchAndGrade(t *testing.T) {
 	if capturedName != "codex" {
 		t.Fatalf("binary = %q, want codex", capturedName)
 	}
+	if slices.Contains(capturedArgs, "--dangerously-bypass-approvals-and-sandbox") {
+		t.Fatalf("restricted codex run must NOT pass --dangerously-bypass-approvals-and-sandbox: %v", capturedArgs)
+	}
+	hasPair := func(args []string, k, v string) bool {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == k && args[i+1] == v {
+				return true
+			}
+		}
+		return false
+	}
+	for _, pair := range [][2]string{
+		{"--sandbox", "read-only"},
+		{"--disable", "shell_tool"},
+		{"--disable", "unified_exec"},
+		{"--disable", "browser_use"},
+		{"--disable", "computer_use"},
+		{"--disable", "apps"},
+		{"-c", `approval_policy="never"`},
+		{"--web-search", "disabled"},
+		{"-m", "gpt-5.4"},
+		{"-c", `mcp_servers.mobius.command="/usr/bin/mobius"`},
+		{"-c", `mcp_servers.clickup.url="https://mcp.clickup.com/mcp"`},
+	} {
+		if !hasPair(capturedArgs, pair[0], pair[1]) {
+			t.Fatalf("codex args missing pair %q %q: %v", pair[0], pair[1], capturedArgs)
+		}
+	}
 	for _, wantFlag := range []string{
 		"exec",
-		"--dangerously-bypass-approvals-and-sandbox",
 		"--skip-git-repo-check",
 		"--ephemeral",
 		"--ignore-user-config",
 		"--no-subagents",
-		"--web-search", "disabled",
 		"--json",
-		"-m", "gpt-5.4",
 		"-o",
 		"--output-schema",
-		"-c", `mcp_servers.mobius.command="/usr/bin/mobius"`,
-		"-c", `mcp_servers.clickup.url="https://mcp.clickup.com/mcp"`,
 	} {
 		if !slices.Contains(capturedArgs, wantFlag) {
 			t.Fatalf("codex args missing %q: %v", wantFlag, capturedArgs)
 		}
+	}
+	// Non-restricted inner-loop Codex spawn must keep --dangerously-bypass-approvals-and-sandbox unchanged.
+	var unrestrictedArgs []string
+	unrestrictedDriver := driver.NewCodexDriver(driver.DriverOptions{
+		CmdFactory: func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+			unrestrictedArgs = slices.Clone(args)
+			return exec.CommandContext(ctx, "sh", "-c", `printf '{"type":"turn.completed"}\n'`)
+		},
+	})
+	uh, err := unrestrictedDriver.Spawn(context.Background(), driver.SpawnSpec{
+		Model:  "gpt-5.4",
+		Prompt: "inner task",
+	})
+	if err != nil {
+		t.Fatalf("unrestricted codex spawn: %v", err)
+	}
+	_ = uh.Wait(context.Background())
+	if !slices.Contains(unrestrictedArgs, "--dangerously-bypass-approvals-and-sandbox") {
+		t.Fatalf("unrestricted codex run missing --dangerously-bypass-approvals-and-sandbox: %v", unrestrictedArgs)
 	}
 	if schemaBody != `{"type":"object"}` {
 		t.Fatalf("schema file content = %q", schemaBody)
@@ -440,4 +576,138 @@ func TestAgyDriver_RestrictedStagingAndParsing(t *testing.T) {
 	if err != nil || !denied.IsError {
 		t.Fatalf("expected denied_actions with empty response to set IsError=true, got %+v err=%v", denied, err)
 	}
+}
+
+func TestCodexAndAgy_StdoutRateLimitStructuredOnly(t *testing.T) {
+	t.Run("codex_clean_exit_agent_message_429_not_rate_limited", func(t *testing.T) {
+		script := `printf '{"type":"item.completed","item":{"type":"agent_message","text":"Handle HTTP 429 Too Many Requests rate limit errors gracefully"}}\n{"type":"turn.completed"}\n'`
+		d := driver.NewCodexDriver(driver.DriverOptions{
+			CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", script)
+			},
+		})
+		h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+			WorkDir:    t.TempDir(),
+			Stdin:      "hi",
+			Restricted: &driver.RestrictedRun{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := h.Wait(context.Background())
+		if res.ExitCode != 0 || res.Err != nil {
+			t.Fatalf("expected clean exit, got code=%d err=%v", res.ExitCode, res.Err)
+		}
+		if res.RateLimited {
+			t.Fatalf("expected RateLimited=false for codex agent_message mentioning 429, got %+v", res)
+		}
+	})
+
+	t.Run("codex_failed_exit_error_event_429_rate_limited", func(t *testing.T) {
+		script := `printf '{"type":"error","message":"429 rate limit exceeded"}\n'; exit 1`
+		d := driver.NewCodexDriver(driver.DriverOptions{
+			CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", script)
+			},
+		})
+		h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+			WorkDir:    t.TempDir(),
+			Stdin:      "hi",
+			Restricted: &driver.RestrictedRun{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := h.Wait(context.Background())
+		if !res.RateLimited {
+			t.Fatalf("expected RateLimited=true for codex error event, got %+v", res)
+		}
+	})
+
+	t.Run("codex_turn_failed_nested_error_429_rate_limited", func(t *testing.T) {
+		script := `printf '{"type":"turn.failed","error":{"message":"HTTP 429 Too Many Requests"}}\n'; exit 1`
+		d := driver.NewCodexDriver(driver.DriverOptions{
+			CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", script)
+			},
+		})
+		h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+			WorkDir:    t.TempDir(),
+			Stdin:      "hi",
+			Restricted: &driver.RestrictedRun{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := h.Wait(context.Background())
+		if !res.RateLimited {
+			t.Fatalf("expected RateLimited=true for codex turn.failed event, got %+v", res)
+		}
+	})
+
+	t.Run("agy_clean_exit_success_response_429_not_rate_limited", func(t *testing.T) {
+		script := `printf '{"status":"SUCCESS","response":"Handle 429 rate limit errors"}\n'`
+		d := driver.NewAgyDriver(driver.DriverOptions{
+			CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", script)
+			},
+		})
+		h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+			WorkDir:    t.TempDir(),
+			Stdin:      "hi",
+			Restricted: &driver.RestrictedRun{MobiusBinary: "/opt/mobius"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := h.Wait(context.Background())
+		if res.ExitCode != 0 || res.Err != nil {
+			t.Fatalf("expected clean exit, got code=%d err=%v", res.ExitCode, res.Err)
+		}
+		if res.RateLimited {
+			t.Fatalf("expected RateLimited=false for agy SUCCESS response mentioning 429, got %+v", res)
+		}
+	})
+
+	t.Run("agy_failed_exit_error_status_429_rate_limited", func(t *testing.T) {
+		script := `printf '{"status":"ERROR","error":"429 rate limit exceeded"}\n'; exit 1`
+		d := driver.NewAgyDriver(driver.DriverOptions{
+			CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", script)
+			},
+		})
+		h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+			WorkDir:    t.TempDir(),
+			Stdin:      "hi",
+			Restricted: &driver.RestrictedRun{MobiusBinary: "/opt/mobius"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := h.Wait(context.Background())
+		if !res.RateLimited {
+			t.Fatalf("expected RateLimited=true for agy ERROR response, got %+v", res)
+		}
+	})
+
+	t.Run("stderr_rate_limit_ignored_on_clean_exit", func(t *testing.T) {
+		script := `echo 'warning: transient 429 rate limit, retrying' >&2; printf '{"status":"SUCCESS","response":"ok"}\n'`
+		d := driver.NewAgyDriver(driver.DriverOptions{
+			CmdFactory: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", script)
+			},
+		})
+		h, err := d.Spawn(context.Background(), driver.SpawnSpec{
+			WorkDir:    t.TempDir(),
+			Stdin:      "hi",
+			Restricted: &driver.RestrictedRun{MobiusBinary: "/opt/mobius"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := h.Wait(context.Background())
+		if res.RateLimited {
+			t.Fatalf("expected RateLimited=false when process exited 0 despite stderr warning, got %+v", res)
+		}
+	})
 }

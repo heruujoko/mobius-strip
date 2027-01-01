@@ -431,13 +431,30 @@ func TestRunOuterGuard(t *testing.T) {
 	check(t, "mobius_submit,server:run", "run:query", "allow")
 	check(t, "mobius_submit,server:run", "ext:run:query", "allow")
 
-	// Mobius tools.
+	// Mobius tools (both legacy "mobius" and non-colliding "mobius-outer" / normalized "mobius_outer").
 	check(t, "mobius_submit", "mobius_submit", "allow")
 	check(t, "mobius_submit", "mcp_mobius_mobius_submit", "allow")
 	check(t, "mobius_submit", "mcp__mobius__mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp_mobius-outer_mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp__mobius-outer__mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp_mobius_outer_mobius_submit", "allow")
+	check(t, "mobius_submit", "mcp__mobius_outer__mobius_submit", "allow")
+	check(t, "mobius_submit", "mobius-outer:mobius_submit", "allow")
+	check(t, "mobius_submit", "ext:mobius-outer:mobius_submit", "allow")
 	check(t, "mobius_submit", "mobius_run_command", "deny")
+	check(t, "mobius_submit", "mcp_mobius-outer_mobius_run_command", "deny")
 	check(t, "mobius_submit,mobius_run_command", "mobius_run_command", "allow")
 	check(t, "mobius_submit,mobius_run_command", "mcp_mobius_mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp_mobius-outer_mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp__mobius-outer__mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp_mobius_outer_mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mcp__mobius_outer__mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "mobius-outer:mobius_run_command", "allow")
+	check(t, "mobius_submit,mobius_run_command", "ext:mobius-outer:mobius_run_command", "allow")
+	// Inner-loop tools on global mobius remain denied.
+	check(t, "mobius_submit,mobius_run_command", "mcp_mobius_claim_task", "deny")
+	check(t, "mobius_submit,mobius_run_command", "mcp__mobius__send_message", "deny")
+	check(t, "mobius_submit,mobius_run_command", "mobius:claim_task", "deny")
 
 	// Declared vs undeclared MCP servers.
 	check(t, "mobius_submit,server:clickup", "mcp_clickup_get_tasks", "allow")

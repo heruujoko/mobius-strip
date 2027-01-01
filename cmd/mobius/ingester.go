@@ -166,7 +166,25 @@ Adapt these instructions to your source before enabling %q in AGENTS.md:
 }
 
 func appendSourceToAgents(agentsPath, name, file string) error {
-	raw, err := os.ReadFile(agentsPath)
+	linfo, err := os.Lstat(agentsPath)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", agentsPath, err)
+	}
+	realPath := agentsPath
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(agentsPath)
+		if err != nil {
+			return fmt.Errorf("resolve symlink %s: %w", agentsPath, err)
+		}
+		realPath = resolved
+	}
+	info, err := os.Stat(realPath)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", realPath, err)
+	}
+	mode := info.Mode().Perm()
+
+	raw, err := os.ReadFile(realPath)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", agentsPath, err)
 	}
@@ -180,12 +198,14 @@ func appendSourceToAgents(agentsPath, name, file string) error {
 	sourcesIdx := -1
 	insertIdx := -1
 	inFence := false
+	inComment := false
+	pendingInsertAfterComment := false
 	var fenceChar byte
 	fenceLen := 0
 
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+		if !inComment && len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
 			ch := trimmed[0]
 			n := 0
 			for n < len(trimmed) && trimmed[n] == ch {
@@ -203,10 +223,26 @@ func appendSourceToAgents(agentsPath, name, file string) error {
 		if inFence {
 			continue
 		}
+
+		cleaned, nextInComment := stripHTMLComments(line, inComment)
+		inComment = nextInComment
+		if pendingInsertAfterComment && !inComment {
+			insertIdx = i + 1
+			pendingInsertAfterComment = false
+		}
+		trimmed = strings.TrimSpace(cleaned)
+		if trimmed == "" {
+			continue
+		}
+
 		if sourcesIdx < 0 {
 			if strings.HasPrefix(trimmed, "##") && (len(trimmed) == 2 || trimmed[2] != '#') && strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(trimmed[2:]), "##")) == "Sources" {
 				sourcesIdx = i
-				insertIdx = i + 1
+				if inComment {
+					pendingInsertAfterComment = true
+				} else {
+					insertIdx = i + 1
+				}
 			}
 			continue
 		}
@@ -214,11 +250,18 @@ func appendSourceToAgents(agentsPath, name, file string) error {
 			break
 		}
 		if strings.HasPrefix(trimmed, "- [") || strings.HasPrefix(trimmed, "* [") {
-			insertIdx = i + 1
+			if inComment {
+				pendingInsertAfterComment = true
+			} else {
+				insertIdx = i + 1
+			}
 		}
 	}
 	if sourcesIdx < 0 {
 		return fmt.Errorf("%s: missing \"## Sources\" section", agentsPath)
+	}
+	if insertIdx < 0 {
+		insertIdx = len(lines)
 	}
 
 	entry := fmt.Sprintf("- [ ] [%s](%s)", name, file)
@@ -228,7 +271,7 @@ func appendSourceToAgents(agentsPath, name, file string) error {
 	updated = append(updated, lines[insertIdx:]...)
 
 	content := strings.Join(updated, eol)
-	tmp, err := os.CreateTemp(filepath.Dir(agentsPath), ".agents-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(realPath), ".agents-*.tmp")
 	if err != nil {
 		return fmt.Errorf("update %s: %w", agentsPath, err)
 	}
@@ -237,17 +280,46 @@ func appendSourceToAgents(agentsPath, name, file string) error {
 		_ = tmp.Close()
 		return fmt.Errorf("write %s: %w", agentsPath, err)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("protect %s: %w", agentsPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync %s: %w", agentsPath, err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", agentsPath, err)
 	}
-	if err := os.Rename(tmp.Name(), agentsPath); err != nil {
+	if err := os.Rename(tmp.Name(), realPath); err != nil {
 		return fmt.Errorf("replace %s: %w", agentsPath, err)
 	}
 	return nil
+}
+
+func stripHTMLComments(line string, inComment bool) (string, bool) {
+	var b strings.Builder
+	rest := line
+	for len(rest) > 0 {
+		if inComment {
+			end := strings.Index(rest, "-->")
+			if end < 0 {
+				return b.String(), true
+			}
+			rest = rest[end+3:]
+			inComment = false
+			continue
+		}
+		start := strings.Index(rest, "<!--")
+		if start < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:start])
+		rest = rest[start+4:]
+		inComment = true
+	}
+	return b.String(), inComment
 }
 
 func testIngesterFetch(ctx context.Context, home, name string, agent outer.Agent, w io.Writer) error {

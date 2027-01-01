@@ -75,9 +75,19 @@ func TestResolveUserMCP_Codex(t *testing.T) {
 [mcp_servers.clickup]
 url = "https://mcp.clickup.com/mcp"
 enabled = true
+bearer_token = "codex-bearer-secret-777"
+env_vars = ["EXISTING_VAR", "DUP_KEY"]
+
+[mcp_servers.clickup.env]
+API_TOKEN = "codex-env-secret-888"
+DUP_KEY = "codex-dup-secret-111"
 
 [mcp_servers.clickup.http_headers]
 Authorization = "Bearer codex-secret-999"
+X-Team-Key = "codex-team-secret-222"
+
+[mcp_servers.clickup.env_http_headers]
+X-Existing = "PRE_EXISTING_HDR_ENV"
 
 [mcp_servers.off_srv]
 command = "npx"
@@ -91,15 +101,44 @@ enabled = false
 	if err != nil {
 		t.Fatalf("resolve codex: %v", err)
 	}
+	// None of the secret values may ever appear in CodexConfig (process argv).
+	joinedCfg := strings.Join(res.CodexConfig, "\n")
+	for _, secret := range []string{
+		"codex-bearer-secret-777",
+		"codex-env-secret-888",
+		"codex-dup-secret-111",
+		"codex-secret-999",
+		"codex-team-secret-222",
+	} {
+		if strings.Contains(joinedCfg, secret) {
+			t.Fatalf("CodexConfig (argv) leaked secret %q:\n%s", secret, joinedCfg)
+		}
+	}
 	wantSubstrings := []string{
 		`mcp_servers.mobius.command="/usr/bin/mobius"`,
 		`mcp_servers.mobius.args=["mcp", "--ingester-run", "run_2", "--socket", "/tmp/o.sock"]`,
 		`mcp_servers.clickup.url="https://mcp.clickup.com/mcp"`,
-		`mcp_servers.clickup.http_headers.Authorization="Bearer codex-secret-999"`,
+		`mcp_servers.clickup.env_vars=["API_TOKEN", "DUP_KEY", "EXISTING_VAR"]`,
+		`mcp_servers.clickup.env_http_headers.Authorization="MOBIUS_MCP_HDR_1"`,
+		`mcp_servers.clickup.env_http_headers.X-Existing="PRE_EXISTING_HDR_ENV"`,
+		`mcp_servers.clickup.env_http_headers.X-Team-Key="MOBIUS_MCP_HDR_2"`,
+		`mcp_servers.clickup.bearer_token_env_var="MOBIUS_MCP_BEARER_1"`,
 	}
 	for _, want := range wantSubstrings {
 		if !slices.Contains(res.CodexConfig, want) {
 			t.Fatalf("codex config missing %q in %v", want, res.CodexConfig)
+		}
+	}
+	wantEnv := []string{
+		"API_TOKEN=codex-env-secret-888",
+		"DUP_KEY=codex-dup-secret-111",
+		"MOBIUS_MCP_HDR_1=Bearer codex-secret-999",
+		"MOBIUS_MCP_HDR_2=codex-team-secret-222",
+		"MOBIUS_MCP_BEARER_1=codex-bearer-secret-777",
+	}
+	for _, want := range wantEnv {
+		if !slices.Contains(res.CodexExtraEnv, want) {
+			t.Fatalf("CodexExtraEnv missing %q in %v", want, res.CodexExtraEnv)
 		}
 	}
 
@@ -193,7 +232,7 @@ func TestResolveUserMCP_Agy(t *testing.T) {
 		t.Fatalf("expected missing server error on 0-byte agy mcp_config.json, got: %v", err)
 	}
 
-	// Valid server passes and stages mobius MCP config.
+	// Valid server passes and stages mobius-outer MCP config (never colliding with global "mobius").
 	if err := os.WriteFile(cfgPath, []byte(`{"mcpServers":{"clickup":{"serverUrl":"https://mcp.clickup.com/mcp"}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +240,23 @@ func TestResolveUserMCP_Agy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve agy: %v", err)
 	}
-	if !strings.Contains(res.AgyMCPConfig, `"mobius"`) {
-		t.Fatalf("expected mobius MCP config for agy, got: %s", res.AgyMCPConfig)
+	var agyDoc struct {
+		MCPServers map[string]any `json:"mcpServers"`
+	}
+	if err := json.Unmarshal([]byte(res.AgyMCPConfig), &agyDoc); err != nil {
+		t.Fatalf("unmarshal AgyMCPConfig: %v", err)
+	}
+	if _, ok := agyDoc.MCPServers["mobius-outer"]; !ok {
+		t.Fatalf("expected mobius-outer server in AgyMCPConfig, got: %s", res.AgyMCPConfig)
+	}
+	if _, collides := agyDoc.MCPServers["mobius"]; collides {
+		t.Fatalf("AgyMCPConfig must not use reserved global server name \"mobius\": %s", res.AgyMCPConfig)
+	}
+
+	// Both "mobius" and "mobius-outer" are reserved and rejected in mcp_servers.
+	for _, reserved := range []string{"mobius", "mobius-outer"} {
+		if _, err := resolveUserMCP(home, "agy", []string{reserved}, "/usr/bin/mobius", "run_3", "/tmp/o.sock"); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("expected reserved error for %q, got: %v", reserved, err)
+		}
 	}
 }

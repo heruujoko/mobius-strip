@@ -18,6 +18,7 @@ import (
 type resolvedMCP struct {
 	ClaudeMCPConfig string
 	CodexConfig     []string
+	CodexExtraEnv   []string
 	AgyMCPConfig    string
 }
 
@@ -34,8 +35,8 @@ func resolveUserMCP(home, harness string, declared []string, mobiusBin, runID, s
 		if name == "" || seen[name] {
 			continue
 		}
-		if name == "mobius" {
-			return resolvedMCP{}, safeError{message: `MCP server name "mobius" is reserved; remove it from mcp_servers`}
+		if name == "mobius" || name == "mobius-outer" {
+			return resolvedMCP{}, safeError{message: fmt.Sprintf("MCP server name %q is reserved; remove it from mcp_servers", name)}
 		}
 		seen[name] = true
 		cleaned = append(cleaned, name)
@@ -73,7 +74,12 @@ func resolveUserMCP(home, harness string, declared []string, mobiusBin, runID, s
 		if err != nil {
 			return resolvedMCP{}, safeError{message: "cannot configure codex fetch tools; check service settings"}
 		}
-		var entries []string
+		var (
+			entries   []string
+			extraEnv  []string
+			hdrIdx    int
+			bearerIdx int
+		)
 		entries = append(entries,
 			"mcp_servers.mobius.command="+strconv.Quote(mobiusBin),
 			"mcp_servers.mobius.args="+mobiusArgs,
@@ -95,14 +101,20 @@ func resolveUserMCP(home, harness string, declared []string, mobiusBin, runID, s
 				if en, ok := tbl["enabled"].(bool); ok && !en {
 					return resolvedMCP{}, safeError{message: fmt.Sprintf("MCP server %q is disabled in codex config; set enabled = true and retry", name)}
 				}
-				flat, err := flattenCodexMCP("mcp_servers."+formatTOMLKey(name), tbl)
+				sanitized, srvEnv, err := sanitizeCodexMCPTable(tbl, &hdrIdx, &bearerIdx)
+				if err != nil {
+					return resolvedMCP{}, safeError{message: fmt.Sprintf("MCP server %q in %s has an unsupported configuration value", name, displayPath)}
+				}
+				flat, err := flattenCodexMCP("mcp_servers."+formatTOMLKey(name), sanitized)
 				if err != nil {
 					return resolvedMCP{}, safeError{message: fmt.Sprintf("MCP server %q in %s has an unsupported configuration value", name, displayPath)}
 				}
 				entries = append(entries, flat...)
+				extraEnv = append(extraEnv, srvEnv...)
 			}
 		}
 		out.CodexConfig = entries
+		out.CodexExtraEnv = extraEnv
 
 	case "agy":
 		if len(cleaned) > 0 {
@@ -120,7 +132,7 @@ func resolveUserMCP(home, harness string, declared []string, mobiusBin, runID, s
 				}
 			}
 		}
-		raw, err := json.Marshal(map[string]any{"mcpServers": map[string]any{"mobius": mobiusServer}})
+		raw, err := json.Marshal(map[string]any{"mcpServers": map[string]any{"mobius-outer": mobiusServer}})
 		if err != nil {
 			return resolvedMCP{}, safeError{message: "cannot configure agy fetch tools; check service settings"}
 		}
@@ -229,6 +241,128 @@ func isDisabledMCP(v any) bool {
 		return true
 	}
 	return false
+}
+
+func sanitizeCodexMCPTable(tbl map[string]any, hdrIdx, bearerIdx *int) (map[string]any, []string, error) {
+	sanitized := make(map[string]any, len(tbl))
+	for k, v := range tbl {
+		sanitized[k] = v
+	}
+
+	var extraEnv []string
+
+	// Extract env map entries into child env + env_vars list (never on argv).
+	if rawEnv, ok := sanitized["env"]; ok {
+		envMap, ok := rawEnv.(map[string]any)
+		if !ok {
+			return nil, nil, errors.New("codex mcp env must be a table")
+		}
+		envVarsSet := map[string]bool{}
+		if rawVars, hasVars := sanitized["env_vars"]; hasVars {
+			existing, err := toStringSlice(rawVars)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, ev := range existing {
+				envVarsSet[ev] = true
+			}
+		}
+		envKeys := make([]string, 0, len(envMap))
+		for k := range envMap {
+			envKeys = append(envKeys, k)
+		}
+		sort.Strings(envKeys)
+		for _, k := range envKeys {
+			val, ok := envMap[k].(string)
+			if !ok {
+				return nil, nil, errors.New("codex mcp env values must be strings")
+			}
+			extraEnv = append(extraEnv, k+"="+val)
+			envVarsSet[k] = true
+		}
+		delete(sanitized, "env")
+		if len(envVarsSet) > 0 {
+			mergedVars := make([]string, 0, len(envVarsSet))
+			for k := range envVarsSet {
+				mergedVars = append(mergedVars, k)
+			}
+			sort.Strings(mergedVars)
+			sanitized["env_vars"] = mergedVars
+		}
+	}
+
+	// Extract http_headers entries into MOBIUS_MCP_HDR_<idx> + env_http_headers.
+	if rawHdrs, ok := sanitized["http_headers"]; ok {
+		hdrMap, ok := rawHdrs.(map[string]any)
+		if !ok {
+			return nil, nil, errors.New("codex mcp http_headers must be a table")
+		}
+		mergedEnvHdrs := map[string]any{}
+		if rawEnvHdrs, hasEnvHdrs := sanitized["env_http_headers"]; hasEnvHdrs {
+			existingMap, ok := rawEnvHdrs.(map[string]any)
+			if !ok {
+				return nil, nil, errors.New("codex mcp env_http_headers must be a table")
+			}
+			for hk, hv := range existingMap {
+				mergedEnvHdrs[hk] = hv
+			}
+		}
+		hdrKeys := make([]string, 0, len(hdrMap))
+		for k := range hdrMap {
+			hdrKeys = append(hdrKeys, k)
+		}
+		sort.Strings(hdrKeys)
+		for _, hk := range hdrKeys {
+			val, ok := hdrMap[hk].(string)
+			if !ok {
+				return nil, nil, errors.New("codex mcp http_headers values must be strings")
+			}
+			*hdrIdx++
+			envName := fmt.Sprintf("MOBIUS_MCP_HDR_%d", *hdrIdx)
+			extraEnv = append(extraEnv, envName+"="+val)
+			mergedEnvHdrs[hk] = envName
+		}
+		delete(sanitized, "http_headers")
+		if len(mergedEnvHdrs) > 0 {
+			sanitized["env_http_headers"] = mergedEnvHdrs
+		}
+	}
+
+	// Extract literal bearer_token into MOBIUS_MCP_BEARER_<idx> + bearer_token_env_var.
+	if rawTok, ok := sanitized["bearer_token"]; ok {
+		tok, ok := rawTok.(string)
+		if !ok {
+			return nil, nil, errors.New("codex mcp bearer_token must be a string")
+		}
+		delete(sanitized, "bearer_token")
+		if tok != "" {
+			*bearerIdx++
+			envName := fmt.Sprintf("MOBIUS_MCP_BEARER_%d", *bearerIdx)
+			extraEnv = append(extraEnv, envName+"="+tok)
+			sanitized["bearer_token_env_var"] = envName
+		}
+	}
+
+	return sanitized, extraEnv, nil
+}
+
+func toStringSlice(v any) ([]string, error) {
+	switch xs := v.(type) {
+	case []string:
+		return xs, nil
+	case []any:
+		out := make([]string, 0, len(xs))
+		for _, item := range xs {
+			s, ok := item.(string)
+			if !ok {
+				return nil, errors.New("expected string array")
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	default:
+		return nil, errors.New("expected string array")
+	}
 }
 
 func flattenCodexMCP(prefix string, tbl map[string]any) ([]string, error) {

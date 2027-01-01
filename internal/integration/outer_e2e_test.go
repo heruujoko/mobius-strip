@@ -23,7 +23,8 @@ prompt = sys.stdin.read()
 if os.environ.get('MOBIUS_MANAGED') != '0':
  raise Exception('expected MOBIUS_MANAGED=0 in outer run, got ' + str(os.environ.get('MOBIUS_MANAGED')))
 if '--mcp-config' in sys.argv:
- servers = json.loads(sys.argv[sys.argv.index('--mcp-config')+1])['mcpServers']
+ with open(sys.argv[sys.argv.index('--mcp-config')+1]) as mf:
+  servers = json.load(mf)['mcpServers']
  source = 'clickup' if 'clickup' in servers else 'github'
  with open(os.environ['OUTER_CALLS'], 'a') as f:
   f.write('start:' + source + '\n')

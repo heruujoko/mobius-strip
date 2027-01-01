@@ -158,3 +158,94 @@ func TestIngesterFetchSuccessAndCleanup(t *testing.T) {
 		t.Fatalf("real database created: %v", err)
 	}
 }
+
+func TestNewIngesterInsertsOutsideMultiLineComments(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".mobius", "ingester")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agents := `# Ingesters
+
+## Sources
+
+<!--
+- [x] [github](github.md)
+-->
+
+## Adding a Source
+Docs here.
+`
+	agentsPath := filepath.Join(dir, "AGENTS.md")
+	if err := os.WriteFile(agentsPath, []byte(agents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := runIngester([]string{"new", "github", "--home", home}); got != 0 {
+		t.Fatalf("mobius ingester new github returned %d, want 0", got)
+	}
+	raw, err := os.ReadFile(agentsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify the new entry was inserted outside the HTML comment block by listing ingesters.
+	var listOut bytes.Buffer
+	if err := listIngesters(home, &listOut); err != nil {
+		t.Fatalf("listIngesters after new: %v\nAGENTS.md:\n%s", err, raw)
+	}
+	if !strings.Contains(listOut.String(), "github") {
+		t.Fatalf("new github source not active outside comment:\nAGENTS.md:\n%s\nlist:\n%s", raw, listOut.String())
+	}
+}
+
+func TestNewIngesterPreservesSymlinkAndFileMode(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".mobius", "ingester")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := t.TempDir()
+	targetPath := filepath.Join(targetDir, "AGENTS.md")
+	agents := "# Ingesters\n\n## Sources\n\n- [ ] [github](github.md)\n"
+	if err := os.WriteFile(targetPath, []byte(agents), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(targetPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "github.md"), []byte("---\nallowed_commands: [\"gh issue list\"]\n---\nGH\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "AGENTS.md")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := runIngester([]string{"new", "linear", "--home", home}); got != 0 {
+		t.Fatalf("mobius ingester new linear returned %d, want 0", got)
+	}
+
+	// AGENTS.md must remain a symlink pointing to targetPath.
+	linfo, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("lstat link: %v", err)
+	}
+	if linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("AGENTS.md symlink was overwritten with a regular file")
+	}
+	// Target file must contain the new entry and keep 0640 mode.
+	tinfo, err := os.Stat(targetPath)
+	if err != nil {
+		t.Fatalf("stat target: %v", err)
+	}
+	if perm := tinfo.Mode().Perm(); perm != 0o640 {
+		t.Fatalf("target mode = %o, want 0640", perm)
+	}
+	data, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "- [ ] [linear](linear.md)") {
+		t.Fatalf("target AGENTS.md missing linear entry:\n%s", data)
+	}
+}

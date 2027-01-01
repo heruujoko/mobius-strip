@@ -464,11 +464,18 @@ func matchOuterAllowToken(tok, toolName string) bool {
 }
 
 func matchMobiusTool(want, toolName string) bool {
-	return toolName == want ||
-		toolName == "mcp_mobius_"+want ||
-		toolName == "mcp__mobius__"+want ||
-		toolName == "mobius:"+want ||
-		strings.HasSuffix(toolName, ":mobius:"+want)
+	if toolName == want {
+		return true
+	}
+	for _, srv := range []string{"mobius", "mobius-outer", "mobius_outer"} {
+		if toolName == "mcp_"+srv+"_"+want ||
+			toolName == "mcp__"+srv+"__"+want ||
+			toolName == srv+":"+want ||
+			strings.HasSuffix(toolName, ":"+srv+":"+want) {
+			return true
+		}
+	}
+	return false
 }
 
 func globMatch(pattern, s string) bool {

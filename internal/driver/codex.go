@@ -46,7 +46,13 @@ func (d *CodexDriver) Spawn(ctx context.Context, spec SpawnSpec) (RunHandle, err
 	outFile := filepath.Join(tmpDir, "last-message.txt")
 	args := []string{
 		"exec",
-		"--dangerously-bypass-approvals-and-sandbox",
+		"--sandbox", "read-only",
+		"--disable", "shell_tool",
+		"--disable", "unified_exec",
+		"--disable", "browser_use",
+		"--disable", "computer_use",
+		"--disable", "apps",
+		"-c", `approval_policy="never"`,
 		"--skip-git-repo-check",
 		"--ephemeral",
 		"--ignore-user-config",

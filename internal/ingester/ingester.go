@@ -319,30 +319,40 @@ func parseAgentsSources(path string, data []byte) ([]sourceEntry, error) {
 	lines := strings.Split(content, "\n")
 
 	var (
-		entries       []sourceEntry
-		seen          = map[string]bool{}
-		foundSources  bool
-		inSources     bool
-		inFence       bool
-		fenceChar     byte
-		fenceLen      int
+		entries      []sourceEntry
+		seen         = map[string]bool{}
+		foundSources bool
+		inSources    bool
+		inFence      bool
+		inComment    bool
+		fenceChar    byte
+		fenceLen     int
 	)
 
 	for idx, raw := range lines {
 		lineNum := idx + 1
 		trimmed := strings.TrimSpace(raw)
 
-		if fc, fl, ok := matchFence(trimmed); ok {
-			if !inFence {
-				inFence = true
-				fenceChar = fc
-				fenceLen = fl
-			} else if fc == fenceChar && fl >= fenceLen && strings.TrimSpace(trimmed[fl:]) == "" {
-				inFence = false
+		if !inComment {
+			if fc, fl, ok := matchFence(trimmed); ok {
+				if !inFence {
+					inFence = true
+					fenceChar = fc
+					fenceLen = fl
+				} else if fc == fenceChar && fl >= fenceLen && strings.TrimSpace(trimmed[fl:]) == "" {
+					inFence = false
+				}
+				continue
 			}
-			continue
 		}
 		if inFence {
+			continue
+		}
+
+		cleaned, nextInComment := stripHTMLComments(raw, inComment)
+		inComment = nextInComment
+		trimmed = strings.TrimSpace(cleaned)
+		if trimmed == "" {
 			continue
 		}
 
@@ -356,9 +366,6 @@ func parseAgentsSources(path string, data []byte) ([]sourceEntry, error) {
 			continue
 		}
 		if !inSources {
-			continue
-		}
-		if trimmed == "" || strings.HasPrefix(trimmed, "<!--") {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "- [") || strings.HasPrefix(trimmed, "* [") {
@@ -392,6 +399,31 @@ func parseAgentsSources(path string, data []byte) ([]sourceEntry, error) {
 		return nil, fmt.Errorf("%s: missing \"## Sources\" section", path)
 	}
 	return entries, nil
+}
+
+func stripHTMLComments(line string, inComment bool) (string, bool) {
+	var b strings.Builder
+	rest := line
+	for len(rest) > 0 {
+		if inComment {
+			end := strings.Index(rest, "-->")
+			if end < 0 {
+				return b.String(), true
+			}
+			rest = rest[end+3:]
+			inComment = false
+			continue
+		}
+		start := strings.Index(rest, "<!--")
+		if start < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:start])
+		rest = rest[start+4:]
+		inComment = true
+	}
+	return b.String(), inComment
 }
 
 func matchFence(trimmed string) (byte, int, bool) {

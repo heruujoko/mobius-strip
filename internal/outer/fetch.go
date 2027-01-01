@@ -89,13 +89,18 @@ func (s *Service) fetch(ctx context.Context, ingCfg ingester.Config, in ingester
 		allowedTools = buildClaudeAllowedTools(hasCommands, in.MCPServers, in.AllowedTools)
 	}
 
+	extraEnv := []string{"MAX_MCP_OUTPUT_TOKENS=100000"}
+	if len(resolved.CodexExtraEnv) > 0 {
+		extraEnv = append(extraEnv, resolved.CodexExtraEnv...)
+	}
+
 	spec := driver.SpawnSpec{
 		SessionID: run.ID,
 		Harness:   harness,
 		Model:     ingCfg.Model,
 		WorkDir:   dir,
 		Stdin:     fmt.Sprintf("Ingester instructions:\n%s\n\nKnown problems (JSON):\n%s", in.Skill, data),
-		ExtraEnv:  []string{"MAX_MCP_OUTPUT_TOKENS=100000"},
+		ExtraEnv:  extraEnv,
 		Restricted: &driver.RestrictedRun{
 			SystemPrompt:    fetchSystem,
 			MCPConfig:       resolved.ClaudeMCPConfig,

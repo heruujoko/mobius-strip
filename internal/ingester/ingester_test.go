@@ -309,3 +309,75 @@ func TestSkillFrontmatterAndIsolation(t *testing.T) {
 		t.Fatalf("disabled-no-tools should be valid when disabled, got %v", disabledNoTools.Err)
 	}
 }
+
+func TestAgentsMultiLineHTMLComments(t *testing.T) {
+	t.Run("standalone_commented_out_source", func(t *testing.T) {
+		home := t.TempDir()
+		agents := `# Mobius Ingesters
+
+## Sources
+
+<!--
+- [x] [github](github.md)
+-->
+- [x] [clickup](clickup.md)
+`
+		writeIngesterFile(t, home, "ingester/AGENTS.md", agents)
+		writeIngesterFile(t, home, "ingester/clickup.md", "---\nmcp_servers: [\"clickup\"]\n---\nClickUp\n")
+
+		_, list, err := Load(home)
+		if err != nil {
+			t.Fatalf("Load with standalone multiline comment: %v", err)
+		}
+		if len(list) != 1 || list[0].Name != "clickup" || !list[0].Enabled {
+			t.Fatalf("expected only clickup, got %+v", list)
+		}
+	})
+
+	t.Run("commented_duplicate_alongside_active_source_and_trailing_after_close", func(t *testing.T) {
+		home := t.TempDir()
+		agents := `# Mobius Ingesters
+
+## Sources
+
+<!--
+- [x] [github](github.md)
+-->
+- [x] [github](github.md)
+<!--
+ignored line
+--> - [x] [linear](linear.md)
+
+` + "```markdown" + `
+<!-- unclosed comment inside fence must be ignored
+` + "```" + `
+
+- [ ] [clickup](clickup.md)
+`
+		writeIngesterFile(t, home, "ingester/AGENTS.md", agents)
+		writeIngesterFile(t, home, "ingester/github.md", "---\nallowed_commands: [\"gh issue list\"]\n---\nGitHub\n")
+		writeIngesterFile(t, home, "ingester/linear.md", "---\nmcp_servers: [\"linear\"]\n---\nLinear\n")
+		writeIngesterFile(t, home, "ingester/clickup.md", "---\nmcp_servers: [\"clickup\"]\n---\nClickUp\n")
+
+		_, list, err := Load(home)
+		if err != nil {
+			t.Fatalf("Load with multiline comments + active source: %v", err)
+		}
+		if len(list) != 3 {
+			t.Fatalf("expected 3 sources, got %d: %+v", len(list), list)
+		}
+		want := []struct {
+			name    string
+			enabled bool
+		}{
+			{"github", true},
+			{"linear", true},
+			{"clickup", false},
+		}
+		for i, w := range want {
+			if list[i].Name != w.name || list[i].Enabled != w.enabled {
+				t.Fatalf("slot %d = %+v, want %+v", i, list[i], w)
+			}
+		}
+	})
+}
