@@ -63,6 +63,9 @@ export default class Mobius extends View {
     this.selected = null;
     this.last = null; // the card opened last, to find it again in the list
     this.scroll = ScrollHandle.new(); // keeps the place in the list behind the details
+    this.loading = false;
+    this.loadAgain = false;
+    this.loadSeq = 0;
     this.selectedProjectId = ""; // "" = default Loops board, else project ID
     this.loopsExpanded = true;
     this.projectForm = null; // { mode: "create"|"edit", projectId, name, description, projectMode, saving, error }
@@ -136,35 +139,53 @@ export default class Mobius extends View {
     ].join("|");
   }
 
-  load(cx) {
-    if (this.loading) return;
+  load(cx, force = false) {
+    if (force) this.loadSeq++;
+    if (this.loading) {
+      if (force) this.loadAgain = true;
+      return;
+    }
     this.loading = true;
+    const seq = ++this.loadSeq;
     cx.spawn(async cx => {
       const before = this.problem && explain(this.problem, MOBIUS);
       let data = this.data;
+      let nextProblem = null;
       try {
         data = await mobius();
-        this.problem = null;
       } catch (error) {
-        this.problem = asProblem(error);
+        nextProblem = asProblem(error);
       } finally {
         this.loading = false;
       }
+      if (seq !== this.loadSeq) {
+        if (this.loadAgain) {
+          this.loadAgain = false;
+          this.load(cx);
+        }
+        return;
+      }
+      this.problem = nextProblem;
       const after = this.problem && explain(this.problem, MOBIUS);
       const rec = reconcilePending(this.pending, data.settings, data.board, Date.now(), STALE_MS);
       this.pending = rec.pending;
-      if (data.raw === this.data.raw && after === before && !rec.changed) return;
-      this.data = data;
-      if (this.selectedProjectId && !projectById(this.data.board, this.selectedProjectId)) {
-        this.selectedProjectId = "";
-        this.confirmDeleteProjectId = null;
+      if (data.raw !== this.data.raw || after !== before || rec.changed) {
+        this.data = data;
+        if (this.selectedProjectId && !projectById(this.data.board, this.selectedProjectId)) {
+          this.selectedProjectId = "";
+          this.confirmDeleteProjectId = null;
+        }
+        if (this.projectForm?.mode === "edit" && !projectById(this.data.board, this.projectForm.projectId)) {
+          this.projectForm = null;
+        }
+        if (!this.card()) this.selected = null;
+        this.syncInputs();
+        cx.notify();
       }
-      if (this.projectForm?.mode === "edit" && !projectById(this.data.board, this.projectForm.projectId)) {
-        this.projectForm = null;
+      if (this.loadAgain) {
+        this.loadAgain = false;
+        this.load(cx);
       }
-      if (!this.card()) this.selected = null;
-      this.syncInputs();
-      cx.notify();
     });
   }
 
@@ -189,7 +210,7 @@ export default class Mobius extends View {
         this.starting.delete(id);
       }
       this.showMessage(message, duration, cx);
-      this.load(cx);
+      this.load(cx, true);
     });
   }
 
@@ -276,7 +297,7 @@ export default class Mobius extends View {
         if (isCreate && res?.project?.id) this.selectedProjectId = res.project.id;
         this.syncInputs();
         this.showMessage({ text: isCreate ? `Created project ${name}.` : `Updated project ${name}.`, bad: false }, 5000, cx);
-        this.load(cx);
+        this.load(cx, true);
       } catch (error) {
         if (this.projectForm === form) {
           form.saving = false;
@@ -305,7 +326,7 @@ export default class Mobius extends View {
         this.projectBusy = false;
       }
       this.showMessage(message, duration, cx);
-      this.load(cx);
+      this.load(cx, true);
     });
   }
 
@@ -329,7 +350,7 @@ export default class Mobius extends View {
         this.projectBusy = false;
       }
       this.showMessage(message, duration, cx);
-      this.load(cx);
+      this.load(cx, true);
     });
   }
 
@@ -352,7 +373,7 @@ export default class Mobius extends View {
         this.projectBusy = false;
       }
       this.showMessage(message, duration, cx);
-      this.load(cx);
+      this.load(cx, true);
     });
   }
 
@@ -373,7 +394,7 @@ export default class Mobius extends View {
         this.projectBusy = false;
       }
       this.showMessage(message, duration, cx);
-      this.load(cx);
+      this.load(cx, true);
     });
   }
 
@@ -563,7 +584,7 @@ export default class Mobius extends View {
         this.pending = rec.pending;
         cx.notify();
       });
-      this.load(cx);
+      this.load(cx, true);
     });
   }
 

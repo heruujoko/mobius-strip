@@ -346,6 +346,57 @@ const tests = {
     assert.equal(view.selectedProjectId, "", "falls back to Loops after delete");
   },
 
+  async "stale in-flight poll does not reset newly created project and queues a fresh load"() {
+    const b = board(), s = settings();
+    let finishStalePoll = null;
+    let boardReads = 0;
+    app.exec = args => {
+      if (args.includes("--create-project")) {
+        const created = { id: "proj_race", name: "Race Safe", description: "Created during poll", mode: "inherit", card_count: 0 };
+        b.projects.push(created);
+        return Promise.resolve({ code: 0, stdout: JSON.stringify({ ok: true, project: created }), stderr: "" });
+      }
+      boardReads++;
+      if (boardReads === 2) {
+        // Snapshot pre-mutation board with a minor change so raw differs from initial load.
+        const staleBoard = structuredClone(b);
+        staleBoard.columns[0].cards[0].title = "Stale title";
+        const stalePayload = JSON.stringify({ board: staleBoard, settings: s });
+        return new Promise(resolve => {
+          finishStalePoll = () => resolve({ code: 0, stdout: stalePayload, stderr: "" });
+        });
+      }
+      return Promise.resolve({ code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" });
+    };
+
+    const view = start({ exec: app.exec });
+    await settle();
+    assert.equal(boardReads, 1);
+
+    // Start a periodic background poll that stays in flight.
+    for (const t of app.timers) if (t.every) t.run(cx);
+    assert.equal(boardReads, 2);
+    assert.ok(finishStalePoll, "background poll is in flight");
+
+    // While the poll is in flight, create a new project.
+    call(view, "project-create-btn", "on_click");
+    findInput(view, "project.name").type("Race Safe");
+    findInput(view, "project.description").type("Created during poll");
+    call(view, "project-form-save", "on_click");
+    await settle();
+    assert.equal(view.selectedProjectId, "proj_race", "selected newly created project");
+    assert.equal(boardReads, 2, "does not overlap while stale poll is still in flight");
+
+    // Now the stale pre-mutation poll resolves (without proj_race).
+    // It must be discarded, must NOT reset selectedProjectId, and must trigger a follow-up load.
+    finishStalePoll();
+    await settle();
+    assert.equal(boardReads, 3, "queued follow-up load ran after stale poll finished");
+    assert.equal(view.selectedProjectId, "proj_race", "stale poll did not kick back to Loops");
+    has(view, "Race Safe", "Created during poll");
+    lacks(view, "Cards vanish", "Stale title");
+  },
+
   async "assigns card board in details and respects FREEZE locks"() {
     const b = board(), s = settings();
     const calls = [];

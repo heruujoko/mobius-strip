@@ -21,7 +21,7 @@ const PROJECT_MODES = [
 let board = null, boardJSON = '', selected = null, token = '', requestingToken = false, authCanceled = false, offline = false, runMessage = '';
 let page = 'loops', selectedProjectId = '', loopsExpanded = true, confirmDeleteProjectId = null, editingProjectId = '', projectBusy = false;
 let settings = null, settingsJSON = '', running = new Set();
-let pollPending = false, settingsPending = false, runMessageTimer = null, runRequest = 0;
+let pollPending = false, pollQueued = false, pollSeq = 0, settingsPending = false, runMessageTimer = null, runRequest = 0;
 
 const innerNames = ['TODO', 'IN PROGRESS', 'IN REVIEW', 'READY', 'DONE'];
 for (const name of innerNames) {
@@ -101,7 +101,7 @@ $('token-form').addEventListener('submit', event => {
   requestingToken = false;
   authCanceled = false;
   $('token-dialog').close();
-  poll();
+  poll(true);
   if (page === 'settings' || page === 'ingesters') loadSettings();
 });
 $('token-cancel').addEventListener('click', () => { requestingToken = false; authCanceled = true; $('token-dialog').close(); notice(); });
@@ -491,7 +491,7 @@ $('project-form').addEventListener('submit', async event => {
       showRunMessage(`Created project ${name}.`, 5000);
     }
     $('project-dialog').close();
-    poll();
+    poll(true);
   } catch (error) {
     errEl.textContent = error.message;
     errEl.hidden = false;
@@ -517,7 +517,7 @@ async function updateProjectMode(project, mode) {
   } finally {
     projectBusy = false;
     renderProjectBar();
-    poll();
+    poll(true);
   }
 }
 
@@ -536,7 +536,7 @@ async function deleteProject(project) {
   } finally {
     projectBusy = false;
     renderProjectBar();
-    poll();
+    poll(true);
   }
 }
 
@@ -556,7 +556,7 @@ async function repopulateProject(project) {
   } finally {
     projectBusy = false;
     renderProjectBar();
-    poll();
+    poll(true);
   }
 }
 
@@ -577,7 +577,7 @@ async function assignCardProject(cardId, projectId) {
   } finally {
     projectBusy = false;
     renderDetails();
-    poll();
+    poll(true);
   }
 }
 
@@ -599,7 +599,7 @@ async function run(name) {
   } finally {
     running.delete(name);
     renderStatuses();
-    poll();
+    poll(true);
   }
 }
 
@@ -610,11 +610,17 @@ function showRunMessage(message, duration) {
   runMessageTimer = setTimeout(() => { runMessage = ''; notice(); }, duration);
 }
 
-async function poll() {
-  if (pollPending) return;
+async function poll(force = false) {
+  if (force) pollSeq++;
+  if (pollPending) {
+    if (force) pollQueued = true;
+    return;
+  }
   pollPending = true;
+  const seq = ++pollSeq;
   try {
     const data = await api('/v1/outer/board');
+    if (seq !== pollSeq) return;
     const json = JSON.stringify(data);
     offline = false;
     if (json !== boardJSON) {
@@ -625,10 +631,15 @@ async function poll() {
       notice();
     }
   } catch (error) {
+    if (seq !== pollSeq) return;
     if (error.message !== 'Authentication required.') offline = true;
     notice();
   } finally {
     pollPending = false;
+    if (pollQueued) {
+      pollQueued = false;
+      poll();
+    }
   }
 }
 
