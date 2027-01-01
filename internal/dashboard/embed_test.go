@@ -29,7 +29,7 @@ func TestAssetsAndSecurityHeaders(t *testing.T) {
 				if strings.Contains(s, "<style") || strings.Contains(s, "<script>") || strings.Contains(s, " style=") {
 					t.Error("inline style or script")
 				}
-				for _, want := range []string{"OUTER", "ingesters-nav", "projects-tree", "create-project-btn", "project-dialog", "project-form", "Ingesters", "Loops", "Settings"} {
+				for _, want := range []string{"<h2>Board</h2>", "OUTER", "ingesters-nav", "projects-tree", "create-project-btn", "project-dialog", "project-form", "Ingesters", "Loops", "Settings"} {
 					if !strings.Contains(s, want) {
 						t.Errorf("missing expected string %q in index.html", want)
 					}
