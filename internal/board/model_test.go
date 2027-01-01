@@ -25,12 +25,14 @@ var testNow = time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 
 // fakeAPI is a daemon whose answers a test can change.
 type fakeAPI struct {
-	mu       sync.Mutex
-	board    outer.Board
-	settings outer.SettingsView
-	down     bool
-	runs     []string
-	runError string
+	mu          sync.Mutex
+	board       outer.Board
+	settings    outer.SettingsView
+	down        bool
+	runs        []string
+	runError    string
+	assigns     []string
+	repopulates []string
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -40,6 +42,26 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler) // drops the connection
 	}
 	switch {
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/repopulate"):
+		f.repopulates = append(f.repopulates, r.URL.Path)
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/outer/cards/"):
+		var body struct {
+			ProjectID string `json:"project_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.assigns = append(f.assigns, r.URL.Path+"="+body.ProjectID)
+		cardID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/outer/cards/"), "/project")
+		for i := range f.board.Columns {
+			for j := range f.board.Columns[i].Cards {
+				if f.board.Columns[i].Cards[j].ID == cardID {
+					f.board.Columns[i].Cards[j].ProjectID = body.ProjectID
+					f.board.Columns[i].Cards[j].ProjectManual = true
+				}
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 	case r.Method == http.MethodPost:
 		f.runs = append(f.runs, r.URL.Path)
 		if f.runError != "" {
@@ -175,15 +197,19 @@ func TestBoardShowsCardsAndStatus(t *testing.T) {
 	m := newModel(t, newFakeAPI())
 	wantText(t, m, "Loading")
 	finish(m, m.poll())
-	wantText(t, m, "github", "Waiting", "in 5 min", "success · 3 found · $0.12 · 2 hr ago",
-		"Outer 1/3", "> P0 Login broken", "acme/app#1", "P2 Slow page", "Ungraded · acme/app#3", "TODO", "Inner loop not built", "q quit")
+	wantText(t, m, "[Loops]", "Ingesters", "Settings",
+		"OUTER 1/3", "> P0 Login broken", "acme/app#1", "P2 Slow page", "Ungraded · acme/app#3", "TODO", "Inner loop not built", "q quit")
+	// Ingester status rows now live on the dedicated Ingesters tab.
+	finish(m, press(m, "tab"))
+	wantText(t, m, "[Ingesters]", "github", "Waiting", "in 5 min", "success · 3 found · $0.12 · 2 hr ago",
+		"Skills folder: /home/a/.mobius/ingester", "File: github.md", "Allowed commands", "gh issue list", "File: clickup.md", "MCP servers", "clickup")
 }
 
 func TestDetails(t *testing.T) {
 	m := newModel(t, newFakeAPI())
 	finish(m, m.poll())
 	press(m, "down", "enter")
-	wantText(t, m, "Card details", "Slow page", "P2 · Reason 2", "https://github.com/acme/app/issues/2", "Body of 2", "esc back")
+	wantText(t, m, "Card details", "Slow page", "Board", "Loops", "P2 · Reason 2", "https://github.com/acme/app/issues/2", "Body of 2", "esc back")
 	if isQuit(press(m, "esc")) || m.details {
 		t.Error("esc must go back to the board")
 	}
@@ -197,17 +223,66 @@ func TestSettingsPage(t *testing.T) {
 	m := newModel(t, newFakeAPI())
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 60})
 	finish(m, m.poll())
-	finish(m, press(m, "tab"))
+	finish(m, press(m, "tab")) // Loops -> Ingesters
+	finish(m, press(m, "tab")) // Ingesters -> Settings
 	wantText(t, m, "[Settings]", "Read only", "/home/a/.mobius", "Grading model: sonnet", "API token set: No",
 		"Harness: codex", "Model: gpt-5.4", "Schedule: 15m0s", "Skills folder: /home/a/.mobius/ingester",
-		"File: github.md", "Allowed commands", "gh issue list", "File: clickup.md", "MCP servers", "clickup",
-		"Ingester instructions · Default", "Read issues", "P0 is urgent")
+		"P0 is urgent")
 	if got := screen(t, m); strings.Contains(got, "Run time limit") || strings.Contains(got, "Max runs per hour") {
 		t.Errorf("removed limit shown in settings:\n%s", got)
 	}
 	if isQuit(press(m, "esc")) || m.page != loopsPage {
 		t.Error("esc must go back to the board")
 	}
+}
+
+func TestProjectsSwitchMoveAndRepopulate(t *testing.T) {
+	api := newFakeAPI()
+	api.board.Projects = []outer.ProjectSummary{
+		{ID: "proj_bill", Name: "Billing", Description: "Payments", Mode: domain.ProjectModeInherit, CardCount: 1},
+		{ID: "proj_old", Name: "Legacy", Description: "Archive", Mode: domain.ProjectModeFreeze, CardCount: 0},
+	}
+	api.board.Columns[0].Cards[1].ProjectID = "proj_bill"
+	m := newModel(t, api)
+	finish(m, m.poll())
+
+	// Loops shows only uncategorized cards (cards 1 and 3).
+	wantText(t, m, "OUTER 1/2", "Login broken")
+	if strings.Contains(screen(t, m), "Slow page") {
+		t.Fatal("Loops board should only show uncategorized cards")
+	}
+
+	// Switch to Billing project via ']'.
+	press(m, "]")
+	wantText(t, m, "Billing", "INHERIT", "OUTER 1/1", "Slow page")
+
+	// Repopulate on active project via 'P'.
+	finish(m, press(m, "P"))
+	wantText(t, m, "Repopulate requested.")
+	if len(api.repopulates) != 1 || api.repopulates[0] != "/v1/outer/projects/proj_bill/repopulate" {
+		t.Fatalf("repopulates = %v", api.repopulates)
+	}
+
+	// Move card 2 back to Loops via 'm' inside details.
+	press(m, "enter")
+	wantText(t, m, "Board", "Billing")
+	finish(m, press(m, "m"))
+	if len(api.assigns) != 1 || api.assigns[0] != "/v1/outer/cards/2/project=" {
+		t.Fatalf("assigns = %v", api.assigns)
+	}
+
+	// Switch to Legacy (FREEZE) project and verify P refuses to call API.
+	press(m, "esc", "]")
+	wantText(t, m, "Legacy", "FREEZE", "OUTER 0")
+	press(m, "P")
+	wantText(t, m, "frozen")
+	if len(api.repopulates) != 1 {
+		t.Fatalf("frozen project triggered repopulate: %v", api.repopulates)
+	}
+
+	// Switch back to Loops via '[' '['.
+	press(m, "[", "[")
+	wantText(t, m, "OUTER 1/3", "Slow page")
 }
 
 func TestQuitKeys(t *testing.T) {
@@ -326,6 +401,8 @@ func TestDaemonStopsAndReturns(t *testing.T) {
 	wantText(t, m, "Daemon unreachable", "mobius outer", "mobius service install")
 	finish(m, press(m, "tab"))
 	wantText(t, m, "Daemon unreachable", "mobius outer")
+	finish(m, press(m, "tab"))
+	wantText(t, m, "Daemon unreachable", "mobius outer")
 	press(m, "tab")
 	api.change(func() { api.down = false })
 	finish(m, m.poll())
@@ -399,7 +476,7 @@ func TestScrolling(t *testing.T) {
 	m := newModel(t, api)
 	finish(m, m.poll())
 	press(m, "end")
-	wantText(t, m, "> P3 More 49", "Outer 53/53")
+	wantText(t, m, "> P3 More 49", "OUTER 53/53")
 	press(m, "home", "enter", "end")
 	wantText(t, m, "THE END")
 	top := m.detailsTop
@@ -444,8 +521,8 @@ func TestEveryPageAtEverySize(t *testing.T) {
 		if m.board == nil || m.settings == nil {
 			t.Fatal(m.boardErr, m.settingsErr)
 		}
-		for _, keys := range [][]string{nil, {"right"}, {"right", "right", "right", "right", "right"}, {"enter"}, {"enter", "end"}, {"o"}, {"r"}, {"r", "down"}, {"tab"}, {"tab", "end"}} {
-			m.page, m.details, m.picking, m.column, m.message, m.polling = loopsPage, false, false, 0, "", false
+		for _, keys := range [][]string{nil, {"]"}, {"]", "enter"}, {"right"}, {"right", "right", "right", "right", "right"}, {"enter"}, {"enter", "end"}, {"o"}, {"r"}, {"r", "down"}, {"tab"}, {"tab", "end"}, {"tab", "tab"}, {"tab", "tab", "end"}} {
+			m.page, m.details, m.picking, m.column, m.projectID, m.message, m.polling = loopsPage, false, false, 0, "", "", false
 			press(m, keys...)
 			for _, size := range sizes {
 				m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
@@ -480,7 +557,7 @@ func TestWideScreenShowsAllColumns(t *testing.T) {
 	wantText(t, m, append([]string{}, columns...)...)
 	m.Update(tea.WindowSizeMsg{Width: 40, Height: 12})
 	press(m, "right", "right", "right", "right", "right", "right")
-	wantText(t, m, "Done", "Inner loop not built")
+	wantText(t, m, "DONE", "Inner loop not built")
 	press(m, "left", "left", "left", "left", "left", "left")
 	wantText(t, m, "P0 Login broken")
 }
@@ -523,7 +600,7 @@ func TestProgram(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	waitFor("Outer 1/2")
+	waitFor("OUTER 1/1")
 	io.WriteString(keys, "\r")
 	waitFor("Card details")
 	io.WriteString(keys, "q")
@@ -546,6 +623,7 @@ func TestDisabledAndQueuedStates(t *testing.T) {
 	}
 	m := newModel(t, api)
 	finish(m, m.poll())
+	finish(m, press(m, "tab"))
 	wantText(t, m, "a  Disabled  Next run", "b  Failed (disabled)", "c  Queued  Next run")
 	if !busy(api.board.Ingesters[2]) {
 		t.Fatal("queued state should be treated as busy")

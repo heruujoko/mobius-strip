@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/heruujoko/mobius-strip/internal/domain"
 	"github.com/heruujoko/mobius-strip/internal/outer"
 )
 
@@ -152,6 +153,9 @@ func hostileAPI(w http.ResponseWriter, r *http.Request) {
 	var b outer.Board
 	fill(reflect.ValueOf(&b).Elem())
 	b.Columns[0].ID = "outer"
+	// Keep Card[0] on Loops (ProjectID="") so TUI tests open hostile details on Loops,
+	// while Card[1] retains hostile ProjectID so TestEveryFieldIsCleaned verifies cleaning it.
+	b.Columns[0].Cards[0].ProjectID = ""
 	json.NewEncoder(w).Encode(b)
 }
 
@@ -181,11 +185,17 @@ func TestOnlyLongTextsKeepLineBreaks(t *testing.T) {
 			io.WriteString(w, `{"ingester":{"model":"a\nb","harness":"a\nb"},"ingesters":[{"skill":"a\nb","file":"a\nb"}],"grading":{"text":"a\nb"}}`)
 			return
 		}
-		io.WriteString(w, `{"columns":[{"id":"outer","cards":[{"title":"a\nb","body":"a\nb","grade_reason":"a\nb"}]}]}`)
+		io.WriteString(w, `{"columns":[{"id":"outer","cards":[{"title":"a\nb","body":"a\nb","grade_reason":"a\nb","project_id":"p\n1"}]}],"projects":[{"id":"p\n1","name":"a\nb","description":"a\nb","mode":"a\nb"}],"repopulate":{"last_error":"a\nb"}}`)
 	})
 	b, _ := c.Board(context.Background())
-	if card := b.Columns[0].Cards[0]; card.Title != "a b" || card.Body != "a\nb" || card.GradeReason != "a b" {
+	if card := b.Columns[0].Cards[0]; card.Title != "a b" || card.Body != "a\nb" || card.GradeReason != "a b" || card.ProjectID != "p 1" {
 		t.Errorf("card %+v", card)
+	}
+	if len(b.Projects) != 1 || b.Projects[0].Name != "a b" || b.Projects[0].Description != "a\nb" || b.Projects[0].ID != "p 1" || string(b.Projects[0].Mode) != "a b" {
+		t.Errorf("projects %+v", b.Projects)
+	}
+	if b.Repopulate.LastError != "a b" {
+		t.Errorf("repopulate %+v", b.Repopulate)
 	}
 	s, _ := c.Settings(context.Background())
 	if in := s.Ingesters[0]; in.Skill != "a\nb" || in.File != "a b" || s.Ingester.Model != "a b" || s.Ingester.Harness != "a b" || s.Grading.Text != "a\nb" {
@@ -342,5 +352,72 @@ func TestErrorKind(t *testing.T) {
 	c.base.Host = "127.0.0.1:1"
 	if _, err = c.Board(context.Background()); ErrorKind(err) != "unreachable" {
 		t.Errorf("a closed port is %q", ErrorKind(err))
+	}
+}
+
+func TestProjectClientRequests(t *testing.T) {
+	var calls []string
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		calls = append(calls, strings.Join([]string{r.Method, r.URL.Path, r.Header.Get("Content-Type"), strings.TrimSpace(string(body))}, "|"))
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/outer/projects":
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"id":"proj_1","name":"Bill\u001b[31ming","description":"Line1\nLine2","mode":"inherit"}`)
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/outer/projects/proj_1":
+			io.WriteString(w, `{"id":"proj_1","name":"Billing","description":"Updated","mode":"freeze"}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/outer/projects/proj_1":
+			io.WriteString(w, `{"ok":true}`)
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/outer/cards/sig_1/project":
+			io.WriteString(w, `{"ok":true}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/repopulate"):
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"ok":true}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	ctx := context.Background()
+	p, err := c.CreateProject(ctx, "Billing", "Line1\nLine2", domain.ProjectModeInherit)
+	if err != nil || p.ID != "proj_1" || p.Name != "Billing" || p.Description != "Line1\nLine2" {
+		t.Fatalf("CreateProject: %+v %v", p, err)
+	}
+	mode := domain.ProjectModeFreeze
+	updated, err := c.UpdateProject(ctx, "proj_1", nil, nil, &mode)
+	if err != nil || updated.Mode != domain.ProjectModeFreeze {
+		t.Fatalf("UpdateProject: %+v %v", updated, err)
+	}
+	if err := c.AssignCardProject(ctx, "sig_1", "proj_1"); err != nil {
+		t.Fatalf("AssignCardProject: %v", err)
+	}
+	if err := c.Repopulate(ctx, "proj_1"); err != nil {
+		t.Fatalf("Repopulate(proj_1): %v", err)
+	}
+	if err := c.Repopulate(ctx, ""); err != nil {
+		t.Fatalf("Repopulate(all): %v", err)
+	}
+	if err := c.DeleteProject(ctx, "proj_1"); err != nil {
+		t.Fatalf("DeleteProject: %v", err)
+	}
+	if len(calls) != 6 {
+		t.Fatalf("calls = %v", calls)
+	}
+	if !strings.HasPrefix(calls[0], "POST|/v1/outer/projects|application/json|") {
+		t.Errorf("call[0] = %q", calls[0])
+	}
+	if !strings.HasPrefix(calls[1], "PATCH|/v1/outer/projects/proj_1|application/json|") {
+		t.Errorf("call[1] = %q", calls[1])
+	}
+	if !strings.HasPrefix(calls[2], "PATCH|/v1/outer/cards/sig_1/project|application/json|") {
+		t.Errorf("call[2] = %q", calls[2])
+	}
+	if !strings.HasPrefix(calls[3], "POST|/v1/outer/projects/proj_1/repopulate|application/json|") {
+		t.Errorf("call[3] = %q", calls[3])
+	}
+	if !strings.HasPrefix(calls[4], "POST|/v1/outer/repopulate|application/json|") {
+		t.Errorf("call[4] = %q", calls[4])
+	}
+	if calls[5] != "DELETE|/v1/outer/projects/proj_1||" {
+		t.Errorf("call[5] = %q", calls[5])
 	}
 }

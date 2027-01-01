@@ -12,11 +12,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/heruujoko/mobius-strip/internal/domain"
 	"github.com/heruujoko/mobius-strip/internal/outer"
 )
 
 // columns are the steps of the whole loop. Only the first one has cards.
-var columns = []string{"Outer", "TODO", "In progress", "In review", "Ready", "Done"}
+var columns = []string{"OUTER", "TODO", "IN PROGRESS", "IN REVIEW", "READY", "DONE"}
 
 const (
 	columnWidth   = 24 // narrowest useful column
@@ -75,7 +76,7 @@ func (m *Model) bodyHeight() int {
 }
 
 func (m *Model) header() string {
-	tabs := []string{" Loops ", " Settings "}
+	tabs := []string{" Loops ", " Ingesters ", " Settings "}
 	for i := range tabs {
 		if page(i) == m.page {
 			tabs[i] = reverse.Render("[" + strings.TrimSpace(tabs[i]) + "]")
@@ -132,14 +133,16 @@ func (m *Model) configDir() string {
 }
 
 func (m *Model) footer() []string {
-	keys := []string{"arrows/hjkl move", "enter details", "o open", "r run now", "tab settings", "esc/q quit"}
+	keys := []string{"arrows/hjkl move", "[/] boards", "enter details", "m assign", "P repopulate", "o open", "r run now", "tab next tab", "esc/q quit"}
 	switch {
 	case m.picking:
 		keys = []string{"up/down choose", "enter run", "esc cancel", "q quit"}
+	case m.page == ingestersPage:
+		keys = []string{"up/down scroll", "r run now", "tab settings", "esc loops", "q quit"}
 	case m.page == settingsPage:
 		keys = []string{"up/down scroll", "tab loops", "esc back", "q quit"}
 	case m.details:
-		keys = []string{"up/down scroll", "o open source", "r run now", "tab settings", "esc back", "q quit"}
+		keys = []string{"up/down scroll", "m move board", "o open source", "r run now", "tab next tab", "esc back", "q quit"}
 	}
 	var out []string
 	line := ""
@@ -163,6 +166,8 @@ func (m *Model) body(height int) []string {
 	switch {
 	case m.picking:
 		return m.picker(height)
+	case m.page == ingestersPage:
+		return m.scrollBox("Ingesters", m.ingestersLines(), m.ingestersTop, height)
 	case m.page == settingsPage:
 		return m.scrollBox("Settings", m.settingsLines(), m.settingTop, height)
 	case m.board == nil:
@@ -170,8 +175,51 @@ func (m *Model) body(height int) []string {
 	case m.details:
 		return m.scrollBox("Card details", m.detailLines(), m.detailsTop, height)
 	}
-	statuses := m.statuses(max(1, (height-8)/2))
-	return append(statuses, m.columns(height-len(statuses))...)
+	var top []string
+	if height >= 4 {
+		if bar := m.projectBar(); bar != "" {
+			top = append(top, bar)
+		}
+	}
+	return append(top, m.columns(height-len(top))...)
+}
+
+func (m *Model) projectBar() string {
+	if m.board == nil {
+		return ""
+	}
+	if len(m.board.Projects) == 0 && !m.board.Repopulate.Running && !m.board.Repopulate.Queued && m.board.Repopulate.LastError == "" {
+		return ""
+	}
+	var parts []string
+	if p := m.projectByID(m.projectID); p != nil {
+		parts = append(parts, accent.Render("Project: "+p.Name), bold.Render("["+projectModeLabel(p.Mode)+"]"))
+		if desc := strings.TrimSpace(strings.ReplaceAll(p.Description, "\n", " ")); desc != "" {
+			parts = append(parts, faint.Render(desc))
+		}
+	} else {
+		parts = append(parts, accent.Render("Board: Loops"), faint.Render(fmt.Sprintf("%d projects", len(m.board.Projects))))
+	}
+	switch {
+	case m.board.Repopulate.Running:
+		parts = append(parts, attn.Render("Repopulating…"))
+	case m.board.Repopulate.Queued:
+		parts = append(parts, attn.Render("Repopulate queued"))
+	case m.board.Repopulate.LastError != "":
+		parts = append(parts, failure.Render("Repopulate error: "+m.board.Repopulate.LastError))
+	}
+	return strings.Join(parts, "  ")
+}
+
+func projectModeLabel(mode domain.ProjectMode) string {
+	switch mode {
+	case domain.ProjectModeIngestOnly:
+		return "INGEST ONLY"
+	case domain.ProjectModeFreeze:
+		return "FREEZE"
+	default:
+		return "INHERIT"
+	}
 }
 
 // waitingLines explains why there is nothing to show yet.
@@ -198,6 +246,9 @@ func (m *Model) clampScroll() {
 	visible := m.bodyHeight() - 2
 	if m.details && m.board != nil {
 		m.detailsTop = max(0, min(m.detailsTop, len(m.detailLines())-visible))
+	}
+	if m.page == ingestersPage {
+		m.ingestersTop = max(0, min(m.ingestersTop, len(m.ingestersLines())-visible))
 	}
 	if m.page == settingsPage {
 		m.settingTop = max(0, min(m.settingTop, len(m.settingsLines())-visible))
@@ -298,7 +349,7 @@ func (m *Model) columns(height int) []string {
 func (m *Model) outerColumn(width, height int) (string, []string) {
 	cards := m.cards()
 	if len(cards) == 0 {
-		return "Outer 0", m.wrap("Nothing found yet.", width)
+		return "OUTER 0", m.wrap("Nothing found yet.", width)
 	}
 	perPage := max(1, height/2)
 	first := m.card / perPage * perPage
@@ -322,7 +373,7 @@ func (m *Model) outerColumn(width, height int) (string, []string) {
 		}
 		lines = append(lines, faint.Render("     "+ref))
 	}
-	return fmt.Sprintf("Outer %d/%d", m.card+1, len(cards)), lines
+	return fmt.Sprintf("OUTER %d/%d", m.card+1, len(cards)), lines
 }
 
 func (m *Model) detailLines() []string {
@@ -333,6 +384,17 @@ func (m *Model) detailLines() []string {
 	w := m.textWidth()
 	out := styled(bold, m.wrap(cardTitle(*c), w))
 	out = append(out, m.wrap(c.SourceRef, w)...)
+	boardName := "Loops"
+	if p := m.projectByID(c.ProjectID); p != nil {
+		boardName = p.Name + " (" + projectModeLabel(p.Mode) + ")"
+	} else if c.ProjectID != "" {
+		boardName = c.ProjectID
+	}
+	if c.ProjectManual {
+		boardName += " · manual"
+	}
+	out = append(out, "", accent.Render("Board"))
+	out = append(out, m.wrap(boardName, w)...)
 	grade := gradeName(*c)
 	reason := ""
 	if c.GradeReason != "" {
@@ -352,6 +414,61 @@ func (m *Model) detailLines() []string {
 		body = "No description."
 	}
 	return append(out, m.wrap(body, w)...)
+}
+
+func (m *Model) ingestersLines() []string {
+	w := m.textWidth()
+	if m.board == nil {
+		return m.waitingLines()
+	}
+	var out []string
+	heading := func(text string) {
+		if len(out) > 0 {
+			out = append(out, "")
+		}
+		out = append(out, styled(accent, m.wrap(text, w))...)
+	}
+	setting := func(label, value string) {
+		if value == "" {
+			value = "—"
+		}
+		out = append(out, m.wrap(label+": "+value, w)...)
+	}
+	block := func(label, text string) {
+		out = append(out, styled(bold, m.wrap(label, w))...)
+		for _, line := range m.wrap(text, w-2) {
+			out = append(out, "  "+line)
+		}
+	}
+	heading("Ingester status")
+	if len(m.board.Ingesters) == 0 {
+		out = append(out, m.wrap("No ingesters configured.", w)...)
+	} else {
+		out = append(out, m.statuses(1<<30)...)
+	}
+	if s := m.settings; s != nil {
+		heading("Skills")
+		setting("Skills folder", s.Ingester.Dir)
+		for _, in := range s.Ingesters {
+			heading(in.Name)
+			setting("Enabled", yesNo(in.Enabled))
+			setting("File", in.File)
+			if in.Error != "" {
+				out = append(out, styled(failure, m.wrap("Error: "+in.Error, w))...)
+			}
+			if len(in.AllowedCommands) > 0 {
+				block("Allowed commands", strings.Join(in.AllowedCommands, "\n"))
+			}
+			if len(in.MCPServers) > 0 {
+				block("MCP servers", strings.Join(in.MCPServers, "\n"))
+			}
+			if len(in.AllowedTools) > 0 {
+				block("Allowed tools", strings.Join(in.AllowedTools, "\n"))
+			}
+			block("Ingester instructions · "+sourceName(in.SkillSource), in.Skill)
+		}
+	}
+	return out
 }
 
 func (m *Model) settingsLines() []string {
@@ -379,12 +496,6 @@ func (m *Model) settingsLines() []string {
 		}
 		out = append(out, m.wrap(label+": "+value, w)...)
 	}
-	block := func(label, text string) {
-		out = append(out, styled(bold, m.wrap(label, w))...)
-		for _, line := range m.wrap(text, w-2) {
-			out = append(out, "  "+line)
-		}
-	}
 	heading("General · Read only")
 	out = append(out, m.wrap("Edit files in "+m.configDir()+" to change settings. Changes apply on the next tick.", w)...)
 	g := s.General
@@ -404,24 +515,6 @@ func (m *Model) settingsLines() []string {
 	setting("Model", ig.Model)
 	setting("Schedule", ig.Schedule)
 	setting("Sources checklist", sourceName(ig.AgentsSource))
-	for _, in := range s.Ingesters {
-		heading(in.Name)
-		setting("Enabled", yesNo(in.Enabled))
-		setting("File", in.File)
-		if in.Error != "" {
-			out = append(out, styled(failure, m.wrap("Error: "+in.Error, w))...)
-		}
-		if len(in.AllowedCommands) > 0 {
-			block("Allowed commands", strings.Join(in.AllowedCommands, "\n"))
-		}
-		if len(in.MCPServers) > 0 {
-			block("MCP servers", strings.Join(in.MCPServers, "\n"))
-		}
-		if len(in.AllowedTools) > 0 {
-			block("Allowed tools", strings.Join(in.AllowedTools, "\n"))
-		}
-		block("Ingester instructions · "+sourceName(in.SkillSource), in.Skill)
-	}
 	heading("Grading instructions · " + sourceName(s.Grading.Source))
 	return append(out, m.wrap(s.Grading.Text, w)...)
 }

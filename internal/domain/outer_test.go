@@ -12,3 +12,21 @@ func TestGradeValid(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectModeValid(t *testing.T) {
+	for _, tt := range []struct {
+		mode  ProjectMode
+		valid bool
+	}{
+		{"", false},
+		{ProjectModeInherit, true},
+		{ProjectModeIngestOnly, true},
+		{ProjectModeFreeze, true},
+		{"INHERIT", false},
+		{"paused", false},
+	} {
+		if got := tt.mode.Valid(); got != tt.valid {
+			t.Errorf("ProjectMode(%q).Valid() = %v, want %v", tt.mode, got, tt.valid)
+		}
+	}
+}

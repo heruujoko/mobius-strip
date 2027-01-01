@@ -208,3 +208,86 @@ func TestBoardJSON(t *testing.T) {
 	got, _ = run(1, "--json")
 	wantError(got, "unreachable", "mobius outer")
 }
+
+func TestBoardProjectCLIActions(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body bytes.Buffer
+		_, _ = body.ReadFrom(r.Body)
+		requests = append(requests, r.Method+" "+r.URL.Path+" "+strings.TrimSpace(body.String()))
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/outer/projects":
+			w.WriteHeader(http.StatusCreated)
+			w.Write([]byte(`{"id":"proj_1","name":"Billing","description":"Stripe","mode":"ingest_only"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/outer/projects/proj_1":
+			w.Write([]byte(`{"id":"proj_1","name":"Billing","description":"Stripe","mode":"freeze"}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/outer/projects/proj_1":
+			w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/outer/cards/sig_1/project":
+			w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/repopulate"):
+			w.WriteHeader(http.StatusAccepted)
+			w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	boardHome(t, "[outer]\nhttp_addr = \""+strings.TrimPrefix(server.URL, "http://")+"\"\n")
+	show := func(*board.Client) error { t.Error("started the board"); return nil }
+
+	runJSON := func(want int, args ...string) map[string]any {
+		t.Helper()
+		code, out, errOut := runBoardTest(false, show, args...)
+		if code != want {
+			t.Fatalf("%v: exit %d want %d; out=%q err=%q", args, code, want, out, errOut)
+		}
+		var got map[string]any
+		if want != 2 {
+			if err := json.Unmarshal([]byte(out), &got); err != nil {
+				t.Fatalf("%v: invalid json %v in %q", args, err, out)
+			}
+		}
+		return got
+	}
+
+	got := runJSON(0, "--json", "--create-project", "--name", "Billing", "--description", "Stripe", "--mode", "ingest_only")
+	if got["ok"] != true {
+		t.Fatalf("create-project: %v", got)
+	}
+	got = runJSON(0, "--json", "--update-project", "proj_1", "--mode", "freeze")
+	if got["ok"] != true {
+		t.Fatalf("update-project: %v", got)
+	}
+	got = runJSON(0, "--json", "--assign-card", "sig_1", "--project", "proj_1")
+	if got["ok"] != true {
+		t.Fatalf("assign-card: %v", got)
+	}
+	got = runJSON(0, "--json", "--assign-card", "sig_1", "--project", "")
+	if got["ok"] != true {
+		t.Fatalf("assign-card empty: %v", got)
+	}
+	got = runJSON(0, "--json", "--repopulate", "--project", "proj_1")
+	if got["ok"] != true {
+		t.Fatalf("repopulate project: %v", got)
+	}
+	got = runJSON(0, "--json", "--repopulate")
+	if got["ok"] != true {
+		t.Fatalf("repopulate global: %v", got)
+	}
+	got = runJSON(0, "--json", "--delete-project", "proj_1")
+	if got["ok"] != true {
+		t.Fatalf("delete-project: %v", got)
+	}
+
+	// Usage validation errors return exit 2.
+	runJSON(2, "--json", "--create-project")
+	runJSON(2, "--json", "--update-project", "proj_1")
+	runJSON(2, "--json", "--assign-card", "sig_1")
+	runJSON(2, "--json", "--delete-project", "")
+	runJSON(2, "--json", "--repopulate", "--delete-project", "proj_1")
+
+	if len(requests) != 7 {
+		t.Fatalf("requests = %v", requests)
+	}
+}

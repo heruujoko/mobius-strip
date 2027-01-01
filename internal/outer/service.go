@@ -125,6 +125,18 @@ type Options struct {
 	Tick          <-chan time.Time
 }
 
+type workKind int
+
+const (
+	workIngester workKind = iota
+	workRepopulate
+)
+
+type workItem struct {
+	kind workKind
+	name string
+}
+
 type Service struct {
 	opts          Options
 	defaultAgents map[string]Agent
@@ -135,7 +147,7 @@ type Service struct {
 	cancel    context.CancelFunc
 	started   bool
 	active    string
-	queue     []string
+	queue     []workItem
 	queued    map[string]bool
 	states    map[string]string
 	messages  map[string]string
@@ -144,6 +156,12 @@ type Service struct {
 	cfg       config.Config
 	loadErr   string
 	reset     time.Time
+
+	repopulateQueued     bool
+	repopulateRunning    bool
+	repopulateLastMoved  int
+	repopulateLastErr    string
+	repopulateFinishedAt *time.Time
 
 	notify     chan struct{}
 	wg         sync.WaitGroup
@@ -280,8 +298,35 @@ func (s *Service) worker() {
 				continue
 			}
 		}
-		name := s.queue[0]
+		item := s.queue[0]
 		s.queue = s.queue[1:]
+		if item.kind == workRepopulate {
+			s.repopulateQueued = false
+			s.repopulateRunning = true
+			s.repopulateLastErr = ""
+			s.mu.Unlock()
+
+			moved, repErr := s.runRepopulate(item.name)
+
+			s.mu.Lock()
+			s.repopulateRunning = false
+			now := s.opts.Now().UTC()
+			s.repopulateFinishedAt = &now
+			if repErr != nil {
+				s.repopulateLastErr = cleanError(repErr)
+				var rate rateLimitError
+				if errors.As(repErr, &rate) && rate.reset.After(s.reset) {
+					s.reset = rate.reset
+				}
+			} else {
+				s.repopulateLastMoved = moved
+				s.repopulateLastErr = ""
+			}
+			s.mu.Unlock()
+			s.wg.Done()
+			continue
+		}
+		name := item.name
 		delete(s.queued, name)
 		s.active = name
 		s.mu.Unlock()
@@ -297,9 +342,13 @@ func (s *Service) worker() {
 }
 
 func (s *Service) drainQueueLocked() {
-	for _, name := range s.queue {
-		delete(s.queued, name)
-		delete(s.states, name)
+	for _, item := range s.queue {
+		if item.kind == workRepopulate {
+			s.repopulateQueued = false
+		} else {
+			delete(s.queued, item.name)
+			delete(s.states, item.name)
+		}
 		s.wg.Done()
 	}
 	s.queue = nil
@@ -454,7 +503,7 @@ func (s *Service) enqueue(name string) error {
 		s.messages[name] = msg
 		return errors.New(msg)
 	}
-	s.queue = append(s.queue, name)
+	s.queue = append(s.queue, workItem{kind: workIngester, name: name})
 	s.queued[name] = true
 	s.states[name] = "queued"
 	s.messages[name] = ""
@@ -496,8 +545,9 @@ func (s *Service) runQueuedItem(name string) {
 			s.setMessage(name, "cannot load ungraded problems; check the store")
 			return
 		}
+		frozen := s.frozenProjectIDs(s.ctx)
 		for _, p := range problems {
-			if !p.Grade.Valid() {
+			if !p.Grade.Valid() && !frozen[p.ProjectID] {
 				pending = append(pending, p)
 			}
 		}
@@ -620,6 +670,22 @@ type Board struct {
 	Error           string           `json:"error"`
 	Columns         []Column         `json:"columns"`
 	Ingesters       []IngesterStatus `json:"ingesters"`
+	Projects        []ProjectSummary `json:"projects"`
+	Repopulate      RepopulateStatus `json:"repopulate"`
+}
+type ProjectSummary struct {
+	ID          string             `json:"id"`
+	Name        string             `json:"name"`
+	Description string             `json:"description"`
+	Mode        domain.ProjectMode `json:"mode"`
+	CardCount   int                `json:"card_count"`
+}
+type RepopulateStatus struct {
+	Running    bool       `json:"running"`
+	Queued     bool       `json:"queued"`
+	LastMoved  int        `json:"last_moved"`
+	LastError  string     `json:"last_error,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 type Column struct {
 	ID    string `json:"id"`
@@ -627,16 +693,18 @@ type Column struct {
 	Cards []Card `json:"cards"`
 }
 type Card struct {
-	ID          string       `json:"id"`
-	Grade       domain.Grade `json:"grade"`
-	GradeReason string       `json:"grade_reason"`
-	Title       string       `json:"title"`
-	Body        string       `json:"body"`
-	SourceRef   string       `json:"source_ref"`
-	URL         string       `json:"url"`
-	Author      string       `json:"author"`
-	Ingester    string       `json:"ingester"`
-	UpdatedAt   time.Time    `json:"updated_at"`
+	ID            string       `json:"id"`
+	Grade         domain.Grade `json:"grade"`
+	GradeReason   string       `json:"grade_reason"`
+	Title         string       `json:"title"`
+	Body          string       `json:"body"`
+	SourceRef     string       `json:"source_ref"`
+	URL           string       `json:"url"`
+	Author        string       `json:"author"`
+	Ingester      string       `json:"ingester"`
+	ProjectID     string       `json:"project_id,omitempty"`
+	ProjectManual bool         `json:"project_manual,omitempty"`
+	UpdatedAt     time.Time    `json:"updated_at"`
 }
 type IngesterStatus struct {
 	Name    string     `json:"name"`
@@ -669,21 +737,68 @@ func (s *Service) Snapshot(ctx context.Context) (Board, error) {
 	for k, v := range s.messages {
 		messages[k] = v
 	}
+	repop := RepopulateStatus{
+		Running:   s.repopulateRunning,
+		Queued:    s.repopulateQueued,
+		LastMoved: s.repopulateLastMoved,
+		LastError: s.repopulateLastErr,
+	}
+	if s.repopulateFinishedAt != nil {
+		t := *s.repopulateFinishedAt
+		repop.FinishedAt = &t
+	}
 	s.mu.Unlock()
-	b := Board{AutoSignalInner: cfg.Outer.AutoSignalInner, Error: loadErr, Columns: []Column{}, Ingesters: []IngesterStatus{}}
-	for _, x := range [][2]string{{"outer", "Outer"}, {"todo", "TODO"}, {"in_progress", "In progress"}, {"in_review", "In review"}, {"ready", "Ready"}, {"done", "Done"}} {
+	b := Board{
+		AutoSignalInner: cfg.Outer.AutoSignalInner,
+		Error:           loadErr,
+		Columns:         []Column{},
+		Ingesters:       []IngesterStatus{},
+		Projects:        []ProjectSummary{},
+		Repopulate:      repop,
+	}
+	for _, x := range [][2]string{{"outer", "OUTER"}, {"todo", "TODO"}, {"in_progress", "IN PROGRESS"}, {"in_review", "IN REVIEW"}, {"ready", "READY"}, {"done", "DONE"}} {
 		b.Columns = append(b.Columns, Column{ID: x[0], Title: x[1], Cards: []Card{}})
 	}
 	problems, err := s.opts.Store.ListProblems(ctx, "")
 	if err != nil {
 		return b, fmt.Errorf("load board problems: %w", err)
 	}
+	projectCounts := make(map[string]int)
 	for _, p := range problems {
 		updated := p.ReceivedAt
 		if revisionTime, parseErr := time.Parse(time.RFC3339Nano, p.Revision); parseErr == nil {
 			updated = revisionTime
 		}
-		b.Columns[0].Cards = append(b.Columns[0].Cards, Card{p.ID, p.Grade, p.GradeReason, p.Summary, p.Body, p.SourceRef, p.URL, p.Author, p.Ingester, updated})
+		if p.ProjectID != "" {
+			projectCounts[p.ProjectID]++
+		}
+		b.Columns[0].Cards = append(b.Columns[0].Cards, Card{
+			ID:            p.ID,
+			Grade:         p.Grade,
+			GradeReason:   p.GradeReason,
+			Title:         p.Summary,
+			Body:          p.Body,
+			SourceRef:     p.SourceRef,
+			URL:           p.URL,
+			Author:        p.Author,
+			Ingester:      p.Ingester,
+			ProjectID:     p.ProjectID,
+			ProjectManual: p.ProjectManual,
+			UpdatedAt:     updated,
+		})
+	}
+	projects, err := s.opts.Store.ListProjects(ctx)
+	if err != nil {
+		return b, fmt.Errorf("load board projects: %w", err)
+	}
+	for _, p := range projects {
+		b.Projects = append(b.Projects, ProjectSummary{
+			ID:          p.ID,
+			Name:        p.Name,
+			Description: p.Description,
+			Mode:        p.Mode,
+			CardCount:   projectCounts[p.ID],
+		})
 	}
 	sort.SliceStable(b.Columns[0].Cards, func(i, j int) bool {
 		a, c := b.Columns[0].Cards[i].Grade, b.Columns[0].Cards[j].Grade
