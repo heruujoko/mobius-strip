@@ -30,6 +30,7 @@ All seeded sources start unchecked (`- [ ]`) in `~/.mobius/ingester/AGENTS.md` s
 ```sh
 ./bin/mobius settings set ingester.harness=claude ingester.model=sonnet ingester.schedule=15m
 ./bin/mobius ingester list
+./bin/mobius ingester open github       # or: AGENTS.md, or omit target to open ~/.mobius/ingester/
 ./bin/mobius ingester test github
 ./bin/mobius board --json --create-project --name "Checkout" --description "Payments and cart reliability" --mode inherit
 ```
@@ -128,7 +129,7 @@ Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-
 | `mobius doctor` | Read-only diagnostics + `<1s` zero-token smoke checks (`--smoke=true\|false`, `--live-llm`, `--json`) |
 | `mobius daemon` | Start local Unix socket + HTTP/WS server (auto-loads `~/.mobius/mobius.toml`; `--enable-managers` wires Outer & Inner Loop Managers) |
 | `mobius outer` | Start the outer loop daemon and dashboard |
-| `mobius ingester` | Manage outer-loop skills in `~/.mobius/ingester/` (`list`, `new`, `test`) |
+| `mobius ingester` | Manage outer-loop skills in `~/.mobius/ingester/` (`list`, `new`, `open`, `test`) |
 | `mobius board` | Show the outer loop board in the terminal, or manage projects/cards/repopulate with `--json` flags |
 | `mobius herdr` | Show the board inside the herdr app (`install`, `uninstall`, `status`) |
 | `mobius settings` | Change settings from the command line (`set KEY=VALUE...` for `outer.*` and `ingester.*`) |

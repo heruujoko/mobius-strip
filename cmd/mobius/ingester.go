@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -31,9 +33,19 @@ func terminalText(s string) string {
 	}, s)
 }
 
+type invalidIngesterTargetError struct {
+	msg string
+}
+
+func (e invalidIngesterTargetError) Error() string { return e.msg }
+
 func runIngester(args []string) int {
+	return runIngesterWith(args, os.Stdout, os.Stderr, openLocalPath)
+}
+
+func runIngesterWith(args []string, out, errw io.Writer, opener func(string) error) int {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(os.Stderr, "Usage: mobius ingester <list|new|test> [name] [--home path]")
+		fmt.Fprintln(errw, "Usage: mobius ingester <list|new|test|open> [name] [--home path] [--json]")
 		if len(args) == 0 {
 			return 2
 		}
@@ -41,42 +53,176 @@ func runIngester(args []string) int {
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("ingester "+sub, flag.ContinueOnError)
+	fs.SetOutput(errw)
 	homeDefault, _ := os.UserHomeDir()
 	home := fs.String("home", homeDefault, "Home directory containing .mobius")
+	jsonOut := fs.Bool("json", false, "Output JSON (for open)")
 	if err := fs.Parse(reorderFlagsFirst(args[1:], map[string]bool{"home": true})); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
-	if sub != "list" && sub != "new" && sub != "test" {
-		fmt.Fprintln(os.Stderr, "mobius ingester: unknown command; use list, new, or test")
+	if sub != "list" && sub != "new" && sub != "test" && sub != "open" {
+		fmt.Fprintln(errw, "mobius ingester: unknown command; use list, new, test, or open")
 		return 2
 	}
-	if (sub == "list" && fs.NArg() != 0) || (sub != "list" && fs.NArg() != 1) {
-		fmt.Fprintln(os.Stderr, "mobius ingester: provide a name for new or test, and no name for list")
-		return 2
+	switch sub {
+	case "list":
+		if fs.NArg() != 0 {
+			fmt.Fprintln(errw, "mobius ingester: provide a name for new or test, an optional name for open, and no name for list")
+			return 2
+		}
+	case "open":
+		if fs.NArg() > 1 {
+			fmt.Fprintln(errw, "mobius ingester: provide a name for new or test, an optional name for open, and no name for list")
+			return 2
+		}
+	default:
+		if fs.NArg() != 1 {
+			fmt.Fprintln(errw, "mobius ingester: provide a name for new or test, an optional name for open, and no name for list")
+			return 2
+		}
 	}
 	if *home == "" {
-		fmt.Fprintln(os.Stderr, "mobius ingester: home unavailable; provide --home")
+		if sub == "open" && *jsonOut {
+			boardJSON(out, map[string]any{"error": map[string]string{"kind": "other", "message": "home unavailable; provide --home"}})
+			return 1
+		}
+		fmt.Fprintln(errw, "mobius ingester: home unavailable; provide --home")
 		return 1
 	}
 	var err error
 	switch sub {
 	case "list":
-		err = listIngesters(*home, os.Stdout)
+		err = listIngesters(*home, out)
 	case "new":
-		err = newIngester(*home, fs.Arg(0), os.Stdout)
+		err = newIngester(*home, fs.Arg(0), out)
 	case "test":
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		err = testIngesterFetch(ctx, *home, fs.Arg(0), nil, os.Stdout)
+		err = testIngesterFetch(ctx, *home, fs.Arg(0), nil, out)
+	case "open":
+		target := ""
+		if fs.NArg() == 1 {
+			target = fs.Arg(0)
+		}
+		resolved, openErr := openIngester(*home, target, opener)
+		if openErr != nil {
+			if *jsonOut {
+				kind := "other"
+				var invalid invalidIngesterTargetError
+				if errors.As(openErr, &invalid) {
+					kind = "invalid"
+				}
+				boardJSON(out, map[string]any{"error": map[string]string{"kind": kind, "message": terminalText(openErr.Error())}})
+				return 1
+			}
+			fmt.Fprintf(errw, "mobius ingester open: %s\n", terminalText(openErr.Error()))
+			return 1
+		}
+		if *jsonOut {
+			boardJSON(out, map[string]any{"ok": true, "path": resolved})
+		} else {
+			fmt.Fprintln(out, resolved)
+		}
+		return 0
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "mobius ingester %s: %s\n", sub, terminalText(err.Error()))
+		fmt.Fprintf(errw, "mobius ingester %s: %s\n", sub, terminalText(err.Error()))
 		return 1
 	}
 	return 0
+}
+
+func openIngester(home, target string, opener func(string) error) (string, error) {
+	if opener == nil {
+		opener = openLocalPath
+	}
+	if err := ingester.EnsureSeeded(home); err != nil {
+		return "", err
+	}
+	dir := ingester.Dir(home)
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve ingester directory %s: %w", dir, err)
+	}
+	dirInfo, err := os.Stat(realDir)
+	if err != nil {
+		return "", fmt.Errorf("stat ingester directory %s: %w", realDir, err)
+	}
+	if !dirInfo.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", realDir)
+	}
+	if strings.TrimSpace(target) == "" {
+		if err := opener(realDir); err != nil {
+			return "", err
+		}
+		return realDir, nil
+	}
+	if strings.ContainsAny(target, "/\\\x00") || strings.Contains(target, "..") || strings.HasPrefix(target, "-") || strings.HasPrefix(strings.TrimSpace(target), "-") {
+		return "", invalidIngesterTargetError{msg: fmt.Sprintf("invalid ingester target %q", target)}
+	}
+
+	var candidate string
+	if target == "AGENTS.md" {
+		candidate = filepath.Join(dir, "AGENTS.md")
+	} else {
+		_, list, loadErr := ingester.Load(home)
+		if loadErr != nil {
+			return "", invalidIngesterTargetError{msg: fmt.Sprintf("unknown ingester or file %q", target)}
+		}
+		for _, in := range list {
+			if target == in.Name || target == in.File {
+				candidate = filepath.Join(dir, in.File)
+				break
+			}
+		}
+		if candidate == "" {
+			return "", invalidIngesterTargetError{msg: fmt.Sprintf("unknown ingester or file %q", target)}
+		}
+	}
+
+	realTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", invalidIngesterTargetError{msg: fmt.Sprintf("ingester file does not exist: %q", target)}
+		}
+		return "", fmt.Errorf("resolve %s: %w", target, err)
+	}
+	info, err := os.Stat(realTarget)
+	if err != nil {
+		return "", fmt.Errorf("stat %s: %w", target, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", invalidIngesterTargetError{msg: fmt.Sprintf("target %q is not a regular file", target)}
+	}
+	rel, err := filepath.Rel(realDir, realTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", invalidIngesterTargetError{msg: fmt.Sprintf("target %q resolves outside %s", target, realDir)}
+	}
+	if err := opener(realTarget); err != nil {
+		return "", err
+	}
+	return realTarget, nil
+}
+
+func openLocalPath(path string) error {
+	name := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		name = "open"
+	}
+	exe, err := exec.LookPath(name)
+	if err != nil {
+		return fmt.Errorf("could not find %s on PATH: %w", name, err)
+	}
+	cmd := exec.Command(exe, path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launch %s: %w", name, err)
+	}
+	_ = cmd.Process.Release()
+	return nil
 }
 
 func listIngesters(home string, out io.Writer) error {

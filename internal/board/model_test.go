@@ -202,7 +202,18 @@ func TestBoardShowsCardsAndStatus(t *testing.T) {
 	// Ingester status rows now live on the dedicated Ingesters tab.
 	finish(m, press(m, "tab"))
 	wantText(t, m, "[Ingesters]", "github", "Waiting", "in 5 min", "success · 3 found · $0.12 · 2 hr ago",
-		"Skills folder: /home/a/.mobius/ingester", "File: github.md", "Allowed commands", "gh issue list", "File: clickup.md", "MCP servers", "clickup")
+		"Skills folder: /home/a/.mobius/ingester",
+		"Entry file: /home/a/.mobius/ingester/AGENTS.md",
+		"mobius ingester open",
+		"github · Enabled",
+		"File: /home/a/.mobius/ingester/github.md",
+		"Allowed commands: gh issue list",
+		"clickup · Disabled",
+		"File: /home/a/.mobius/ingester/clickup.md",
+		"MCP servers: clickup")
+	if got := screen(t, m); strings.Contains(got, "Read issues") || strings.Contains(got, "Read tasks") {
+		t.Errorf("inline skill instructions should not be dumped on Ingesters tab:\n%s", got)
+	}
 }
 
 func TestDetails(t *testing.T) {

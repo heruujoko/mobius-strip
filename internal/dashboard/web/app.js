@@ -653,6 +653,37 @@ function source(value) {
   return value === 'override' ? 'Your override' : 'Default';
 }
 
+async function copyPath(path, btn) {
+  try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      throw new Error('Clipboard unavailable');
+    }
+    await navigator.clipboard.writeText(path);
+    const orig = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = orig;
+    btn.textContent = 'Copied';
+    clearTimeout(Number(btn.dataset.copyTimer || 0));
+    btn.dataset.copyTimer = String(setTimeout(() => {
+      btn.textContent = orig;
+    }, 1500));
+  } catch (_) {
+    showRunMessage(`Path: ${path}`, 6000);
+  }
+}
+
+function settingWithCopy(root, label, displayValue, copyValue, key) {
+  const row = add(root, 'div', 'setting setting-with-action');
+  add(row, 'strong', '', label);
+  const valRow = add(row, 'div', 'setting-value-row');
+  add(valRow, 'span', 'mono', displayValue == null || displayValue === '' ? '—' : String(displayValue));
+  if (copyValue) {
+    const btn = add(valRow, 'button', 'btn-secondary copy-btn', 'Copy path');
+    btn.type = 'button';
+    btn.dataset.focusKey = key;
+    btn.addEventListener('click', () => copyPath(copyValue, btn));
+  }
+}
+
 function renderIngesterSkills() {
   const root = $('ingester-skills');
   root.replaceChildren();
@@ -661,19 +692,31 @@ function renderIngesterSkills() {
     return;
   }
   const ig = settings.ingester || {};
+  const dir = String(ig.dir || `${settings.config_dir || '~/.mobius'}/ingester`).replace(/\/+$/, '');
+  const agentsPath = `${dir}/AGENTS.md`;
   add(root, 'h2', '', 'Skills');
-  setting(root, 'Skills folder', ig.dir || `${settings.config_dir || '~/.mobius'}/ingester`);
-  setting(root, 'Entry file', `AGENTS.md · ${source(ig.agents_source)}`);
+  add(root, 'p', 'skills-hint', 'Edit skill files locally or run "mobius ingester open <name>" to open them.');
+  settingWithCopy(root, 'Skills folder', dir, dir, 'copy:skills-dir');
+  settingWithCopy(root, 'Entry file', `${agentsPath} · ${source(ig.agents_source)}`, agentsPath, 'copy:agents');
+  const cards = add(root, 'div', 'ingester-cards');
   for (const ing of settings.ingesters || []) {
-    add(root, 'h2', '', ing.name);
-    setting(root, 'Status', ing.enabled ? 'Enabled in AGENTS.md' : 'Disabled in AGENTS.md');
-    setting(root, 'File', ing.file);
-    if ((ing.allowed_commands || []).length > 0) setting(root, 'Allowed commands', ing.allowed_commands.join('\n'));
-    if ((ing.mcp_servers || []).length > 0) setting(root, 'MCP servers', ing.mcp_servers.join('\n'));
-    if ((ing.allowed_tools || []).length > 0) setting(root, 'Allowed tools', ing.allowed_tools.join('\n'));
-    if (ing.error) setting(root, 'Error', ing.error, 'mono setting-error');
-    add(root, 'h3', '', `Instructions · ${source(ing.skill_source)}`);
-    add(root, 'pre', '', ing.skill || '');
+    const card = add(cards, 'div', 'ingester-card');
+    const head = add(card, 'div', 'ingester-card-head');
+    const title = add(head, 'div', 'ingester-card-title');
+    add(title, 'h3', '', ing.name);
+    add(title, 'span', ing.enabled ? 'ingester-badge enabled' : 'ingester-badge disabled', ing.enabled ? 'Enabled' : 'Disabled');
+    const filePath = ing.file ? `${dir}/${ing.file}` : '';
+    if (filePath) {
+      const copyBtn = add(head, 'button', 'btn-secondary copy-btn', 'Copy path');
+      copyBtn.type = 'button';
+      copyBtn.dataset.focusKey = `copy:ingester:${ing.name}`;
+      copyBtn.addEventListener('click', () => copyPath(filePath, copyBtn));
+    }
+    setting(card, 'File', filePath || ing.file);
+    if ((ing.allowed_commands || []).length > 0) setting(card, 'Allowed commands', ing.allowed_commands.join('\n'));
+    if ((ing.mcp_servers || []).length > 0) setting(card, 'MCP servers', ing.mcp_servers.join('\n'));
+    if ((ing.allowed_tools || []).length > 0) setting(card, 'Allowed tools', ing.allowed_tools.join('\n'));
+    if (ing.error) setting(card, 'Error', ing.error, 'mono setting-error');
   }
 }
 

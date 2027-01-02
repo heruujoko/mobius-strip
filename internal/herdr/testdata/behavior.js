@@ -129,7 +129,7 @@ const tests = {
     lacks(view, "Daemon unreachable");
   },
 
-  async "Ingesters tab shows status rows, runs ingesters, and shows source skills"() {
+  async "Ingesters tab shows status rows, runs ingesters, and shows compact source file cards"() {
     const view = start();
     await settle();
     assert.ok(find(draw(view), "tab-loops"));
@@ -147,18 +147,26 @@ const tests = {
       "ok · 3 found · $0.01",
       "Skills folder",
       "/home/u/.mobius/ingester",
-      "AGENTS.md · Your override",
-      "Enabled in AGENTS.md",
-      "github.md",
+      "/home/u/.mobius/ingester/AGENTS.md · Your override",
+      "Open folder",
+      "Open AGENTS.md",
+      "Enabled",
+      "Disabled",
+      "/home/u/.mobius/ingester/github.md",
       "gh issue list\ngh issue view",
-      "# Skill\n\nDo it.",
-      "Disabled in AGENTS.md",
-      "clickup.md",
+      "/home/u/.mobius/ingester/clickup.md",
       "MCP servers",
       "Allowed tools",
       "mcp__clickup__list_tasks",
-      "# ClickUp",
+      "Open",
     );
+    lacks(view, "# Skill\n\nDo it.", "# ClickUp", "Instructions ·");
+    assert.ok(find(draw(view), "open-ingester-dir"));
+    assert.ok(find(draw(view), "open-ingester-agents"));
+    assert.ok(find(draw(view), "open-ingester-github"));
+    assert.ok(find(draw(view), "open-ingester-clickup"));
+    assert.ok(find(draw(view), "ingester-section-source:github"));
+    assert.ok(find(draw(view), "ingester-section-source:clickup"));
 
     let finish;
     const list = app.exec;
@@ -188,6 +196,59 @@ const tests = {
     assert.equal(q.state, "Queued");
     assert.equal(q.tone, "accent");
     assert.equal(q.disabled, true);
+  },
+
+  async "Ingesters tab open actions call mobius ingester open --json and handle errors"() {
+    const b = board(), s = settings();
+    const openCalls = [];
+    let openResult = args => {
+      const target = args[3];
+      const path = target ? `/home/u/.mobius/ingester/${target}` : "/home/u/.mobius/ingester";
+      return { code: 0, stdout: JSON.stringify({ ok: true, path }) + "\n", stderr: "" };
+    };
+    app.exec = async args => {
+      if (args[0] === "ingester" && args[1] === "open") {
+        openCalls.push(args);
+        return openResult(args);
+      }
+      return { code: 0, stdout: JSON.stringify({ board: b, settings: s }), stderr: "" };
+    };
+    const view = start({ exec: app.exec });
+    await settle();
+    call(view, "tab-ingesters", "on_click");
+
+    call(view, "open-ingester-dir", "on_click");
+    await settle();
+    assert.deepEqual(openCalls.at(-1), ["ingester", "open", "--json"]);
+    has(view, "Opened /home/u/.mobius/ingester.");
+
+    call(view, "open-ingester-agents", "on_click");
+    await settle();
+    assert.deepEqual(openCalls.at(-1), ["ingester", "open", "--json", "AGENTS.md"]);
+    has(view, "Opened /home/u/.mobius/ingester/AGENTS.md.");
+
+    call(view, "open-ingester-clickup", "on_click");
+    await settle();
+    assert.deepEqual(openCalls.at(-1), ["ingester", "open", "--json", "clickup.md"]);
+    has(view, "Opened /home/u/.mobius/ingester/clickup.md.");
+
+    // Invalid target error returned as JSON is shown verbatim.
+    openResult = () => ({ code: 1, stdout: '{"error":{"kind":"invalid","message":"unknown ingester or file \\"clickup.md\\""}}\n', stderr: "" });
+    call(view, "open-ingester-clickup", "on_click");
+    await settle();
+    has(view, 'Could not open clickup.md: unknown ingester or file "clickup.md"');
+
+    // Missing opener / runtime error is shown verbatim.
+    openResult = () => ({ code: 1, stdout: '{"error":{"kind":"other","message":"could not find xdg-open on PATH"}}\n', stderr: "" });
+    call(view, "open-ingester-dir", "on_click");
+    await settle();
+    has(view, "Could not open skills folder: could not find xdg-open on PATH");
+
+    // Exec spawn failure explains missing mobius binary.
+    openResult = () => { throw new Error("ENOENT"); };
+    call(view, "open-ingester-agents", "on_click");
+    await settle();
+    has(view, "Could not open AGENTS.md: Could not run /opt/mobius");
   },
 
   async "disabled notice points to AGENTS.md"() {
@@ -918,24 +979,35 @@ const tests = {
 
     const sources = ingesterSourceSections(settings());
     assert.deepEqual(sources.map(s => s.id), ["skills-meta", "source:github", "source:clickup"]);
+    assert.equal(sources[0].dir, "/home/u/.mobius/ingester");
+    assert.equal(sources[0].openDirAction, true);
+    assert.equal(sources[0].agentsFile, "AGENTS.md");
     assert.deepEqual(sources[0].readOnlyRows, [
       ["Skills folder", "/home/u/.mobius/ingester"],
-      ["Entry file", "AGENTS.md · Your override"],
+      ["Entry file", "/home/u/.mobius/ingester/AGENTS.md · Your override"],
     ]);
+    assert.equal(sources[1].name, "github");
+    assert.equal(sources[1].file, "github.md");
+    assert.equal(sources[1].fullPath, "/home/u/.mobius/ingester/github.md");
+    assert.equal(sources[1].enabled, true);
     assert.equal(sources[1].error, "bad");
+    assert.equal("text" in sources[1], false);
+    assert.equal("textTitle" in sources[1], false);
     assert.deepEqual(sources[1].readOnlyRows, [
-      ["Status", "Enabled in AGENTS.md"],
-      ["File", "github.md"],
+      ["File", "/home/u/.mobius/ingester/github.md"],
       ["Allowed commands", "gh issue list\ngh issue view"],
     ]);
+    assert.equal(sources[2].name, "clickup");
+    assert.equal(sources[2].file, "clickup.md");
+    assert.equal(sources[2].fullPath, "/home/u/.mobius/ingester/clickup.md");
+    assert.equal(sources[2].enabled, false);
+    assert.equal("text" in sources[2], false);
+    assert.equal("textTitle" in sources[2], false);
     assert.deepEqual(sources[2].readOnlyRows, [
-      ["Status", "Disabled in AGENTS.md"],
-      ["File", "clickup.md"],
+      ["File", "/home/u/.mobius/ingester/clickup.md"],
       ["MCP servers", "clickup"],
       ["Allowed tools", "mcp__clickup__list_tasks"],
     ]);
-    assert.equal(sources[2].textTitle, "Instructions · Your override");
-    assert.equal(sources[2].text, "# ClickUp");
   },
 
   async "a check starts nothing"() {
