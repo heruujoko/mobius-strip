@@ -1,3 +1,91 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>mobius</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
-<body><main class="shell"><aside class="panel sidebar"><div class="brand">mobius</div><nav aria-label="Main navigation"><button id="loops-nav" class="nav active" aria-current="page">Loops</button><button id="settings-nav" class="nav">Settings</button></nav></aside><section class="main" id="main"><header class="heading"><h1 id="page-title">Loops</h1></header><div id="notice" role="status" aria-live="polite"></div><section id="loops"><div id="statuses"></div><div class="board-title"><h2>Board</h2></div><div class="board"><section class="panel column outer"><div class="column-head"><span>Outer</span><span class="count" id="count">0</span></div><div id="cards"></div><p id="empty-board" class="empty-board"></p></section><div class="rest"><div class="inner-columns" id="inner"></div><div class="empty">Inner loop not built yet</div></div></div></section><section id="settings" hidden><div class="panel settings" id="settings-content"></div></section></section><aside id="details" class="panel details" aria-label="Card details" hidden><div class="detail-head"><strong>Card details</strong><button id="close" aria-label="Close details">×</button></div><div id="detail-content"></div></aside></main><dialog id="token-dialog"><form id="token-form"><h2>Enter API token</h2><p>The daemon requires an API token for this session.</p><label for="token">API token</label><input id="token" type="password" autocomplete="off" required><div class="dialog-actions"><button type="button" id="token-cancel">Cancel</button><button class="run" type="submit">Continue</button></div></form></dialog></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mobius</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <aside class="panel sidebar">
+      <div class="brand">mobius</div>
+      <nav aria-label="Main navigation">
+        <div class="nav-group">
+          <div class="nav-tree-row">
+            <button type="button" id="loops-toggle" class="tree-toggle" aria-expanded="true" aria-label="Toggle projects">▾</button>
+            <button type="button" id="loops-nav" class="nav active" aria-current="page"><span>Loops</span><span id="loops-count" class="nav-count">0</span></button>
+            <button type="button" id="create-project-btn" class="tree-add" aria-label="Create project" title="Create project">+</button>
+          </div>
+          <div id="projects-tree" class="projects-tree"></div>
+        </div>
+        <button type="button" id="ingesters-nav" class="nav">Ingesters</button>
+        <button type="button" id="settings-nav" class="nav">Settings</button>
+      </nav>
+    </aside>
+    <section class="main" id="main">
+      <header class="heading"><h1 id="page-title">Loops</h1></header>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <section id="loops">
+        <div id="project-bar" class="panel project-bar" hidden></div>
+        <div class="board-title"><h2>Board</h2></div>
+        <div class="board">
+          <section class="panel column outer">
+            <div class="column-head"><span>OUTER</span><span class="count" id="count">0</span></div>
+            <div id="cards"></div>
+            <p id="empty-board" class="empty-board"></p>
+          </section>
+          <div class="rest">
+            <div class="inner-columns" id="inner"></div>
+            <div class="empty">Inner loop not built yet</div>
+          </div>
+        </div>
+      </section>
+      <section id="ingesters" hidden>
+        <div id="statuses"></div>
+        <div class="panel settings" id="ingester-skills"></div>
+      </section>
+      <section id="settings" hidden>
+        <div class="panel settings" id="settings-content"></div>
+      </section>
+    </section>
+    <aside id="details" class="panel details" aria-label="Card details" hidden>
+      <div class="detail-head"><strong>Card details</strong><button type="button" id="close" aria-label="Close details">×</button></div>
+      <div id="detail-content"></div>
+    </aside>
+  </main>
+  <dialog id="token-dialog">
+    <form id="token-form">
+      <h2>Enter API token</h2>
+      <p>The daemon requires an API token for this session.</p>
+      <label for="token">API token</label>
+      <input id="token" type="password" autocomplete="off" required>
+      <div class="dialog-actions">
+        <button type="button" id="token-cancel">Cancel</button>
+        <button class="run" type="submit">Continue</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="project-dialog">
+    <form id="project-form">
+      <h2 id="project-dialog-title">Create project</h2>
+      <label for="project-name">Name</label>
+      <input id="project-name" type="text" autocomplete="off" required>
+      <label for="project-description">Description</label>
+      <textarea id="project-description" rows="3"></textarea>
+      <label for="project-mode">Mode</label>
+      <select id="project-mode">
+        <option value="inherit">INHERIT</option>
+        <option value="ingest_only">INGEST ONLY</option>
+        <option value="freeze">FREEZE</option>
+      </select>
+      <p id="project-form-error" class="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="project-cancel">Cancel</button>
+        <button class="run" type="submit" id="project-submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

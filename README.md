@@ -12,7 +12,7 @@ For Linux, available once the first release is published. On macOS, build from s
 
 ## Outer loop
 
-The outer loop polls problem sources in `~/.mobius/ingester/` **in series** using a single configured harness (`claude`, `codex`, or `agy`), grades each problem P0–P3, and shows them on a local board. Each run uses quota on your chosen harness.
+The outer loop polls problem sources in `~/.mobius/ingester/` **in series** using a single configured harness (`claude`, `codex`, or `agy`), grades each problem P0–P3, auto-categorizes signals into **Projects** under **Loops** (falling back to the default `Loops` board when uncategorized), and shows them across six uppercase columns (`OUTER`, `TODO`, `IN PROGRESS`, `IN REVIEW`, `READY`, `DONE`) alongside a dedicated **Ingesters** tab and **Settings** tab. Each run uses quota on your chosen harness.
 
 ```sh
 go build -o ./bin/mobius ./cmd/mobius
@@ -25,15 +25,16 @@ All seeded sources start unchecked (`- [ ]`) in `~/.mobius/ingester/AGENTS.md` s
 
 1. Add your repositories to `~/.mobius/ingester/github.md` (with `gh auth login`) or configure a `clickup` MCP server in your chosen harness and add your workspace/list scope to `~/.mobius/ingester/clickup.md`.
 2. Check `- [x]` next to the source in `~/.mobius/ingester/AGENTS.md`.
-3. Optionally switch harness, model, or schedule without editing files:
+3. Optionally switch harness, model, or schedule without editing files, or manage project boards (`INHERIT`, `INGEST ONLY`, `FREEZE`) and `Repopulate`:
 
 ```sh
 ./bin/mobius settings set ingester.harness=claude ingester.model=sonnet ingester.schedule=15m
 ./bin/mobius ingester list
 ./bin/mobius ingester test github
+./bin/mobius board --json --create-project --name "Checkout" --description "Payments and cart reliability" --mode inherit
 ```
 
-See the [outer loop runbook](docs/runbooks/outer-loop.md) for the terminal board, desktop window, `claude` / `codex` / `agy` harness and ClickUp MCP setup, custom markdown skills (`mobius ingester new`), and access and cost details.
+See the [outer loop runbook](docs/runbooks/outer-loop.md) for Projects, `Repopulate`, the dedicated **Ingesters** tab, the terminal board, desktop window, `claude` / `codex` / `agy` harness and ClickUp MCP setup, custom markdown skills (`mobius ingester new`), HTTP routes, and access and cost details.
 
 ## Architecture
 
@@ -128,7 +129,7 @@ Every `POST /v1/signals` payload passes through a deterministic, zero-token pre-
 | `mobius daemon` | Start local Unix socket + HTTP/WS server (auto-loads `~/.mobius/mobius.toml`; `--enable-managers` wires Outer & Inner Loop Managers) |
 | `mobius outer` | Start the outer loop daemon and dashboard |
 | `mobius ingester` | Manage outer-loop skills in `~/.mobius/ingester/` (`list`, `new`, `test`) |
-| `mobius board` | Show the outer loop board in the terminal |
+| `mobius board` | Show the outer loop board in the terminal, or manage projects/cards/repopulate with `--json` flags |
 | `mobius herdr` | Show the board inside the herdr app (`install`, `uninstall`, `status`) |
 | `mobius settings` | Change settings from the command line (`set KEY=VALUE...` for `outer.*` and `ingester.*`) |
 | `mobius service` | Run the outer loop in the background (`install`, `uninstall`, `status`) |

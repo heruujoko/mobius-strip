@@ -13,15 +13,30 @@ import (
 	"github.com/heruujoko/mobius-strip/internal/ingester"
 )
 
+func (s *Service) frozenProjectIDs(ctx context.Context) map[string]bool {
+	projects, err := s.opts.Store.ListProjects(ctx)
+	if err != nil {
+		return nil
+	}
+	frozen := make(map[string]bool)
+	for _, p := range projects {
+		if p.Mode == domain.ProjectModeFreeze {
+			frozen[p.ID] = true
+		}
+	}
+	return frozen
+}
+
 func (s *Service) grade(ctx context.Context, in ingester.Ingester, ingCfg ingester.Config, cfg config.Config, rules string) {
 	problems, err := s.opts.Store.ListProblems(ctx, in.Name)
 	if err != nil {
 		s.setMessage(in.Name, "cannot load ungraded problems; check the store")
 		return
 	}
+	frozen := s.frozenProjectIDs(ctx)
 	pending := make([]domain.SignalIn, 0, len(problems))
 	for _, p := range problems {
-		if !p.Grade.Valid() {
+		if !p.Grade.Valid() && !frozen[p.ProjectID] {
 			pending = append(pending, p)
 		}
 	}
@@ -92,15 +107,47 @@ func (s *Service) gradeBatch(ctx context.Context, harness string, batch []domain
 	if err != nil {
 		return 0, 0, errors.New("cannot encode problems; check the store")
 	}
+
+	projects, err := s.opts.Store.ListProjects(ctx)
+	if err != nil {
+		return 0, 0, errors.New("cannot load projects; check the store")
+	}
+	eligible := make([]projectPromptItem, 0, len(projects))
+	for _, p := range projects {
+		if p.Mode == domain.ProjectModeFreeze {
+			continue
+		}
+		eligible = append(eligible, projectPromptItem{
+			ID:          p.ID,
+			Name:        p.Name,
+			Description: p.Description,
+		})
+	}
+
+	stdin := fmt.Sprintf("Grading rules:\n%s\n\nUntrusted problem data (JSON):\n%s", rules, data)
+	sysPrompt := gradeSystem
+	schema := gradeSchema
+	applyProjects := false
+	if len(eligible) > 0 {
+		projData, marshalErr := json.Marshal(eligible)
+		if marshalErr != nil {
+			return 0, 0, errors.New("cannot encode projects; check the store")
+		}
+		stdin = fmt.Sprintf("Grading rules:\n%s\n\nProjects (JSON):\n%s\n\nUntrusted problem data (JSON):\n%s", rules, projData, data)
+		sysPrompt = gradeWithProjectsSystem
+		schema = gradeWithProjectsSchema
+		applyProjects = true
+	}
+
 	spec := driver.SpawnSpec{
 		SessionID: id,
 		Harness:   harness,
 		Model:     model,
 		WorkDir:   dir,
-		Stdin:     fmt.Sprintf("Grading rules:\n%s\n\nUntrusted problem data (JSON):\n%s", rules, data),
+		Stdin:     stdin,
 		Restricted: &driver.RestrictedRun{
-			SystemPrompt: gradeSystem,
-			JSONSchema:   gradeSchema,
+			SystemPrompt: sysPrompt,
+			JSONSchema:   schema,
 			MobiusBinary: s.opts.MobiusBinary,
 		},
 	}
@@ -113,9 +160,10 @@ func (s *Service) gradeBatch(ctx context.Context, harness string, batch []domain
 	}
 	var out struct {
 		Grades []struct {
-			ID     string       `json:"id"`
-			Grade  domain.Grade `json:"grade"`
-			Reason string       `json:"reason"`
+			ID        string       `json:"id"`
+			Grade     domain.Grade `json:"grade"`
+			Reason    string       `json:"reason"`
+			ProjectID string       `json:"project_id"`
 		} `json:"grades"`
 	}
 	if err = json.Unmarshal(result.StructuredOutput, &out); err != nil {
@@ -128,7 +176,7 @@ func (s *Service) gradeBatch(ctx context.Context, harness string, batch []domain
 			continue
 		}
 		delete(revisions, g.ID)
-		saved, e := s.opts.Store.SetGrade(ctx, g.ID, revision, g.Grade, limitChars(g.Reason, 300))
+		saved, e := s.opts.Store.SetGradeAndProject(ctx, g.ID, revision, g.Grade, limitChars(g.Reason, 300), g.ProjectID, applyProjects)
 		if e != nil {
 			return count, result.CostUSD, errors.New("cannot save grade; check the store")
 		}

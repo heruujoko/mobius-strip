@@ -3,6 +3,7 @@
 package board
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,7 +131,7 @@ func URLFromAddr(addr string) (string, error) {
 // Board returns the current board.
 func (c *Client) Board(ctx context.Context) (*Board, error) {
 	var b Board
-	if err := c.do(ctx, http.MethodGet, "/v1/outer/board", &b.Board); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/v1/outer/board", nil, &b.Board); err != nil {
 		return nil, err
 	}
 	for _, in := range b.Ingesters {
@@ -143,7 +144,7 @@ func (c *Client) Board(ctx context.Context) (*Board, error) {
 // Settings returns the settings of the daemon.
 func (c *Client) Settings(ctx context.Context) (*outer.SettingsView, error) {
 	var s outer.SettingsView
-	if err := c.do(ctx, http.MethodGet, "/v1/outer/settings", &s); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/v1/outer/settings", nil, &s); err != nil {
 		return nil, err
 	}
 	cleanSettings(&s)
@@ -152,7 +153,59 @@ func (c *Client) Settings(ctx context.Context) (*outer.SettingsView, error) {
 
 // Run asks the daemon to run an ingester now. The name is the original one.
 func (c *Client) Run(ctx context.Context, name string) error {
-	return c.do(ctx, http.MethodPost, "/v1/outer/ingesters/"+url.PathEscape(name)+"/run", nil)
+	return c.do(ctx, http.MethodPost, "/v1/outer/ingesters/"+url.PathEscape(name)+"/run", nil, nil)
+}
+
+// CreateProject creates a new project board.
+func (c *Client) CreateProject(ctx context.Context, name, description string, mode domain.ProjectMode) (*domain.Project, error) {
+	req := struct {
+		Name        string             `json:"name"`
+		Description string             `json:"description"`
+		Mode        domain.ProjectMode `json:"mode,omitempty"`
+	}{Name: name, Description: description, Mode: mode}
+	var out domain.Project
+	if err := c.do(ctx, http.MethodPost, "/v1/outer/projects", req, &out); err != nil {
+		return nil, err
+	}
+	cleanProject(&out)
+	return &out, nil
+}
+
+// UpdateProject updates one or more fields of an existing project board.
+func (c *Client) UpdateProject(ctx context.Context, id string, name, description *string, mode *domain.ProjectMode) (*domain.Project, error) {
+	req := struct {
+		Name        *string             `json:"name,omitempty"`
+		Description *string             `json:"description,omitempty"`
+		Mode        *domain.ProjectMode `json:"mode,omitempty"`
+	}{Name: name, Description: description, Mode: mode}
+	var out domain.Project
+	if err := c.do(ctx, http.MethodPatch, "/v1/outer/projects/"+url.PathEscape(id), req, &out); err != nil {
+		return nil, err
+	}
+	cleanProject(&out)
+	return &out, nil
+}
+
+// DeleteProject deletes a project board and unassigns its cards back to Loops.
+func (c *Client) DeleteProject(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/outer/projects/"+url.PathEscape(id), nil, nil)
+}
+
+// AssignCardProject manually moves a card to projectID (or "" for Loops).
+func (c *Client) AssignCardProject(ctx context.Context, cardID, projectID string) error {
+	req := struct {
+		ProjectID string `json:"project_id"`
+	}{ProjectID: projectID}
+	return c.do(ctx, http.MethodPatch, "/v1/outer/cards/"+url.PathEscape(cardID)+"/project", req, nil)
+}
+
+// Repopulate queues a repopulate run globally or from a project board.
+func (c *Client) Repopulate(ctx context.Context, projectID string) error {
+	path := "/v1/outer/repopulate"
+	if projectID != "" {
+		path = "/v1/outer/projects/" + url.PathEscape(projectID) + "/repopulate"
+	}
+	return c.do(ctx, http.MethodPost, path, nil, nil)
 }
 
 // RunEnabled is Run for a name from outside: only the name of an enabled
@@ -172,14 +225,20 @@ func (c *Client) RunEnabled(ctx context.Context, name string) error {
 	return c.Run(ctx, name)
 }
 
-func (c *Client) do(ctx context.Context, method, path string, out any) error {
+func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
 	var body io.Reader
-	if method == http.MethodPost {
+	if in != nil {
+		payload, err := json.Marshal(in)
+		if err != nil {
+			return errors.New("cannot encode the request")
+		}
+		body = bytes.NewReader(payload)
+	} else if method == http.MethodPost || method == http.MethodPatch || method == http.MethodPut {
 		body = strings.NewReader("{}")
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base.String()+path, body)
 	if err != nil {
-		return errors.New("cannot build the request; check the ingester name")
+		return errors.New("cannot build the request; check the arguments")
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -231,14 +290,20 @@ func cleanAll(fields ...*string) {
 	}
 }
 
+func cleanProject(p *domain.Project) {
+	cleanAll(&p.ID, &p.Name)
+	p.Mode = domain.ProjectMode(termtext.Line(string(p.Mode)))
+	p.Description = termtext.Text(p.Description)
+}
+
 func cleanBoard(b *outer.Board) {
-	cleanAll(&b.Error)
+	cleanAll(&b.Error, &b.Repopulate.LastError)
 	for i := range b.Columns {
 		col := &b.Columns[i]
 		cleanAll(&col.ID, &col.Title)
 		for j := range col.Cards {
 			c := &col.Cards[j]
-			cleanAll(&c.ID, &c.GradeReason, &c.Title, &c.SourceRef, &c.URL, &c.Author, &c.Ingester)
+			cleanAll(&c.ID, &c.GradeReason, &c.Title, &c.SourceRef, &c.URL, &c.Author, &c.Ingester, &c.ProjectID)
 			c.Grade = domain.Grade(termtext.Line(string(c.Grade)))
 			c.Body = termtext.Text(c.Body)
 		}
@@ -249,6 +314,12 @@ func cleanBoard(b *outer.Board) {
 		if in.LastRun != nil {
 			cleanAll(&in.LastRun.Status, &in.LastRun.Error)
 		}
+	}
+	for i := range b.Projects {
+		p := &b.Projects[i]
+		cleanAll(&p.ID, &p.Name)
+		p.Mode = domain.ProjectMode(termtext.Line(string(p.Mode)))
+		p.Description = termtext.Text(p.Description)
 	}
 }
 

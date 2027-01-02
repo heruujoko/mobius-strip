@@ -2,14 +2,22 @@
 // dashboard (internal/dashboard/web/app.js).
 
 // The lanes, with their colors by theme name.
-export const OUTER = { title: "Outer", tone: "accent" };
+export const OUTER = { title: "OUTER", tone: "accent" };
 export const INNER = [
   { title: "TODO", tone: "dim" },
-  { title: "In progress", tone: "working" },
-  { title: "In review", tone: "ansi5" },
-  { title: "Ready", tone: "ansi6" },
-  { title: "Done", tone: "ansi2" },
+  { title: "IN PROGRESS", tone: "working" },
+  { title: "IN REVIEW", tone: "ansi5" },
+  { title: "READY", tone: "ansi6" },
+  { title: "DONE", tone: "ansi2" },
 ];
+
+export const PROJECT_MODES = [
+  { value: "inherit", label: "INHERIT" },
+  { value: "ingest_only", label: "INGEST ONLY" },
+  { value: "freeze", label: "FREEZE" },
+];
+
+const PROJECT_TONES = ["accent", "ansi2", "ansi5", "ansi6", "working"];
 
 export const STALE_MS = 10000;
 export const STALE_MESSAGE = "Saved, but the daemon does not use it yet. It may run on another machine or with another home folder.";
@@ -111,6 +119,49 @@ export function status(ingester, starting, now) {
 
 export const outerCards = board => (board?.columns ?? []).find(c => c.id === "outer")?.cards ?? [];
 
+export const projectsOf = board => Array.isArray(board?.projects) ? board.projects : [];
+
+export const projectById = (board, id) => id ? projectsOf(board).find(p => p.id === id) ?? null : null;
+
+export const boardCards = (board, projectId = "") =>
+  outerCards(board).filter(c => (c.project_id || "") === (projectId || ""));
+
+export function projectModeLabel(mode) {
+  if (mode === "ingest_only") return "INGEST ONLY";
+  if (mode === "freeze") return "FREEZE";
+  return "INHERIT";
+}
+
+export function projectModeTone(mode) {
+  if (mode === "freeze") return "blocked";
+  if (mode === "ingest_only") return "working";
+  return "accent";
+}
+
+export function projectMonogram(name) {
+  const trimmed = String(name ?? "").trim();
+  return trimmed ? trimmed.slice(0, 1).toUpperCase() : "P";
+}
+
+export function projectTone(project, index = 0) {
+  const key = String(project?.id || project?.name || index);
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  return PROJECT_TONES[hash % PROJECT_TONES.length];
+}
+
+export function repopulateSummary(repopulate) {
+  if (!repopulate) return { busy: false, text: "", bad: false };
+  if (repopulate.running) return { busy: true, text: "Repopulating…", bad: false };
+  if (repopulate.queued) return { busy: true, text: "Repopulate queued…", bad: false };
+  if (repopulate.last_error) return { busy: false, text: `Repopulate error: ${repopulate.last_error}`, bad: true };
+  if (repopulate.finished_at && Date.parse(repopulate.finished_at) > 0) {
+    const moved = Number(repopulate.last_moved || 0);
+    return { busy: false, text: `Last repopulate moved ${moved} card${moved === 1 ? "" : "s"}`, bad: false };
+  }
+  return { busy: false, text: "", bad: false };
+}
+
 const GRADES = { P0: "blocked", P1: "working", P2: "accent", P3: "muted" };
 
 // A grade's text, and its color by theme name.
@@ -172,7 +223,7 @@ export function formatAssignmentValue(field, value) {
   return String(value ?? "");
 }
 
-// Structured settings sections: editable controls plus grouped read-only text.
+// Structured settings sections: editable General + Ingester config, plus Grading instructions.
 export function settingsSections(settings) {
   const g = settings?.general ?? {};
   const ig = settings?.ingester ?? {};
@@ -200,11 +251,35 @@ export function settingsSections(settings) {
       { key: "ingester.model", label: "Model", kind: "text", value: ig.model ?? "", placeholder: "model name" },
       { key: "ingester.schedule", label: "Schedule", kind: "text", value: ig.schedule ?? "", placeholder: "e.g. 15m" },
     ],
-    readOnlyTitle: "Read only",
+    readOnlyTitle: "",
+    readOnlyRows: [],
+  };
+  const grading = {
+    id: "grading",
+    title: `Grading instructions · ${source(settings?.grading?.source)}`,
+    editable: [],
+    readOnlyTitle: "",
+    readOnlyRows: [],
+    text: settings?.grading?.text ?? "",
+  };
+  return [general, ingester, grading];
+}
+
+// Read-only source skill metadata & cards displayed in the dedicated Ingesters tab.
+export function ingesterSourceSections(settings) {
+  if (!settings) return [];
+  const ig = settings?.ingester ?? {};
+  const dir = settings?.config_dir || "~/.mobius";
+  const meta = {
+    id: "skills-meta",
+    title: "Skills",
+    error: "",
     readOnlyRows: [
       ["Skills folder", shown(ig.dir || `${dir}/ingester`)],
       ["Entry file", `AGENTS.md · ${source(ig.agents_source)}`],
     ],
+    textTitle: "",
+    text: "",
   };
   const sources = (settings?.ingesters ?? []).map(ing => {
     const readOnlyRows = [
@@ -224,22 +299,12 @@ export function settingsSections(settings) {
       id: `source:${ing.name}`,
       title: ing.name,
       error: ing.error || "",
-      editable: [],
-      readOnlyTitle: "",
       readOnlyRows,
       textTitle: `Instructions · ${source(ing.skill_source)}`,
       text: ing.skill ?? "",
     };
   });
-  const grading = {
-    id: "grading",
-    title: `Grading instructions · ${source(settings?.grading?.source)}`,
-    editable: [],
-    readOnlyTitle: "",
-    readOnlyRows: [],
-    text: settings?.grading?.text ?? "",
-  };
-  return [general, ingester, ...sources, grading];
+  return [meta, ...sources];
 }
 
 export function effectiveValue(sectionId, field, drafts, pending) {

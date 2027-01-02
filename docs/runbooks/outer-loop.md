@@ -1,6 +1,6 @@
 # Outer loop runbook
 
-The outer loop polls problem sources defined in `~/.mobius/ingester/` **in series** using your chosen harness (`claude`, `codex`, or `agy`), grades each problem P0–P3, and shows them on a local board. Cards stay in Outer; the inner loop handoff is not built yet, even when `auto_signal_inner` is enabled.
+The outer loop polls problem sources defined in `~/.mobius/ingester/` **in series** using your chosen harness (`claude`, `codex`, or `agy`), grades each problem P0–P3, auto-categorizes signals into **Projects** under **Loops**, and displays six uppercase columns: **`OUTER`**, **`TODO`**, **`IN PROGRESS`**, **`IN REVIEW`**, **`READY`**, **`DONE`**. Cards stay in `OUTER`; the inner loop handoff is not built yet, even when `auto_signal_inner` is enabled.
 
 ## First setup
 
@@ -40,7 +40,50 @@ Both built-in sources start unchecked (`- [ ]`) in `AGENTS.md`:
    ./bin/mobius settings set ingester.harness=claude ingester.model=sonnet ingester.schedule=15m
    ```
 
-Open <http://127.0.0.1:7745>. The dashboard shows each source's state (`Waiting`, `Queued`, `Fetching`, `Grading`, `Failed`, or `Disabled`) and a **Run now** button. Ctrl-C stops the daemon and its running agents. It can run alongside `mobius daemon`; it uses its own socket and database.
+Open <http://127.0.0.1:7745>. The UI has three top-level views:
+
+- **Loops** (with nested **Projects** in a collapsible tree + `+` create button): shows the 6-column board (`OUTER`, `TODO`, `IN PROGRESS`, `IN REVIEW`, `READY`, `DONE`) for uncategorized `Loops` items or the selected project.
+- **Ingesters**: shows every source's live status (`Waiting`, `Queued`, `Fetching`, `Grading`, `Failed`, or `Disabled`), **Run now** button, `Skills folder`, `AGENTS.md` entry status, and read-only per-source skill cards (`github`, `clickup`, custom skills).
+- **Settings**: shows general `[outer]` settings, shared ingester runner settings (`harness`, `model`, `schedule`), and grading instructions.
+
+Ctrl-C stops the daemon and its running agents. It can run alongside `mobius daemon`; it uses its own socket and database.
+
+## Projects under Loops & Repopulate
+
+Projects organize outer-loop items into dedicated 6-column boards nested under **Loops** in the web dashboard, Herdr app panel, and `mobius board` TUI.
+
+- **Auto-categorization:** When at least one non-frozen project exists, incoming signal grading evaluates each item against active projects' names and descriptions in the same tool-less structured LLM call. Items that match a project land directly on that project's board; uncategorized items stay on the default **Loops** board.
+- **Project modes:**
+  - **`INHERIT`** (`inherit`): follows global `outer.auto_signal_inner`.
+  - **`INGEST ONLY`** (`ingest_only`): triages and grades incoming signals only without inner-loop handoff.
+  - **`FREEZE`** (`freeze`): locks the board completely — nothing is auto-routed in, `Repopulate` and manual moves are blocked in and out, and ingester updates/closes do not mutate cards on a frozen board.
+- **Manual board assignment:** From **Card details** (web dashboard or Herdr panel) or pressing `m` in `mobius board`, move any non-frozen card to **Loops** or any non-frozen project. Manual assignments preserve the card's `grade`, `grade_reason`, and `status`, and mark the card as manually placed so auto-triage and **Repopulate** never override your placement.
+- **Deleting a project:** Atomically returns all of the project's cards to **Loops** while preserving their grades and states.
+- **Repopulate:** Click **Repopulate** on an active project board (or press `P` in `mobius board`) to queue a serial FIFO re-evaluation of non-manually-assigned cards outside frozen boards. Matching cards move without changing their grade or state. **Repopulate** is disabled while a project is `FREEZE` or while another repopulate is running/queued.
+
+### HTTP API & CLI project commands
+
+All `/v1/outer/*` endpoints enforce loopback `Host` validation, same-origin checks, `Content-Type: application/json` on `POST`/`PATCH`, and Bearer token auth when `daemon.api_token` is set:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /v1/outer/board` | Returns uppercase columns, cards (`project_id`, `project_manual`), `projects[]`, `repopulate` status, and `ingesters[]` |
+| `GET /v1/outer/projects` | List projects with card counts |
+| `POST /v1/outer/projects` | Create a project (`{"name", "description", "mode"}`) |
+| `PATCH /v1/outer/projects/{id}` | Update `name`, `description`, and/or `mode` |
+| `DELETE /v1/outer/projects/{id}` | Delete a project and return its cards to `Loops` |
+| `PATCH /v1/outer/cards/{id}/project` | Manually assign a card (`{"project_id": "" \| "<id>"}`) |
+| `POST /v1/outer/projects/{id}/repopulate` | Queue repopulate from a project board (`POST /v1/outer/repopulate` globally) |
+
+Matching `mobius board --json` flags are available for scripts and the Herdr mod:
+
+```sh
+mobius board --json --create-project --name "Checkout" --description "Payments and cart" --mode inherit
+mobius board --json --update-project proj_abc --mode freeze
+mobius board --json --assign-card sig_123 --project proj_abc   # use "" for Loops
+mobius board --json --repopulate --project proj_abc
+mobius board --json --delete-project proj_abc
+```
 
 ## Board in the terminal
 
@@ -49,10 +92,13 @@ Open <http://127.0.0.1:7745>. The dashboard shows each source's state (`Waiting`
 | Key | Action |
 |---|---|
 | Arrows or `h` `j` `k` `l` | Move between columns and cards, or scroll |
+| `[` / `]` | Switch between `Loops` and project boards |
 | `Enter` | Show the card's details |
+| `m` | Move the selected card to the next non-frozen board |
+| `P` | Queue **Repopulate** for the current board |
 | `o` | Open the source in the browser of the machine that runs the board |
 | `r` | Run an ingester now |
-| `Tab` | Switch between Loops and Settings |
+| `Tab` | Cycle between **Loops**, **Ingesters**, and **Settings** |
 | `Esc` | Go back; on the board, quit |
 | `q` | Quit |
 
@@ -108,7 +154,7 @@ Before spawning an agent, Mobius checks that every server declared in `mcp_serve
 
 ## Change settings without editing files
 
-The **Settings** tab of the herdr app panel edits **General** (`outer.auto_signal_inner`, `outer.grading_model`) and **Ingester** (`ingester.harness`, `ingester.model`, `ingester.schedule`). Individual sources (`github`, `clickup`, and custom skills) are shown read-only with their `AGENTS.md` status, file name, declared commands/MCP servers, instructions, and any errors. Changes apply after **Save**, without a restart. The browser, desktop, and terminal pages show settings read-only.
+The **Settings** tab of the herdr app panel edits **General** (`outer.auto_signal_inner`, `outer.grading_model`) and **Ingester** (`ingester.harness`, `ingester.model`, `ingester.schedule`), and displays **Grading instructions**. Individual sources (`github`, `clickup`, and custom skills) with their live status, **Run now** actions, `AGENTS.md` state, file name, declared commands/MCP servers, instructions, and any errors are shown in the dedicated **Ingesters** tab. Changes apply after **Save**, without a restart. The browser, desktop, and terminal pages show settings read-only.
 
 In a terminal, use `mobius settings set`. One call changes one file (`mobius.toml` or `ingester/setting.toml`), with all its values or none:
 

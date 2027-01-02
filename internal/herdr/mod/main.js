@@ -5,15 +5,17 @@ import { v_flex, h_flex, Button, Switch, InputState, Input, Scrollbar, ScrollHan
 import { checking, closeOverlay, exec, focused, nextCommand, panes, props, run, settings, theme, window } from "herdr";
 import { MOBIUS } from "./config.js";
 import {
-  CLOSE_UNKNOWN_PANE, INNER, OUTER, Problem, STALE_MESSAGE, STALE_MS,
-  changedFields, closeAction, effectiveValue, explain, explainSave, grade, gradeGroups,
-  isWebAddress, notice, outerCards, parse, parseSave, reconcilePending,
-  relative, setDraftValue, settingsSections, status, updated, valuesEqual,
+  CLOSE_UNKNOWN_PANE, INNER, OUTER, PROJECT_MODES, Problem, STALE_MESSAGE, STALE_MS,
+  boardCards, changedFields, closeAction, effectiveValue, explain, explainSave, grade, gradeGroups,
+  ingesterSourceSections, isWebAddress, notice, outerCards, parse, parseSave, projectById,
+  projectModeLabel, projectModeTone, projectMonogram, projectTone, projectsOf, reconcilePending,
+  relative, repopulateSummary, setDraftValue, settingsSections, status, updated, valuesEqual,
 } from "./model.js";
 
 const POLL = 4000;
-const GAP = 8, PAD = 12, DETAILS = 340;
+const GAP = 8, PAD = 12, DETAILS = 340, SIDEBAR = 220;
 const COMPACT = 640; // narrower than this, one list takes the place of the lanes
+const WIDE_SIDEBAR = 760; // wide mode shows left Projects tree sidebar
 const BESIDE = 400; // the first width beside a terminal
 
 // Runs mobius, which knows the daemon's address and token and cleans all text.
@@ -56,11 +58,19 @@ export default class Mobius extends View {
     this.page = "loops";
     this.data = {}; // the last good answer: { board, settings, raw }
     this.problem = null;
-    this.message = null; // about the last "Run now" or close warning
+    this.message = null; // about the last action or close warning
     this.starting = new Set();
     this.selected = null;
     this.last = null; // the card opened last, to find it again in the list
     this.scroll = ScrollHandle.new(); // keeps the place in the list behind the details
+    this.loading = false;
+    this.loadAgain = false;
+    this.loadSeq = 0;
+    this.selectedProjectId = ""; // "" = default Loops board, else project ID
+    this.loopsExpanded = true;
+    this.projectForm = null; // { mode: "create"|"edit", projectId, name, description, projectMode, saving, error }
+    this.confirmDeleteProjectId = null;
+    this.projectBusy = false;
     this.drafts = {}; // sectionId -> { key: draftValue }
     this.pending = {}; // sectionId -> { values: { key: savedValue }, savedAt, stale }
     this.sectionState = {}; // sectionId -> { saving, error }
@@ -129,28 +139,53 @@ export default class Mobius extends View {
     ].join("|");
   }
 
-  load(cx) {
-    if (this.loading) return;
+  load(cx, force = false) {
+    if (force) this.loadSeq++;
+    if (this.loading) {
+      if (force) this.loadAgain = true;
+      return;
+    }
     this.loading = true;
+    const seq = ++this.loadSeq;
     cx.spawn(async cx => {
       const before = this.problem && explain(this.problem, MOBIUS);
       let data = this.data;
+      let nextProblem = null;
       try {
         data = await mobius();
-        this.problem = null;
       } catch (error) {
-        this.problem = asProblem(error);
+        nextProblem = asProblem(error);
       } finally {
         this.loading = false;
       }
+      if (seq !== this.loadSeq) {
+        if (this.loadAgain) {
+          this.loadAgain = false;
+          this.load(cx);
+        }
+        return;
+      }
+      this.problem = nextProblem;
       const after = this.problem && explain(this.problem, MOBIUS);
       const rec = reconcilePending(this.pending, data.settings, data.board, Date.now(), STALE_MS);
       this.pending = rec.pending;
-      if (data.raw === this.data.raw && after === before && !rec.changed) return;
-      this.data = data;
-      if (!this.card()) this.selected = null;
-      this.syncInputs();
-      cx.notify();
+      if (data.raw !== this.data.raw || after !== before || rec.changed) {
+        this.data = data;
+        if (this.selectedProjectId && !projectById(this.data.board, this.selectedProjectId)) {
+          this.selectedProjectId = "";
+          this.confirmDeleteProjectId = null;
+        }
+        if (this.projectForm?.mode === "edit" && !projectById(this.data.board, this.projectForm.projectId)) {
+          this.projectForm = null;
+        }
+        if (!this.card()) this.selected = null;
+        this.syncInputs();
+        cx.notify();
+      }
+      if (this.loadAgain) {
+        this.loadAgain = false;
+        this.load(cx);
+      }
     });
   }
 
@@ -175,7 +210,7 @@ export default class Mobius extends View {
         this.starting.delete(id);
       }
       this.showMessage(message, duration, cx);
-      this.load(cx);
+      this.load(cx, true);
     });
   }
 
@@ -186,6 +221,180 @@ export default class Mobius extends View {
       if (this.message !== message) return; // a newer one has its own time
       this.message = null;
       cx.notify();
+    });
+  }
+
+  selectProject(projectId, cx) {
+    this.selectedProjectId = projectId || "";
+    this.selected = null;
+    this.confirmDeleteProjectId = null;
+    if (this.projectForm && !this.projectForm.saving) {
+      this.projectForm = null;
+      this.syncInputs();
+    }
+    cx.notify();
+  }
+
+  openCreateProject(cx) {
+    this.page = "loops";
+    this.confirmDeleteProjectId = null;
+    this.projectForm = {
+      mode: "create",
+      projectId: "",
+      name: "",
+      description: "",
+      projectMode: "inherit",
+      saving: false,
+      error: "",
+    };
+    this.syncInputs();
+    cx.notify();
+  }
+
+  openEditProject(project, cx) {
+    if (!project) return;
+    this.confirmDeleteProjectId = null;
+    this.projectForm = {
+      mode: "edit",
+      projectId: project.id,
+      name: project.name ?? "",
+      description: project.description ?? "",
+      projectMode: project.mode || "inherit",
+      saving: false,
+      error: "",
+    };
+    this.syncInputs();
+    cx.notify();
+  }
+
+  closeProjectForm(cx) {
+    if (this.projectForm?.saving) return;
+    this.projectForm = null;
+    this.syncInputs();
+    cx.notify();
+  }
+
+  saveProjectForm(cx) {
+    const form = this.projectForm;
+    if (!form || form.saving) return;
+    const name = String(form.name ?? "").trim();
+    if (!name) {
+      form.error = "Project name is required.";
+      cx.notify();
+      return;
+    }
+    form.saving = true;
+    form.error = "";
+    cx.notify();
+    const isCreate = form.mode === "create";
+    const args = isCreate
+      ? ["--create-project", "--name", name, "--description", String(form.description ?? ""), "--mode", form.projectMode || "inherit"]
+      : ["--update-project", form.projectId, "--name", name, "--description", String(form.description ?? ""), "--mode", form.projectMode || "inherit"];
+    cx.spawn(async cx => {
+      try {
+        const res = await mobius(...args);
+        this.projectForm = null;
+        if (isCreate && res?.project?.id) this.selectedProjectId = res.project.id;
+        this.syncInputs();
+        this.showMessage({ text: isCreate ? `Created project ${name}.` : `Updated project ${name}.`, bad: false }, 5000, cx);
+        this.load(cx, true);
+      } catch (error) {
+        if (this.projectForm === form) {
+          form.saving = false;
+          form.error = explainSave(asProblem(error), MOBIUS);
+        }
+        cx.notify();
+      }
+    });
+  }
+
+  updateProjectMode(project, mode, cx) {
+    if (!project || project.mode === mode || this.projectBusy) return;
+    this.projectBusy = true;
+    this.confirmDeleteProjectId = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      let message, duration;
+      try {
+        await mobius("--update-project", project.id, "--mode", mode);
+        message = { text: `${project.name} set to ${projectModeLabel(mode)}.`, bad: false };
+        duration = 5000;
+      } catch (error) {
+        message = { text: `Could not update ${project.name}: ${explainSave(asProblem(error), MOBIUS)}`, bad: true };
+        duration = 15000;
+      } finally {
+        this.projectBusy = false;
+      }
+      this.showMessage(message, duration, cx);
+      this.load(cx, true);
+    });
+  }
+
+  deleteProject(project, cx) {
+    if (!project || this.projectBusy) return;
+    this.projectBusy = true;
+    this.confirmDeleteProjectId = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      let message, duration;
+      try {
+        await mobius("--delete-project", project.id);
+        if (this.selectedProjectId === project.id) this.selectedProjectId = "";
+        this.selected = null;
+        message = { text: `Deleted project ${project.name}. Cards returned to Loops.`, bad: false };
+        duration = 5000;
+      } catch (error) {
+        message = { text: `Could not delete ${project.name}: ${explainSave(asProblem(error), MOBIUS)}`, bad: true };
+        duration = 15000;
+      } finally {
+        this.projectBusy = false;
+      }
+      this.showMessage(message, duration, cx);
+      this.load(cx, true);
+    });
+  }
+
+  repopulateProject(project, cx) {
+    if (!project || project.mode === "freeze" || this.projectBusy) return;
+    const rep = repopulateSummary(this.data.board?.repopulate);
+    if (rep.busy) return;
+    this.projectBusy = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      let message, duration;
+      try {
+        await mobius("--repopulate", "--project", project.id);
+        message = { text: `Repopulate queued for ${project.name}.`, bad: false };
+        duration = 5000;
+      } catch (error) {
+        message = { text: `Could not repopulate ${project.name}: ${explainSave(asProblem(error), MOBIUS)}`, bad: true };
+        duration = 15000;
+      } finally {
+        this.projectBusy = false;
+      }
+      this.showMessage(message, duration, cx);
+      this.load(cx, true);
+    });
+  }
+
+  assignCard(cardId, projectId, boardName, cx) {
+    if (!cardId || this.projectBusy) return;
+    this.projectBusy = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      let message, duration;
+      try {
+        await mobius("--assign-card", cardId, "--project", projectId);
+        message = { text: `Assigned card to ${boardName}.`, bad: false };
+        duration = 5000;
+      } catch (error) {
+        message = { text: `Could not assign card: ${explainSave(asProblem(error), MOBIUS)}`, bad: true };
+        duration = 15000;
+      } finally {
+        this.projectBusy = false;
+      }
+      this.showMessage(message, duration, cx);
+      this.load(cx, true);
     });
   }
 
@@ -201,52 +410,89 @@ export default class Mobius extends View {
   // Creates, updates (only without a draft or focus) and releases text states.
   // Called from event handlers and async loads, never from render().
   syncInputs() {
-    if (this.page !== "settings" || !this.data.settings) {
-      this.releaseAllInputs();
-      return;
-    }
-    const sections = settingsSections(this.data.settings);
     const active = new Set();
-    for (const section of sections) {
-      const sectionId = section.id;
-      for (const field of section.editable) {
-        if (field.kind !== "text") continue;
-        const fieldKey = field.key;
-        const id = fieldKey;
+    if (this.page === "settings" && this.data.settings) {
+      const sections = settingsSections(this.data.settings);
+      for (const section of sections) {
+        const sectionId = section.id;
+        for (const field of section.editable) {
+          if (field.kind !== "text") continue;
+          const fieldKey = field.key;
+          const id = fieldKey;
+          active.add(id);
+          const value = String(effectiveValue(sectionId, field, this.drafts, this.pending) ?? "");
+          const existing = this.inputs[id];
+          if (!existing) {
+            const state = InputState.new({ value, placeholder: field.placeholder });
+            state.on("change", (_e, cx) => {
+              const cur = this.currentField(sectionId, fieldKey);
+              if (!cur) return;
+              this.setField(cur.section, cur.field, state.value(), cx);
+            });
+            state.on("submit", (_e, cx) => {
+              const cur = this.currentField(sectionId, fieldKey);
+              if (!cur) return;
+              if (changedFields(cur.section, this.drafts, this.pending).length > 0) {
+                this.saveSection(cur.section, cx);
+              }
+            });
+            state.on("focus", (_e, cx) => {
+              if (!this.currentField(sectionId, fieldKey)) return;
+              this.focusedInput = { id, state };
+              cx.notify();
+            });
+            state.on("blur", (_e, cx) => {
+              if (!this.currentField(sectionId, fieldKey)) return;
+              if (this.focusedInput?.id === id) { this.focusedInput = null; cx.notify(); }
+            });
+            this.inputs[id] = state;
+            this.inputValues[id] = value;
+          } else {
+            const hasDraft = Boolean(this.drafts[sectionId] && Object.hasOwn(this.drafts[sectionId], fieldKey));
+            if (!hasDraft && this.focusedInput?.id !== id && value !== this.inputValues[id]) {
+              if (existing.value() !== value) existing.set_value(value);
+              this.inputValues[id] = value;
+            }
+          }
+        }
+      }
+    }
+    if (this.page === "loops" && this.projectForm) {
+      const formFields = [
+        { id: "project.name", prop: "name", placeholder: "Project name" },
+        { id: "project.description", prop: "description", placeholder: "What belongs in this project?" },
+      ];
+      for (const { id, prop, placeholder } of formFields) {
         active.add(id);
-        const value = String(effectiveValue(sectionId, field, this.drafts, this.pending) ?? "");
+        const value = String(this.projectForm[prop] ?? "");
         const existing = this.inputs[id];
         if (!existing) {
-          const state = InputState.new({ value, placeholder: field.placeholder });
+          const state = InputState.new({ value, placeholder });
           state.on("change", (_e, cx) => {
-            const cur = this.currentField(sectionId, fieldKey);
-            if (!cur) return;
-            this.setField(cur.section, cur.field, state.value(), cx);
+            if (!this.projectForm) return;
+            this.projectForm[prop] = state.value();
+            this.projectForm.error = "";
+            this.inputValues[id] = state.value();
+            cx.notify();
           });
           state.on("submit", (_e, cx) => {
-            const cur = this.currentField(sectionId, fieldKey);
-            if (!cur) return;
-            if (changedFields(cur.section, this.drafts, this.pending).length > 0) {
-              this.saveSection(cur.section, cx);
+            if (this.projectForm && !this.projectForm.saving && String(this.projectForm.name ?? "").trim()) {
+              this.saveProjectForm(cx);
             }
           });
           state.on("focus", (_e, cx) => {
-            if (!this.currentField(sectionId, fieldKey)) return;
+            if (!this.projectForm) return;
             this.focusedInput = { id, state };
             cx.notify();
           });
           state.on("blur", (_e, cx) => {
-            if (!this.currentField(sectionId, fieldKey)) return;
             if (this.focusedInput?.id === id) { this.focusedInput = null; cx.notify(); }
           });
           this.inputs[id] = state;
           this.inputValues[id] = value;
-        } else {
-          const hasDraft = Boolean(this.drafts[sectionId] && Object.hasOwn(this.drafts[sectionId], fieldKey));
-          if (!hasDraft && this.focusedInput?.id !== id && value !== this.inputValues[id]) {
-            if (existing.value() !== value) existing.set_value(value);
-            this.inputValues[id] = value;
-          }
+        } else if (this.focusedInput?.id !== id && value !== this.inputValues[id]) {
+          if (existing.value() !== value) existing.set_value(value);
+          this.inputValues[id] = value;
         }
       }
     }
@@ -338,7 +584,7 @@ export default class Mobius extends View {
         this.pending = rec.pending;
         cx.notify();
       });
-      this.load(cx);
+      this.load(cx, true);
     });
   }
 
@@ -386,11 +632,12 @@ export default class Mobius extends View {
   show(page, cx) {
     this.page = page;
     this.selected = null; // in a narrow view the details would hide the page
+    this.confirmDeleteProjectId = null;
     this.syncInputs();
     cx.notify();
   }
 
-  // Escape: leave a field first, then close details, then close the overlay.
+  // Escape: leave a field first, then close project form, then details, then the overlay.
   escape(cx) {
     const overlay = props()?.overlay;
     if (this.focusedInput) {
@@ -400,6 +647,11 @@ export default class Mobius extends View {
       this.handle.focus();
       cx.stop_propagation();
       cx.notify();
+      return;
+    }
+    if (this.projectForm && !this.projectForm.saving) {
+      this.closeProjectForm(cx);
+      cx.stop_propagation();
       return;
     }
     if (this.selected !== null) this.select(null, cx);
@@ -425,7 +677,10 @@ export default class Mobius extends View {
     const card = this.card(), compact = width < COMPACT;
     const beside = Boolean(card) && width >= 760; // else the details take the place of the page
     const inner = width - (beside ? DETAILS : 0);
-    const page = this.page === "settings" ? this.settings(t, inner) : this.loops(t, inner, height, compact);
+    let page;
+    if (this.page === "settings") page = this.settings(t, inner);
+    else if (this.page === "ingesters") page = this.ingestersPage(t, inner, compact);
+    else page = this.loops(t, inner, height, compact);
     return v_flex().id("mobius").size_full().min_h(0).overflow_hidden().bg(floating ? t.popover : t.background)
       .text_color(t.foreground).text_size(13).when(floating, el => el.rounded(8))
       .track_focus(this.handle)
@@ -440,7 +695,7 @@ export default class Mobius extends View {
   header(t, narrow, floating) {
     const tab = (page, label) => {
       const active = this.page === page;
-      return Button.new(`tab-${page}`).flex().items_center().flex_none().h(24).px(9).rounded(5).cursor_pointer()
+      return Button.new(`tab-${page}`).flex().items_center().flex_none().h(24).px(narrow ? 7 : 9).rounded(5).cursor_pointer()
         .border_1().border_color(t.background)
         .text_size(12).font_medium().text_color(active ? t.foreground : t.dim)
         .when(active, el => el.bg(t.selected).border_color(t.selected))
@@ -448,16 +703,19 @@ export default class Mobius extends View {
         .focus(s => s.border_color(t.accent))
         .on_click((_e, cx) => this.show(page, cx)).child(label);
     };
-    const groups = gradeGroups(outerCards(this.data.board));
+    const groups = gradeGroups(boardCards(this.data.board, this.selectedProjectId));
     const chips = () => groups.map(({ text, tone, cards }) => div().flex_none().px(6).rounded(4).bg(tint(t[tone], "26"))
       .text_size(11).line_height("18px").font_medium().text_color(text === "Ungraded" ? t.muted : t[tone]).child(`${cards.length} ${text === "Ungraded" ? "ungraded" : text}`));
     const close = floating
       ? () => closeOverlay(props().overlay)
       : (_e, cx) => this.closePane(cx);
     return v_flex().flex_none().border_b(1).border_color(t.border)
-      .child(h_flex().h(42).pl(PAD).pr(8).gap(10).items_center()
+      .child(h_flex().h(42).pl(PAD).pr(8).gap(narrow ? 6 : 10).items_center()
         .child(div().flex_none().text_size(14).font_semibold().child("mobius"))
-        .child(h_flex().flex_none().p(2).gap(2).rounded(7).bg(t.background).child(tab("loops", "Loops")).child(tab("settings", "Settings")))
+        .child(h_flex().flex_none().p(2).gap(2).rounded(7).bg(t.background)
+          .child(tab("loops", "Loops"))
+          .child(tab("ingesters", "Ingesters"))
+          .child(tab("settings", "Settings")))
         .child(div().flex_1())
         .when(!narrow, el => el.child(h_flex().flex_none().gap(6).children(chips())))
         .child(this.closeButton(t, "close", "Close the board", close)))
@@ -479,23 +737,245 @@ export default class Mobius extends View {
       .text_size(12).line_height("18px").text_color(n.bad ? t.foreground : t.muted).child(n.text);
   }
 
-  loops(t, width, height, compact) {
-    const { board } = this.data, line = this.notice(t);
-    const ingesters = board?.ingesters ?? [];
-    return v_flex().flex_1().min_w(0).min_h(0)
-      // As high as its rows, but many of them must leave space for the board.
-      .when(ingesters.length > 0, el => el.child(div().flex_none().relative()
-        .child(v_flex().id("ingesters").max_h(Math.max(80, height * 0.3)).overflow_y_scroll()
-          .children(ingesters.map(ing => this.strip(t, ing, width < 680, compact))))
-        .child(Scrollbar.vertical("ingesters").absolute().inset_0())))
+  loops(t, width, _height, compact) {
+    const { board } = this.data;
+    const line = this.notice(t);
+    const showSidebar = Boolean(board) && width >= WIDE_SIDEBAR;
+    const activeProject = projectById(board, this.selectedProjectId);
+    const contentWidth = Math.max(200, showSidebar ? width - SIDEBAR : width);
+    const rep = repopulateSummary(board?.repopulate);
+
+    const mainContent = v_flex().flex_1().min_w(0).min_h(0)
+      .when(Boolean(board) && !showSidebar, el => el.child(this.projectBarCompact(t, board)))
+      .when(Boolean(this.projectForm), el => el.child(this.projectFormView(t, compact)))
+      .when(Boolean(activeProject) && !this.projectForm, el => el.child(this.projectHeader(t, activeProject, compact, rep)))
+      .when(!activeProject && !this.projectForm && Boolean(rep.text) && (rep.busy || rep.bad), el => el.child(
+        div().flex_none().px(PAD).pt(8).child(
+          div().px(10).py(6).rounded(6).border_1().border_color(rep.bad ? t.blocked : t.border)
+            .when(rep.bad, el => el.bg(tint(t.blocked, "14")))
+            .text_size(12).text_color(rep.bad ? t.foreground : t.muted).child(rep.text),
+        ),
+      ))
       .when(compact, el => el
-        .when(Boolean(line), el => el.child(div().flex_none().px(PAD).pt(10).child(line)))
-        .when(Boolean(board), el => el.child(this.list(t)).child(this.laneCounts(t))))
+        .when(Boolean(line), el => el.child(div().flex_none().px(PAD).pt(8).child(line)))
+        .when(Boolean(board) && !this.projectForm, el => el.child(this.list(t)).child(this.laneCounts(t))))
       .when(!compact, el => el.child(v_flex().flex_1().min_h(0).p(PAD).gap(8)
         .when(Boolean(line), el => el.child(line))
-        .when(Boolean(board), el => el
-          .child(this.board(t, width - 2 * PAD))
+        .when(Boolean(board) && !this.projectForm, el => el
+          .child(this.board(t, contentWidth - 2 * PAD))
           .child(div().flex_none().text_size(11).text_color(t.dim).child("Inner loop not built yet")))));
+
+    if (!showSidebar) return mainContent;
+    return div().flex().flex_row().items_stretch().flex_1().min_w(0).min_h(0)
+      .child(this.projectSidebar(t, board))
+      .child(mainContent);
+  }
+
+  projectSidebar(t, board) {
+    const projects = projectsOf(board);
+    const loopsCount = boardCards(board, "").length;
+    const loopsActive = this.selectedProjectId === "";
+    return v_flex().id("projects-sidebar").flex_none().w(SIDEBAR).min_h(0).border_r(1).border_color(t.border).bg(t.background)
+      .child(scrolling("projects-tree", v_flex().w_full().p(8).gap(2)
+        .child(h_flex().w_full().gap(2).items_center()
+          .child(Button.new("loops-tree-toggle").flex().items_center().justify_center().flex_none().size(22).rounded(5).cursor_pointer()
+            .border_1().border_color(tint(t.border, "00"))
+            .text_size(11).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.border_color(t.accent))
+            .accessibility_label(this.loopsExpanded ? "Collapse projects" : "Expand projects")
+            .on_click((_e, cx) => { this.loopsExpanded = !this.loopsExpanded; cx.notify(); })
+            .child(this.loopsExpanded ? "▾" : "▸"))
+          .child(Button.new("board-loops").flex().items_center().flex_1().min_w(0).h(26).px(7).gap(6).rounded(6).cursor_pointer()
+            .border_1().border_color(loopsActive ? t.selected : tint(t.border, "00"))
+            .when(loopsActive, el => el.bg(t.selected))
+            .when(!loopsActive, el => el.hover(s => s.bg(t.hover)))
+            .focus(s => s.border_color(t.accent))
+            .on_click((_e, cx) => this.selectProject("", cx))
+            .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(loopsActive ? t.foreground : t.muted).child("Loops"))
+            .child(div().flex_none().text_size(11).text_color(t.dim).child(String(loopsCount))))
+          .child(Button.new("project-create-btn").flex().items_center().justify_center().flex_none().size(24).rounded(5).cursor_pointer()
+            .border_1().border_color(tint(t.border, "00"))
+            .text_size(14).font_medium().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.border_color(t.accent))
+            .accessibility_label("Create project")
+            .on_click((_e, cx) => this.openCreateProject(cx))
+            .child("+")))
+        .when(this.loopsExpanded, el => el
+          .when(projects.length === 0, el => el.child(div().pl(26).py(6).text_size(11.5).text_color(t.dim).child("No projects yet")))
+          .children(projects.map((p, idx) => {
+            const active = this.selectedProjectId === p.id;
+            const tone = projectTone(p, idx);
+            const count = boardCards(board, p.id).length;
+            const modeTag = p.mode === "freeze" ? "FREEZE" : p.mode === "ingest_only" ? "INGEST" : "";
+            return Button.new(`board-project-${p.id}`).flex().items_center().w_full().pl(20).pr(7).py(5).gap(7).rounded(6).cursor_pointer()
+              .border_1().border_color(active ? t.selected : tint(t.border, "00"))
+              .when(active, el => el.bg(t.selected))
+              .when(!active, el => el.hover(s => s.bg(t.hover)))
+              .focus(s => s.border_color(t.accent))
+              .on_click((_e, cx) => this.selectProject(p.id, cx))
+              .child(div().flex().items_center().justify_center().flex_none().size(18).rounded(4).bg(tint(t[tone], "26"))
+                .text_size(10.5).font_semibold().text_color(t[tone]).child(projectMonogram(p.name)))
+              .child(v_flex().flex_1().min_w(0).gap(1)
+                .child(div().w_full().truncate().text_size(12).font_medium().text_color(active ? t.foreground : t.muted).child(p.name))
+                .when(Boolean(modeTag), el => el.child(div().text_size(9.5).font_semibold().text_color(t[projectModeTone(p.mode)]).child(modeTag))))
+              .child(div().flex_none().text_size(11).text_color(t.dim).child(String(count)));
+          })))));
+  }
+
+  projectBarCompact(t, board) {
+    const projects = projectsOf(board);
+    const loopsCount = boardCards(board, "").length;
+    const loopsActive = this.selectedProjectId === "";
+    const chip = (id, active, label, onClick) => Button.new(id).flex().items_center().flex_none().h(24).px(8).gap(5).rounded(6).cursor_pointer()
+      .border_1().border_color(active ? t.accent : t.border)
+      .bg(active ? t.selected : t.background)
+      .text_size(11.5).font_medium().text_color(active ? t.foreground : t.muted)
+      .when(!active, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)))
+      .focus(s => s.border_color(t.accent))
+      .on_click(onClick).child(label);
+    return h_flex().id("projects-compact-bar").flex_none().flex_wrap().px(PAD).pt(8).pb(6).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(chip("board-loops", loopsActive, `Loops (${loopsCount})`, (_e, cx) => this.selectProject("", cx)))
+      .children(projects.map(p => {
+        const count = boardCards(board, p.id).length;
+        const suffix = p.mode === "freeze" ? ` · FREEZE (${count})` : ` (${count})`;
+        return chip(`board-project-${p.id}`, this.selectedProjectId === p.id, `${p.name}${suffix}`, (_e, cx) => this.selectProject(p.id, cx));
+      }))
+      .child(Button.new("project-create-btn").flex().items_center().justify_center().flex_none().h(24).px(8).rounded(6).cursor_pointer()
+        .border_1().border_color(t.input).bg(t.raised)
+        .text_size(11.5).font_medium().text_color(t.foreground)
+        .hover(s => s.bg(t.hover)).focus(s => s.border_color(t.accent))
+        .accessibility_label("Create project")
+        .on_click((_e, cx) => this.openCreateProject(cx)).child("+ Project"));
+  }
+
+  projectHeader(t, project, compact, rep) {
+    const frozen = project.mode === "freeze";
+    const repDisabled = frozen || rep.busy || this.projectBusy;
+    const confirmingDelete = this.confirmDeleteProjectId === project.id;
+    const modeButtons = h_flex().flex_wrap().p(2).gap(2).rounded(7).bg(t.background).border_1().border_color(t.input)
+      .children(PROJECT_MODES.map(m => {
+        const active = (project.mode || "inherit") === m.value;
+        const tone = projectModeTone(m.value);
+        return Button.new(`project-mode-${m.value}`).flex().items_center().flex_none().h(22).px(compact ? 6 : 8).rounded(5)
+          .border_1().border_color(active ? t[tone] : t.background)
+          .when(active, el => el.bg(tint(t[tone], "24")))
+          .text_size(11).font_semibold().text_color(active ? t[tone] : t.dim)
+          .disabled(this.projectBusy)
+          .when(!this.projectBusy, el => el.cursor_pointer())
+          .when(!active && !this.projectBusy, el => el.hover(s => s.text_color(t.foreground)))
+          .focus(s => s.border_color(t.accent))
+          .on_click((_e, cx) => this.updateProjectMode(project, m.value, cx))
+          .child(m.label);
+      }));
+
+    return v_flex().id("project-header").flex_none().px(PAD).py(8).gap(6).border_b(1).border_color(t.border)
+      .child(h_flex().w_full().flex_wrap().gap(8).items_center().justify_between()
+        .child(v_flex().min_w(0).flex_1().gap(2)
+          .child(div().w_full().truncate().text_size(14).font_semibold().child(project.name))
+          .when(Boolean(project.description), el => el.child(div().w_full().text_size(12).line_height("17px").text_color(t.muted).child(project.description))))
+        .child(h_flex().flex_wrap().gap(6).items_center()
+          .child(modeButtons)
+          .child(this.actionButton(t, "project-repopulate", rep.busy ? "Repopulating…" : "Repopulate", {
+            disabled: repDisabled,
+            aria: `Repopulate ${project.name}`,
+            onClick: (_e, cx) => this.repopulateProject(project, cx),
+          }))
+          .child(this.actionButton(t, "project-edit", "Edit", {
+            disabled: this.projectBusy,
+            aria: `Edit ${project.name}`,
+            onClick: (_e, cx) => this.openEditProject(project, cx),
+          }))
+          .when(!confirmingDelete, el => el.child(this.actionButton(t, "project-delete", "Delete", {
+            disabled: this.projectBusy,
+            aria: `Delete ${project.name}`,
+            onClick: (_e, cx) => { this.confirmDeleteProjectId = project.id; cx.notify(); },
+          })))
+          .when(confirmingDelete, el => el
+            .child(this.actionButton(t, "project-delete-confirm", "Confirm delete", {
+              primary: true,
+              disabled: this.projectBusy,
+              aria: `Confirm delete ${project.name}`,
+              onClick: (_e, cx) => this.deleteProject(project, cx),
+            }))
+            .child(this.actionButton(t, "project-delete-cancel", "Cancel", {
+              disabled: this.projectBusy,
+              aria: "Cancel delete",
+              onClick: (_e, cx) => { this.confirmDeleteProjectId = null; cx.notify(); },
+            })))))
+      .when(Boolean(rep.text), el => el.child(div().text_size(11.5).text_color(rep.bad ? t.blocked : t.muted).child(rep.text)));
+  }
+
+  projectFormView(t, compact) {
+    const form = this.projectForm;
+    if (!form) return div();
+    const isCreate = form.mode === "create";
+    const canSave = !form.saving && Boolean(String(form.name ?? "").trim());
+    return v_flex().id("project-form").flex_1().min_h(0).p(PAD)
+      .child(scrolling("project-form-scroll", v_flex().w_full().max_w(520).gap(10).pb(16)
+        .child(div().text_size(15).font_semibold().child(isCreate ? "Create project" : "Edit project"))
+        .child(v_flex().w_full().gap(4)
+          .child(div().text_size(12).font_medium().child("Name"))
+          .child(this.fieldInput(t, "project.name", form.name, "Project name")))
+        .child(v_flex().w_full().gap(4)
+          .child(div().text_size(12).font_medium().child("Description"))
+          .child(this.fieldInput(t, "project.description", form.description, "What belongs in this project?")))
+        .child(v_flex().w_full().gap(4)
+          .child(div().text_size(12).font_medium().child("Mode"))
+          .child(h_flex().flex_wrap().p(2).gap(2).rounded(7).bg(t.background).border_1().border_color(t.input)
+            .children(PROJECT_MODES.map(m => {
+              const active = (form.projectMode || "inherit") === m.value;
+              const tone = projectModeTone(m.value);
+              return Button.new(`form-mode-${m.value}`).flex().items_center().flex_none().h(24).px(compact ? 7 : 9).rounded(5)
+                .border_1().border_color(active ? t[tone] : t.background)
+                .when(active, el => el.bg(tint(t[tone], "24")))
+                .text_size(11.5).font_semibold().text_color(active ? t[tone] : t.dim)
+                .disabled(form.saving)
+                .when(!form.saving, el => el.cursor_pointer())
+                .when(!active && !form.saving, el => el.hover(s => s.text_color(t.foreground)))
+                .focus(s => s.border_color(t.accent))
+                .on_click((_e, cx) => { form.projectMode = m.value; cx.notify(); })
+                .child(m.label);
+            }))))
+        .when(Boolean(form.error), el => el.child(div().w_full().px(10).py(6).rounded(6).border_1().border_color(t.blocked).bg(tint(t.blocked, "14"))
+          .text_size(12).text_color(t.foreground).child(form.error)))
+        .child(h_flex().w_full().flex_wrap().gap(8).pt(4)
+          .child(this.actionButton(t, "project-form-save", form.saving ? "Saving…" : (isCreate ? "Create" : "Save"), {
+            primary: true,
+            disabled: !canSave,
+            aria: isCreate ? "Create project" : "Save project",
+            onClick: (_e, cx) => this.saveProjectForm(cx),
+          }))
+          .child(this.actionButton(t, "project-form-cancel", "Cancel", {
+            disabled: form.saving,
+            aria: "Cancel project form",
+            onClick: (_e, cx) => this.closeProjectForm(cx),
+          })))));
+  }
+
+  ingestersPage(t, width, compact) {
+    const { board, settings: settingsData } = this.data;
+    const line = this.notice(t);
+    const ingesters = board?.ingesters ?? [];
+    const stacked = width < 480;
+    const readOnlyRow = ([label, value]) => div().flex().w_full().gap(stacked ? 2 : 14).py(7).border_t(1).border_color(t.border).text_size(12).line_height("18px")
+      .when(stacked, el => el.flex_col()).when(!stacked, el => el.flex_row().items_start())
+      .child(div().flex_none().w(stacked ? "100%" : 190).font_medium().child(label))
+      .child(this.mono(div().min_w(0), 12).when(stacked, el => el.w_full()).when(!stacked, el => el.flex_1()).text_color(t.muted).child(value));
+    const long = text => this.mono(div().w_full(), 12).line_height("19px").text_color(t.muted).child(text);
+    const sourceSections = ingesterSourceSections(settingsData);
+
+    return v_flex().flex_1().min_w(0).min_h(0)
+      .when(Boolean(line), el => el.child(div().flex_none().px(PAD).pt(10).child(line)))
+      .child(scrolling("ingesters-page", v_flex().w_full().max_w(900).pb(20)
+        .child(div().px(PAD).pt(12).pb(6).font_semibold().child("Ingester status"))
+        .when(ingesters.length === 0, el => el.child(div().px(PAD).py(8).text_size(12).text_color(t.muted).child(board ? "No ingesters configured." : "Loading ingesters…")))
+        .children(ingesters.map(ing => this.strip(t, ing, width < 680, compact)))
+        .when(sourceSections.length > 0, el => el.child(v_flex().w_full().px(PAD).pt(16).gap(16)
+          .children(sourceSections.map(s => v_flex().id(`ingester-section-${s.id}`).w_full().pb(8)
+            .child(div().pb(6).font_semibold().child(s.title))
+            .when(Boolean(s.error), el => el.child(div().w_full().mb(8).px(10).py(6).rounded(6).border_1().border_color(t.blocked).bg(tint(t.blocked, "14"))
+              .text_size(12).line_height("18px").text_color(t.foreground).child(s.error)))
+            .children(s.readOnlyRows.map(readOnlyRow))
+            .when(Boolean(s.textTitle), el => el.child(div().pt(12).pb(6).text_size(12).font_semibold().child(s.textTitle)))
+            .when(Boolean(s.text), el => el.child(long(s.text)))))))));
   }
 
   strip(t, ingester, narrow, compact) {
@@ -524,9 +1004,10 @@ export default class Mobius extends View {
 
   board(t, width) {
     // Explicit widths: wide panes show all six lanes, others scroll sideways.
-    const outer = Math.min(Math.max(240, Math.floor(width * 0.34)), 440, Math.max(220, width - 40));
-    const inner = Math.max(104, Math.floor((width - outer) / INNER.length) - GAP);
-    const cards = outerCards(this.data.board);
+    const safeWidth = Math.max(240, width);
+    const outer = Math.min(Math.max(240, Math.floor(safeWidth * 0.34)), 440, Math.max(220, safeWidth - 40));
+    const inner = Math.max(104, Math.floor((safeWidth - outer) / INNER.length) - GAP);
+    const cards = boardCards(this.data.board, this.selectedProjectId);
     const none = text => div().px(10).py(10).text_size(11.5).text_color(t.dim).child(text);
     const lane = ({ title, tone }, w, count, content) => v_flex().flex_none().w(w).min_h(0).overflow_hidden()
       .rounded(8).border_1().border_color(t.border).bg(t.background)
@@ -565,7 +1046,7 @@ export default class Mobius extends View {
 
   // The compact view: every card in one list, the most urgent grade first.
   list(t) {
-    const groups = gradeGroups(outerCards(this.data.board));
+    const groups = gradeGroups(boardCards(this.data.board, this.selectedProjectId));
     return div().id("list").flex_1().min_h(60).overflow_y_scrollbar().track_scroll(this.scroll)
       .child(v_flex().w_full().px(6).pb(8)
         .when(groups.length === 0, el => el.child(div().px(6).py(12).text_size(12).text_color(t.dim).child("Nothing found yet.")))
@@ -594,7 +1075,7 @@ export default class Mobius extends View {
   }
 
   laneCounts(t) {
-    const counts = [`${OUTER.title} ${outerCards(this.data.board).length}`, ...INNER.map(lane => `${lane.title} 0`)];
+    const counts = [`${OUTER.title} ${boardCards(this.data.board, this.selectedProjectId).length}`, ...INNER.map(lane => `${lane.title} 0`)];
     return v_flex().flex_none().w_full().px(PAD).py(7).gap(2).border_t(1).border_color(t.border).text_size(11).line_height("16px")
       .child(div().w_full().text_color(t.muted).child(counts.join(" · ")))
       .child(div().w_full().text_color(t.dim).child("Inner loop not built yet"));
@@ -614,6 +1095,27 @@ export default class Mobius extends View {
     const { text } = grade(card);
     const label = value => div().pt(10).text_size(11).font_semibold().text_color(t.muted).child(value);
     const body = value => div().w_full().text_size(12.5).line_height("19px").child(value);
+    const currentProject = projectById(this.data.board, card.project_id || "");
+    const currentFrozen = currentProject?.mode === "freeze";
+    const projects = projectsOf(this.data.board);
+    const currentBoardLabel = currentProject
+      ? `${currentProject.name}${currentFrozen ? " (FREEZE)" : ""}${card.project_manual ? " · manual" : ""}`
+      : `Loops${card.project_manual ? " · manual" : ""}`;
+
+    const assignChip = (id, targetId, chipLabel, targetFrozen) => {
+      const isCurrent = (card.project_id || "") === targetId;
+      const disabled = isCurrent || currentFrozen || targetFrozen || this.projectBusy;
+      return Button.new(id).flex().items_center().flex_none().h(24).px(8).rounded(5)
+        .border_1().border_color(isCurrent ? t.accent : t.border)
+        .bg(isCurrent ? t.selected : t.background)
+        .text_size(11.5).font_medium().text_color(isCurrent ? t.foreground : disabled ? t.dim : t.muted)
+        .disabled(disabled)
+        .when(disabled && !isCurrent, el => el.opacity(0.55))
+        .when(!disabled, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.border_color(t.accent)))
+        .on_click((_e, cx) => this.assignCard(card.id, targetId, targetId ? chipLabel : "Loops", cx))
+        .child(targetFrozen ? `${chipLabel} (FREEZE)` : chipLabel);
+    };
+
     return v_flex().min_h(0)
       .when(beside, el => el.flex_none().w(DETAILS).border_l(1).border_color(t.border))
       .when(!beside, el => el.flex_1().min_w(0))
@@ -628,6 +1130,12 @@ export default class Mobius extends View {
       .child(scrolling(`details-${card.id}`, v_flex().w_full().p(PAD).gap(4)
         .child(div().w_full().text_size(15).line_height("21px").font_semibold().child(card.title || "Untitled"))
         .child(this.mono(div().w_full(), 11.5).text_color(t.muted).child(card.source_ref || ""))
+        .child(label("Board"))
+        .child(body(currentBoardLabel))
+        .when(currentFrozen, el => el.child(div().text_size(11.5).line_height("16px").text_color(t.blocked).child("This board is frozen. Change its mode from FREEZE to move cards.")))
+        .child(h_flex().w_full().flex_wrap().pt(2).gap(6)
+          .child(assignChip("assign-board-loops", "", "Loops", false))
+          .children(projects.map(p => assignChip(`assign-board-${p.id}`, p.id, p.name, p.mode === "freeze"))))
         .child(label("Grade"))
         .child(h_flex().w_full().gap(8).items_start()
           .child(this.badge(t, card))

@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/heruujoko/mobius-strip/internal/domain"
 	"github.com/heruujoko/mobius-strip/internal/outer"
 )
 
@@ -19,6 +20,7 @@ type page int
 
 const (
 	loopsPage page = iota
+	ingestersPage
 	settingsPage
 )
 
@@ -40,16 +42,19 @@ type Model struct {
 	polling   bool // a request is on its way
 	pollAgain bool // something changed during that request
 
-	column     int
-	card       int    // index of the selected card
-	cardID     string // finds the selected card again after a refresh
-	details    bool
-	detailsTop int
-	settingTop int
+	column       int
+	card         int    // index of the selected card
+	cardID       string // finds the selected card again after a refresh
+	projectID    string // "" = default Loops board, else active project ID
+	details      bool
+	detailsTop   int
+	ingestersTop int
+	settingTop   int
 
-	picking bool   // choosing the ingester to run
-	pick    string // original name of the marked ingester
-	running map[string]bool
+	picking      bool   // choosing the ingester to run
+	pick         string // original name of the marked ingester
+	running      map[string]bool
+	repopulating bool
 
 	message      string // result of the last key, shown for a while
 	messageUntil time.Time
@@ -72,6 +77,13 @@ type (
 		name, label string
 		err         error
 	}
+	assignMsg struct {
+		boardName string
+		err       error
+	}
+	repopulateMsg struct {
+		err error
+	}
 	openMsg struct{ err error }
 )
 
@@ -90,8 +102,8 @@ func (m *Model) poll() tea.Cmd {
 	}
 	m.polling, m.pollAgain = true, false
 	client := m.client
-	// The board page needs the settings once, for the configuration folder.
-	wantSettings := m.page == settingsPage || m.settings == nil
+	// Settings and Ingesters pages need settings for config folder & source skills.
+	wantSettings := m.page == settingsPage || m.page == ingestersPage || m.settings == nil
 	return func() tea.Msg {
 		var msg pollMsg
 		msg.board, msg.boardErr = client.Board(context.Background())
@@ -141,6 +153,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.say(5*time.Second, "Run requested for %s.", msg.label)
 		}
 		cmd = m.poll()
+	case assignMsg:
+		if msg.err != nil {
+			m.say(15*time.Second, "Could not move card: %v", msg.err)
+		} else {
+			m.say(5*time.Second, "Moved card to %s.", msg.boardName)
+		}
+		cmd = m.poll()
+	case repopulateMsg:
+		m.repopulating = false
+		if msg.err != nil {
+			m.say(15*time.Second, "Could not repopulate: %v", msg.err)
+		} else {
+			m.say(5*time.Second, "Repopulate requested.")
+		}
+		cmd = m.poll()
 	case openMsg:
 		if msg.err != nil {
 			m.say(15*time.Second, "Could not open the source: %v", msg.err)
@@ -160,6 +187,9 @@ func (m *Model) say(d time.Duration, format string, args ...any) {
 // moved to another place.
 func (m *Model) setBoard(b *Board) {
 	m.board = b
+	if m.projectID != "" && m.projectByID(m.projectID) == nil {
+		m.projectID = ""
+	}
 	cards := m.cards()
 	i := slices.IndexFunc(cards, func(c outer.Card) bool { return c.ID == m.cardID })
 	if i < 0 {
@@ -172,6 +202,18 @@ func (m *Model) setBoard(b *Board) {
 	}
 }
 
+func (m *Model) projectByID(id string) *outer.ProjectSummary {
+	if m.board == nil || id == "" {
+		return nil
+	}
+	for i := range m.board.Projects {
+		if m.board.Projects[i].ID == id {
+			return &m.board.Projects[i]
+		}
+	}
+	return nil
+}
+
 func (m *Model) selectCard(i int) {
 	cards := m.cards()
 	m.card, m.cardID = max(0, min(i, len(cards)-1)), ""
@@ -180,13 +222,20 @@ func (m *Model) selectCard(i int) {
 	}
 }
 
-// cards returns the cards of the outer column, the only one in use so far.
+// cards returns the cards of the outer column belonging to the active board.
 func (m *Model) cards() []outer.Card {
-	if m.board != nil {
-		for _, c := range m.board.Columns {
-			if c.ID == "outer" {
-				return c.Cards
+	if m.board == nil {
+		return nil
+	}
+	for _, c := range m.board.Columns {
+		if c.ID == "outer" {
+			var filtered []outer.Card
+			for _, card := range c.Cards {
+				if card.ProjectID == m.projectID {
+					filtered = append(filtered, card)
+				}
 			}
+			return filtered
 		}
 	}
 	return nil
@@ -226,11 +275,24 @@ func (m *Model) key(key string) tea.Cmd {
 	switch {
 	case m.picking:
 		return m.pickerKey(key)
-	case key == "tab" && m.page == loopsPage:
-		m.page = settingsPage
-		return m.poll()
+	case key == "tab":
+		m.page = (m.page + 1) % 3
+		if m.page == ingestersPage || m.page == settingsPage {
+			return m.poll()
+		}
+		return nil
+	case m.page == ingestersPage:
+		if key == "esc" {
+			m.page = loopsPage
+			return nil
+		}
+		if key == "r" {
+			return m.runKey()
+		}
+		m.ingestersTop = m.scroll(key, m.ingestersTop)
+		return nil
 	case m.page == settingsPage:
-		if key == "tab" || key == "esc" {
+		if key == "esc" {
 			m.page = loopsPage
 			return nil
 		}
@@ -240,6 +302,10 @@ func (m *Model) key(key string) tea.Cmd {
 		return m.openSource()
 	case key == "r":
 		return m.runKey()
+	case key == "m":
+		return m.moveCardKey()
+	case key == "P":
+		return m.repopulateKey()
 	case m.details:
 		if key == "esc" {
 			m.details = false
@@ -255,6 +321,12 @@ func (m *Model) boardKey(key string) tea.Cmd {
 	switch key {
 	case "esc":
 		return tea.Quit
+	case "[":
+		m.switchProject(-1)
+		return nil
+	case "]":
+		m.switchProject(1)
+		return nil
 	case "left", "h":
 		m.column = max(0, m.column-1)
 	case "right", "l":
@@ -278,6 +350,83 @@ func (m *Model) boardKey(key string) tea.Cmd {
 		m.selectCard(len(m.cards()) - 1)
 	}
 	return nil
+}
+
+func (m *Model) switchProject(delta int) {
+	if m.board == nil || len(m.board.Projects) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(m.board.Projects)+1)
+	ids = append(ids, "")
+	for _, p := range m.board.Projects {
+		ids = append(ids, p.ID)
+	}
+	cur := slices.Index(ids, m.projectID)
+	if cur < 0 {
+		cur = 0
+	}
+	next := (cur + delta + len(ids)) % len(ids)
+	m.projectID = ids[next]
+	m.details = false
+	m.selectCard(0)
+}
+
+func (m *Model) moveCardKey() tea.Cmd {
+	card := m.selected()
+	if card == nil || m.board == nil {
+		return nil
+	}
+	if cur := m.projectByID(card.ProjectID); cur != nil && cur.Mode == domain.ProjectModeFreeze {
+		m.say(5*time.Second, "Board is frozen; unfreeze the project to move cards.")
+		return nil
+	}
+	type target struct {
+		id   string
+		name string
+	}
+	targets := []target{{id: "", name: "Loops"}}
+	for _, p := range m.board.Projects {
+		if p.Mode != domain.ProjectModeFreeze {
+			targets = append(targets, target{id: p.ID, name: p.Name})
+		}
+	}
+	if len(targets) < 2 {
+		m.say(5*time.Second, "No other active boards available.")
+		return nil
+	}
+	idx := slices.IndexFunc(targets, func(t target) bool { return t.id == card.ProjectID })
+	if idx < 0 {
+		idx = 0
+	}
+	next := targets[(idx+1)%len(targets)]
+	cardID := card.ID
+	client := m.client
+	return func() tea.Msg {
+		return assignMsg{
+			boardName: next.name,
+			err:       client.AssignCardProject(context.Background(), cardID, next.id),
+		}
+	}
+}
+
+func (m *Model) repopulateKey() tea.Cmd {
+	if m.board == nil {
+		return nil
+	}
+	if p := m.projectByID(m.projectID); p != nil && p.Mode == domain.ProjectModeFreeze {
+		m.say(5*time.Second, "Project is frozen; unfreeze it before repopulating.")
+		return nil
+	}
+	if m.repopulating || m.board.Repopulate.Running || m.board.Repopulate.Queued {
+		m.say(5*time.Second, "Repopulate is already running.")
+		return nil
+	}
+	m.repopulating = true
+	projectID := m.projectID
+	client := m.client
+	return func() tea.Msg {
+		return repopulateMsg{err: client.Repopulate(context.Background(), projectID)}
+	}
 }
 
 // scroll returns the new first line. clampScroll corrects it to the text.
@@ -355,7 +504,7 @@ func (m *Model) run(name string) tea.Cmd {
 		return nil
 	}
 	m.running[name] = true
-	m.message = ""
+	m.say(5*time.Second, "Starting… %s", in.Name)
 	client := m.client
 	return func() tea.Msg {
 		return runMsg{name: name, label: in.Name, err: client.Run(context.Background(), name)}

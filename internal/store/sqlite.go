@@ -18,8 +18,10 @@ import (
 const tsFormat = "2006-01-02T15:04:05.000000000Z"
 
 var (
-	ErrNotFound     = errors.New("record not found")
-	ErrLockConflict = errors.New("advisory lock conflict")
+	ErrNotFound      = errors.New("record not found")
+	ErrLockConflict  = errors.New("advisory lock conflict")
+	ErrProjectFrozen = errors.New("project is frozen")
+	ErrProjectExists = errors.New("project already exists")
 )
 
 type LockConflictError struct {
@@ -72,6 +74,15 @@ CREATE TABLE IF NOT EXISTS outer_runs (
  payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_outer_runs_started_at ON outer_runs(started_at);
+
+CREATE TABLE IF NOT EXISTS projects (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+	description TEXT NOT NULL DEFAULT '',
+	mode TEXT NOT NULL DEFAULT 'inherit',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS candidates (
 	id TEXT PRIMARY KEY,

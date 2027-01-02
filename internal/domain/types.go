@@ -59,6 +59,32 @@ func (g Grade) Valid() bool {
 	}
 }
 
+type ProjectMode string
+
+const (
+	ProjectModeInherit    ProjectMode = "inherit"
+	ProjectModeIngestOnly ProjectMode = "ingest_only"
+	ProjectModeFreeze     ProjectMode = "freeze"
+)
+
+func (m ProjectMode) Valid() bool {
+	switch m {
+	case ProjectModeInherit, ProjectModeIngestOnly, ProjectModeFreeze:
+		return true
+	default:
+		return false
+	}
+}
+
+type Project struct {
+	ID          string      `json:"id"`
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	Mode        ProjectMode `json:"mode"`
+	CreatedAt   time.Time   `json:"created_at"`
+	UpdatedAt   time.Time   `json:"updated_at"`
+}
+
 type OuterRun struct {
 	ID         string     `json:"id"`
 	Ingester   string     `json:"ingester"`
@@ -77,6 +103,8 @@ type SignalIn struct {
 	Revision           string            `json:"revision,omitempty"`
 	Grade              Grade             `json:"grade,omitempty"`
 	GradeReason        string            `json:"grade_reason,omitempty"`
+	ProjectID          string            `json:"project_id,omitempty"`
+	ProjectManual      bool              `json:"project_manual,omitempty"`
 	ID                 string            `json:"id"`
 	IdempotencyKey     string            `json:"idempotency_key"`
 	Source             string            `json:"source"`

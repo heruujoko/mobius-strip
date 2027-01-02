@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -272,4 +273,212 @@ func TestMigrateGitHubIssues(t *testing.T) {
 		t.Fatalf("second reopen: %v", err)
 	}
 	defer st.Close()
+}
+
+func TestProjectCRUDAndDeleteUnassignsCards(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	p1, err := st.CreateProject(ctx, domain.Project{Name: "Billing", Description: "Stripe and invoices"})
+	if err != nil {
+		t.Fatalf("create p1: %v", err)
+	}
+	if p1.ID == "" || p1.Mode != domain.ProjectModeInherit || p1.Name != "Billing" {
+		t.Fatalf("unexpected p1: %+v", p1)
+	}
+
+	// Duplicate name (case-insensitive) must return ErrProjectExists.
+	if _, err := st.CreateProject(ctx, domain.Project{Name: "billing", Description: "dup"}); !errors.Is(err, ErrProjectExists) {
+		t.Fatalf("duplicate name err = %v, want ErrProjectExists", err)
+	}
+
+	p2, err := st.CreateProject(ctx, domain.Project{Name: "Auth", Description: "Login and OAuth", Mode: domain.ProjectModeIngestOnly})
+	if err != nil {
+		t.Fatalf("create p2: %v", err)
+	}
+
+	got, err := st.GetProject(ctx, p1.ID)
+	if err != nil || got.Name != "Billing" || got.Description != "Stripe and invoices" {
+		t.Fatalf("get p1: %+v %v", got, err)
+	}
+	if _, err := st.GetProject(ctx, "proj_missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing project err = %v, want ErrNotFound", err)
+	}
+
+	list, err := st.ListProjects(ctx)
+	if err != nil || len(list) != 2 || list[0].ID != p1.ID || list[1].ID != p2.ID {
+		t.Fatalf("list order: %+v %v", list, err)
+	}
+
+	// Partial update
+	newDesc := "Payments & invoices"
+	newMode := domain.ProjectModeFreeze
+	updated, err := st.UpdateProject(ctx, p1.ID, nil, &newDesc, &newMode)
+	if err != nil || updated.Name != "Billing" || updated.Description != newDesc || updated.Mode != domain.ProjectModeFreeze {
+		t.Fatalf("update p1: %+v %v", updated, err)
+	}
+	// Duplicate name on update returns ErrProjectExists
+	dupName := "auth"
+	if _, err := st.UpdateProject(ctx, p1.ID, &dupName, nil, nil); !errors.Is(err, ErrProjectExists) {
+		t.Fatalf("update dup name err = %v, want ErrProjectExists", err)
+	}
+
+	// Unfreeze p1 so we can assign a card to it, then delete p1 and verify card unassigns preserving grade & status.
+	inherit := domain.ProjectModeInherit
+	if _, err := st.UpdateProject(ctx, p1.ID, nil, nil, &inherit); err != nil {
+		t.Fatal(err)
+	}
+	card, _, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester: "github", Source: "github", SourceRef: "o/r#1", Revision: "r1", Summary: "Invoice crash",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.SetGrade(ctx, card.ID, "r1", "P0", "revenue impact"); err != nil || !ok {
+		t.Fatalf("set grade: %v %v", ok, err)
+	}
+	assigned, err := st.AssignCardProject(ctx, card.ID, p1.ID, true)
+	if err != nil || assigned.ProjectID != p1.ID || !assigned.ProjectManual || assigned.Grade != "P0" || assigned.GradeReason != "revenue impact" || assigned.Status != domain.SignalIngested {
+		t.Fatalf("assign card: %+v %v", assigned, err)
+	}
+
+	if err := st.DeleteProject(ctx, p1.ID); err != nil {
+		t.Fatalf("delete p1: %v", err)
+	}
+	if err := st.DeleteProject(ctx, p1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete missing err = %v, want ErrNotFound", err)
+	}
+	after, err := st.GetSignal(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ProjectID != "" || after.ProjectManual || after.Grade != "P0" || after.GradeReason != "revenue impact" || after.Status != domain.SignalIngested {
+		t.Fatalf("card after project delete: %+v", after)
+	}
+}
+
+func TestFreezeEnforcedAcrossStoreOperations(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	active, err := st.CreateProject(ctx, domain.Project{Name: "Active", Mode: domain.ProjectModeInherit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := st.CreateProject(ctx, domain.Project{Name: "Frozen", Mode: domain.ProjectModeInherit})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create two cards: one in active, one in frozen (assigned before freezing).
+	cActive, _, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester: "github", Source: "github", SourceRef: "o/r#10", Revision: "r1", Summary: "active issue",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cFrozen, _, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester: "github", Source: "github", SourceRef: "o/r#11", Revision: "r1", Summary: "frozen issue",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.SetGradeAndProject(ctx, cActive.ID, "r1", "P2", "normal", active.ID, true); err != nil || !ok {
+		t.Fatalf("grade active: %v %v", ok, err)
+	}
+	if ok, err := st.SetGradeAndProject(ctx, cFrozen.ID, "r1", "P1", "important", frozen.ID, true); err != nil || !ok {
+		t.Fatalf("grade frozen: %v %v", ok, err)
+	}
+
+	// Now freeze the second project.
+	freezeMode := domain.ProjectModeFreeze
+	if _, err := st.UpdateProject(ctx, frozen.ID, nil, nil, &freezeMode); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. UpsertProblem on frozen card must return unchanged without modifying it.
+	same, outcome, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester: "github", Source: "github", SourceRef: "o/r#11", Revision: "r2", Summary: "mutated",
+	})
+	if err != nil || outcome != "unchanged" || same.Summary != "frozen issue" || same.Grade != "P1" {
+		t.Fatalf("upsert on frozen card: %+v outcome=%q err=%v", same, outcome, err)
+	}
+
+	// UpsertProblem on active card preserves ProjectID & ProjectManual on changed revision.
+	if _, err := st.AssignCardProject(ctx, cActive.ID, active.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	changed, outcome, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester: "github", Source: "github", SourceRef: "o/r#10", Revision: "r2", Summary: "active edited",
+	})
+	if err != nil || outcome != "changed" || changed.ProjectID != active.ID || !changed.ProjectManual || changed.Grade != "" {
+		t.Fatalf("upsert changed on active card: %+v outcome=%q err=%v", changed, outcome, err)
+	}
+
+	// SetGradeAndProject must NOT overwrite ProjectID when ProjectManual is true.
+	if ok, err := st.SetGradeAndProject(ctx, cActive.ID, "r2", "P0", "urgent", "", true); err != nil || !ok {
+		t.Fatalf("grade manually assigned card: %v %v", ok, err)
+	}
+	gotActive, err := st.GetSignal(ctx, cActive.ID)
+	if err != nil || gotActive.ProjectID != active.ID || !gotActive.ProjectManual || gotActive.Grade != "P0" {
+		t.Fatalf("manual project overwritten: %+v %v", gotActive, err)
+	}
+
+	// 2. CloseProblems skips frozen card.
+	closedN, err := st.CloseProblems(ctx, "github", []string{"o/r#11"})
+	if err != nil || closedN != 0 {
+		t.Fatalf("close frozen card: count=%d err=%v", closedN, err)
+	}
+	gotFrozen, err := st.GetSignal(ctx, cFrozen.ID)
+	if err != nil || gotFrozen.Status == domain.SignalClosed {
+		t.Fatalf("frozen card was closed: %+v %v", gotFrozen, err)
+	}
+
+	// 3. AssignCardProject blocks moving out of frozen or into frozen.
+	if _, err := st.AssignCardProject(ctx, cFrozen.ID, "", true); !errors.Is(err, ErrProjectFrozen) {
+		t.Fatalf("move out of frozen err = %v, want ErrProjectFrozen", err)
+	}
+	if _, err := st.AssignCardProject(ctx, cActive.ID, frozen.ID, true); !errors.Is(err, ErrProjectFrozen) {
+		t.Fatalf("move into frozen err = %v, want ErrProjectFrozen", err)
+	}
+	if _, err := st.AssignCardProject(ctx, cActive.ID, "proj_missing", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("move into missing err = %v, want ErrNotFound", err)
+	}
+
+	// 4. SetGradeAndProject skips frozen card and ignores frozen target.
+	if ok, err := st.SetGradeAndProject(ctx, cFrozen.ID, "r1", "P3", "downgrade", "", true); err != nil || ok {
+		t.Fatalf("set grade on frozen card should skip: ok=%v err=%v", ok, err)
+	}
+	cFree, _, err := st.UpsertProblem(ctx, domain.SignalIn{
+		Ingester: "github", Source: "github", SourceRef: "o/r#12", Revision: "r1", Summary: "free issue",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.SetGradeAndProject(ctx, cFree.ID, "r1", "P2", "graded", frozen.ID, true); err != nil || !ok {
+		t.Fatalf("grade free card with frozen target: ok=%v err=%v", ok, err)
+	}
+	gotFree, err := st.GetSignal(ctx, cFree.ID)
+	if err != nil || gotFree.Grade != "P2" || gotFree.ProjectID != "" {
+		t.Fatalf("free card routed into frozen project: %+v %v", gotFree, err)
+	}
+
+	// 5. ApplyRepopulateAssignments respects manual, frozen source, frozen target, and preserves grade/status.
+	moved, err := st.ApplyRepopulateAssignments(ctx, map[string]string{
+		cFree.ID:   active.ID, // eligible -> moves to active
+		cActive.ID: "",        // ProjectManual == true -> skipped
+		cFrozen.ID: active.ID, // in frozen project -> skipped
+	})
+	if err != nil || moved != 1 {
+		t.Fatalf("ApplyRepopulateAssignments moved=%d err=%v, want 1", moved, err)
+	}
+	gotFree, _ = st.GetSignal(ctx, cFree.ID)
+	if gotFree.ProjectID != active.ID || gotFree.ProjectManual || gotFree.Grade != "P2" || gotFree.GradeReason != "graded" {
+		t.Fatalf("after repopulate cFree: %+v", gotFree)
+	}
+	// Attempting to move cFree into frozen project is skipped.
+	moved, err = st.ApplyRepopulateAssignments(ctx, map[string]string{cFree.ID: frozen.ID})
+	if err != nil || moved != 0 {
+		t.Fatalf("repopulate into frozen: moved=%d err=%v", moved, err)
+	}
 }
