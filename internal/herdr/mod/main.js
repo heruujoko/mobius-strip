@@ -39,6 +39,16 @@ async function saveSettings(assignments) {
   return parseSave(result.stdout);
 }
 
+async function openIngester(target, _label) {
+  let result;
+  try {
+    result = await exec(MOBIUS, ["ingester", "open", "--json", ...(target ? [target] : [])]);
+  } catch (error) {
+    throw new Problem("missing", String(error?.message ?? error).slice(0, 200));
+  }
+  return parseSave(result.stdout);
+}
+
 const asProblem = error => error instanceof Problem ? error : new Problem("other", String(error));
 
 // Theme colors are #rrggbb or #rrggbbaa.
@@ -221,6 +231,24 @@ export default class Mobius extends View {
       if (this.message !== message) return; // a newer one has its own time
       this.message = null;
       cx.notify();
+    });
+  }
+
+  openIngesterFile(target, label, cx) {
+    const display = label || target || "skills folder";
+    cx.spawn(async cx => {
+      let message, duration;
+      try {
+        const res = await openIngester(target, display);
+        const shownPath = res?.path || display;
+        message = { text: `Opened ${shownPath}.`, bad: false };
+        duration = 4000;
+      } catch (error) {
+        const reason = explainSave(asProblem(error), MOBIUS);
+        message = { text: `Could not open ${display}: ${reason}`, bad: true };
+        duration = 10000;
+      }
+      this.showMessage(message, duration, cx);
     });
   }
 
@@ -955,12 +983,13 @@ export default class Mobius extends View {
     const line = this.notice(t);
     const ingesters = board?.ingesters ?? [];
     const stacked = width < 480;
-    const readOnlyRow = ([label, value]) => div().flex().w_full().gap(stacked ? 2 : 14).py(7).border_t(1).border_color(t.border).text_size(12).line_height("18px")
+    const readOnlyRow = ([label, value]) => div().flex().w_full().gap(stacked ? 2 : 14).py(6).border_t(1).border_color(t.border).text_size(12).line_height("18px")
       .when(stacked, el => el.flex_col()).when(!stacked, el => el.flex_row().items_start())
-      .child(div().flex_none().w(stacked ? "100%" : 190).font_medium().child(label))
+      .child(div().flex_none().w(stacked ? "100%" : 150).font_medium().child(label))
       .child(this.mono(div().min_w(0), 12).when(stacked, el => el.w_full()).when(!stacked, el => el.flex_1()).text_color(t.muted).child(value));
-    const long = text => this.mono(div().w_full(), 12).line_height("19px").text_color(t.muted).child(text);
     const sourceSections = ingesterSourceSections(settingsData);
+    const meta = sourceSections.find(s => s.id === "skills-meta");
+    const sources = sourceSections.filter(s => s.id !== "skills-meta");
 
     return v_flex().flex_1().min_w(0).min_h(0)
       .when(Boolean(line), el => el.child(div().flex_none().px(PAD).pt(10).child(line)))
@@ -968,14 +997,36 @@ export default class Mobius extends View {
         .child(div().px(PAD).pt(12).pb(6).font_semibold().child("Ingester status"))
         .when(ingesters.length === 0, el => el.child(div().px(PAD).py(8).text_size(12).text_color(t.muted).child(board ? "No ingesters configured." : "Loading ingesters…")))
         .children(ingesters.map(ing => this.strip(t, ing, width < 680, compact)))
-        .when(sourceSections.length > 0, el => el.child(v_flex().w_full().px(PAD).pt(16).gap(16)
-          .children(sourceSections.map(s => v_flex().id(`ingester-section-${s.id}`).w_full().pb(8)
-            .child(div().pb(6).font_semibold().child(s.title))
-            .when(Boolean(s.error), el => el.child(div().w_full().mb(8).px(10).py(6).rounded(6).border_1().border_color(t.blocked).bg(tint(t.blocked, "14"))
+        .when(Boolean(meta), el => el.child(v_flex().id("ingester-section-skills-meta").w_full().px(PAD).pt(16).gap(6)
+          .child(h_flex().w_full().flex_wrap().gap(8).items_center().justify_between()
+            .child(div().font_semibold().child(meta.title))
+            .child(h_flex().flex_wrap().gap(6).items_center()
+              .child(this.actionButton(t, "open-ingester-dir", "Open folder", {
+                aria: "Open ingester skills folder",
+                onClick: (_e, cx) => this.openIngesterFile("", "skills folder", cx),
+              }))
+              .child(this.actionButton(t, "open-ingester-agents", "Open AGENTS.md", {
+                aria: "Open AGENTS.md",
+                onClick: (_e, cx) => this.openIngesterFile(meta.agentsFile, meta.agentsFile, cx),
+              }))))
+          .children(meta.readOnlyRows.map(readOnlyRow))))
+        .when(sources.length > 0, el => el.child(v_flex().w_full().px(PAD).pt(12).gap(10)
+          .children(sources.map(s => v_flex().id(`ingester-section-source:${s.name}`).w_full().px(12).py(10).gap(6)
+            .rounded(8).border_1().border_color(t.border).bg(t.popover)
+            .child(h_flex().w_full().flex_wrap().gap(8).items_center().justify_between()
+              .child(h_flex().gap(8).items_center().min_w(0)
+                .child(div().font_semibold().truncate().child(s.title))
+                .child(div().flex_none().px(6).rounded(4).bg(tint(s.enabled ? t.ansi2 : t.dim, "26"))
+                  .text_size(11).line_height("18px").font_medium().text_color(s.enabled ? t.ansi2 : t.muted)
+                  .child(s.enabled ? "Enabled" : "Disabled")))
+              .child(this.actionButton(t, `open-ingester-${s.name}`, "Open", {
+                disabled: !s.file,
+                aria: `Open ${s.file || s.name}`,
+                onClick: (_e, cx) => this.openIngesterFile(s.file, s.file, cx),
+              })))
+            .when(Boolean(s.error), el => el.child(div().w_full().px(10).py(6).rounded(6).border_1().border_color(t.blocked).bg(tint(t.blocked, "14"))
               .text_size(12).line_height("18px").text_color(t.foreground).child(s.error)))
-            .children(s.readOnlyRows.map(readOnlyRow))
-            .when(Boolean(s.textTitle), el => el.child(div().pt(12).pb(6).text_size(12).font_semibold().child(s.textTitle)))
-            .when(Boolean(s.text), el => el.child(long(s.text)))))))));
+            .children(s.readOnlyRows.map(readOnlyRow))))))));
   }
 
   strip(t, ingester, narrow, compact) {

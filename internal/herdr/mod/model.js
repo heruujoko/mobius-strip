@@ -265,26 +265,29 @@ export function settingsSections(settings) {
   return [general, ingester, grading];
 }
 
-// Read-only source skill metadata & cards displayed in the dedicated Ingesters tab.
+// Read-only source skill metadata & openable file list for the dedicated Ingesters tab.
 export function ingesterSourceSections(settings) {
   if (!settings) return [];
   const ig = settings?.ingester ?? {};
-  const dir = settings?.config_dir || "~/.mobius";
+  const rawDir = ig.dir || `${settings?.config_dir || "~/.mobius"}/ingester`;
+  const dir = String(rawDir).replace(/\/+$/, "");
   const meta = {
     id: "skills-meta",
     title: "Skills",
+    dir,
+    openDirAction: true,
+    agentsFile: "AGENTS.md",
     error: "",
     readOnlyRows: [
-      ["Skills folder", shown(ig.dir || `${dir}/ingester`)],
-      ["Entry file", `AGENTS.md · ${source(ig.agents_source)}`],
+      ["Skills folder", shown(dir)],
+      ["Entry file", `${dir}/AGENTS.md · ${source(ig.agents_source)}`],
     ],
-    textTitle: "",
-    text: "",
   };
   const sources = (settings?.ingesters ?? []).map(ing => {
+    const file = ing.file || "";
+    const fullPath = file ? `${dir}/${file}` : "";
     const readOnlyRows = [
-      ["Status", ing.enabled ? "Enabled in AGENTS.md" : "Disabled in AGENTS.md"],
-      ["File", shown(ing.file)],
+      ["File", shown(fullPath || file)],
     ];
     if ((ing.allowed_commands ?? []).length > 0) {
       readOnlyRows.push(["Allowed commands", ing.allowed_commands.join("\n")]);
@@ -298,10 +301,12 @@ export function ingesterSourceSections(settings) {
     return {
       id: `source:${ing.name}`,
       title: ing.name,
+      name: ing.name,
+      file,
+      fullPath,
+      enabled: Boolean(ing.enabled),
       error: ing.error || "",
       readOnlyRows,
-      textTitle: `Instructions · ${source(ing.skill_source)}`,
-      text: ing.skill ?? "",
     };
   });
   return [meta, ...sources];

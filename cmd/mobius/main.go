@@ -115,7 +115,7 @@ Commands:
   settings Change allowed settings in mobius.toml or ingester/setting.toml
   hook     Execute the fast PreToolUse / PostToolUse hook shim for Claude Code or agy
   mcp      Run the stdio JSON-RPC 2.0 MCP server bridging agents to mobiusd
-  ingester List, create, or test an ingester
+  ingester List, create, open, or test an ingester
   status   Show daemon health, work items, tasks, awaiting gates, and deliveries
   arsenal  Show live Arsenal capacity, quota magazines, and global WIP slots
   watch    Tail live WebSocket bus events from mobiusd as NDJSON

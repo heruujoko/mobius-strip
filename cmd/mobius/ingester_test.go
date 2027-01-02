@@ -249,3 +249,191 @@ func TestNewIngesterPreservesSymlinkAndFileMode(t *testing.T) {
 		t.Fatalf("target AGENTS.md missing linear entry:\n%s", data)
 	}
 }
+
+func TestOpenIngesterTargetsAndSafety(t *testing.T) {
+	home := t.TempDir()
+	var opened []string
+	fakeOpen := func(p string) error {
+		opened = append(opened, p)
+		return nil
+	}
+
+	// Opens folder when target omitted (and seeds directory first).
+	gotDir, err := openIngester(home, "", fakeOpen)
+	if err != nil {
+		t.Fatalf("open folder: %v", err)
+	}
+	wantDir, err := filepath.EvalSymlinks(filepath.Join(home, ".mobius", "ingester"))
+	if err != nil {
+		t.Fatalf("eval dir: %v", err)
+	}
+	if gotDir != wantDir || len(opened) != 1 || opened[0] != wantDir {
+		t.Fatalf("folder open = %q, opened=%v, want %q", gotDir, opened, wantDir)
+	}
+
+	// Opens AGENTS.md, source names, and filenames.
+	cases := []struct {
+		target   string
+		wantFile string
+	}{
+		{"AGENTS.md", "AGENTS.md"},
+		{"github", "github.md"},
+		{"clickup", "clickup.md"},
+		{"github.md", "github.md"},
+		{"clickup.md", "clickup.md"},
+	}
+	for _, tc := range cases {
+		opened = nil
+		got, err := openIngester(home, tc.target, fakeOpen)
+		if err != nil {
+			t.Fatalf("open %q: %v", tc.target, err)
+		}
+		want := filepath.Join(wantDir, tc.wantFile)
+		if got != want || len(opened) != 1 || opened[0] != want {
+			t.Fatalf("open %q = %q (opened=%v), want %q", tc.target, got, opened, want)
+		}
+	}
+
+	// Rejects invalid, traversal, unknown, and leading-dash targets.
+	for _, bad := range []string{
+		"../mobius.toml",
+		"foo/bar.md",
+		`..\x`,
+		"bad\x00name",
+		"-github",
+		"--help",
+		"nope",
+		"setting.toml",
+		"..",
+	} {
+		opened = nil
+		if got, err := openIngester(home, bad, fakeOpen); err == nil {
+			t.Errorf("open %q unexpectedly succeeded with %q", bad, got)
+		}
+		if len(opened) != 0 {
+			t.Errorf("open %q invoked opener: %v", bad, opened)
+		}
+	}
+
+	// Rejects symlink pointing outside ~/.mobius/ingester/.
+	outside := filepath.Join(t.TempDir(), "secret.md")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ghPath := filepath.Join(wantDir, "github.md")
+	if err := os.Remove(ghPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, ghPath); err != nil {
+		t.Fatal(err)
+	}
+	opened = nil
+	if got, err := openIngester(home, "github", fakeOpen); err == nil {
+		t.Fatalf("symlink escape succeeded with %q", got)
+	}
+	if len(opened) != 0 {
+		t.Fatalf("symlink escape invoked opener: %v", opened)
+	}
+
+	// Rejects directory masquerading as skill file.
+	cuPath := filepath.Join(wantDir, "clickup.md")
+	if err := os.Remove(cuPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cuPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opened = nil
+	if got, err := openIngester(home, "clickup", fakeOpen); err == nil {
+		t.Fatalf("directory target succeeded with %q", got)
+	}
+	if len(opened) != 0 {
+		t.Fatalf("directory target invoked opener: %v", opened)
+	}
+}
+
+func TestRunIngesterOpenJSON(t *testing.T) {
+	home := t.TempDir()
+	var opened []string
+	fakeOpen := func(p string) error {
+		opened = append(opened, p)
+		return nil
+	}
+
+	// Success opening folder with --json.
+	var out, errBuf bytes.Buffer
+	code := runIngesterWith([]string{"open", "--json", "--home", home}, &out, &errBuf, fakeOpen)
+	if code != 0 {
+		t.Fatalf("open folder --json exit=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	var okResp struct {
+		OK   bool   `json:"ok"`
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &okResp); err != nil {
+		t.Fatalf("unmarshal stdout %q: %v", out.String(), err)
+	}
+	wantDir, _ := filepath.EvalSymlinks(filepath.Join(home, ".mobius", "ingester"))
+	if !okResp.OK || okResp.Path != wantDir {
+		t.Fatalf("got %+v, want ok=true path=%q", okResp, wantDir)
+	}
+
+	// Success opening named source with --json (positional before flags).
+	out.Reset()
+	errBuf.Reset()
+	code = runIngesterWith([]string{"open", "clickup.md", "--json", "--home", home}, &out, &errBuf, fakeOpen)
+	if code != 0 {
+		t.Fatalf("open clickup.md --json exit=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	okResp = struct {
+		OK   bool   `json:"ok"`
+		Path string `json:"path"`
+	}{}
+	if err := json.Unmarshal(out.Bytes(), &okResp); err != nil {
+		t.Fatalf("unmarshal stdout %q: %v", out.String(), err)
+	}
+	if !okResp.OK || okResp.Path != filepath.Join(wantDir, "clickup.md") {
+		t.Fatalf("got %+v, want clickup.md", okResp)
+	}
+
+	// Invalid target error returns kind="invalid" JSON on stdout and exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = runIngesterWith([]string{"open", "--json", "--home", home, "nope"}, &out, &errBuf, fakeOpen)
+	if code != 1 {
+		t.Fatalf("open nope exit=%d, want 1", code)
+	}
+	var errResp struct {
+		Error struct {
+			Kind    string `json:"kind"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &errResp); err != nil {
+		t.Fatalf("unmarshal error stdout %q: %v", out.String(), err)
+	}
+	if errResp.Error.Kind != "invalid" || !strings.Contains(errResp.Error.Message, "unknown ingester or file") {
+		t.Fatalf("unexpected error payload: %+v", errResp)
+	}
+
+	// Opener failure returns kind="other" JSON on stdout and exit 1.
+	out.Reset()
+	errBuf.Reset()
+	failOpen := func(string) error { return fmt.Errorf("could not find xdg-open") }
+	code = runIngesterWith([]string{"open", "--json", "--home", home, "AGENTS.md"}, &out, &errBuf, failOpen)
+	if code != 1 {
+		t.Fatalf("opener failure exit=%d, want 1", code)
+	}
+	errResp = struct {
+		Error struct {
+			Kind    string `json:"kind"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}{}
+	if err := json.Unmarshal(out.Bytes(), &errResp); err != nil {
+		t.Fatalf("unmarshal error stdout %q: %v", out.String(), err)
+	}
+	if errResp.Error.Kind != "other" || !strings.Contains(errResp.Error.Message, "xdg-open") {
+		t.Fatalf("unexpected error payload: %+v", errResp)
+	}
+}

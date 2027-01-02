@@ -43,6 +43,7 @@ func TestAssetsAndSecurityHeaders(t *testing.T) {
 				}
 				for _, want := range []string{
 					"AGENTS.md", "queued", "Skills folder", "MCP servers", "Allowed tools",
+					"Copy path", "mobius ingester open",
 					"TODO", "IN PROGRESS", "IN REVIEW", "READY", "DONE",
 					"INHERIT", "INGEST ONLY", "FREEZE", "Repopulate",
 					"/v1/outer/projects", "/repopulate", "/v1/outer/cards/",

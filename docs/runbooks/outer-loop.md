@@ -43,7 +43,7 @@ Both built-in sources start unchecked (`- [ ]`) in `AGENTS.md`:
 Open <http://127.0.0.1:7745>. The UI has three top-level views:
 
 - **Loops** (with nested **Projects** in a collapsible tree + `+` create button): shows the 6-column board (`OUTER`, `TODO`, `IN PROGRESS`, `IN REVIEW`, `READY`, `DONE`) for uncategorized `Loops` items or the selected project.
-- **Ingesters**: shows every source's live status (`Waiting`, `Queued`, `Fetching`, `Grading`, `Failed`, or `Disabled`), **Run now** button, `Skills folder`, `AGENTS.md` entry status, and read-only per-source skill cards (`github`, `clickup`, custom skills).
+- **Ingesters**: shows every source's live status (`Waiting`, `Queued`, `Fetching`, `Grading`, `Failed`, or `Disabled`), **Run now** button, `Skills folder`, `AGENTS.md` entry path, and a compact source file list (`github`, `clickup`, custom skills) with full file paths and declared commands/MCP servers/tools (plus one-click **Open** buttons in the Herdr app panel and **Copy path** buttons in the web dashboard).
 - **Settings**: shows general `[outer]` settings, shared ingester runner settings (`harness`, `model`, `schedule`), and grading instructions.
 
 Ctrl-C stops the daemon and its running agents. It can run alongside `mobius daemon`; it uses its own socket and database.
@@ -154,7 +154,7 @@ Before spawning an agent, Mobius checks that every server declared in `mcp_serve
 
 ## Change settings without editing files
 
-The **Settings** tab of the herdr app panel edits **General** (`outer.auto_signal_inner`, `outer.grading_model`) and **Ingester** (`ingester.harness`, `ingester.model`, `ingester.schedule`), and displays **Grading instructions**. Individual sources (`github`, `clickup`, and custom skills) with their live status, **Run now** actions, `AGENTS.md` state, file name, declared commands/MCP servers, instructions, and any errors are shown in the dedicated **Ingesters** tab. Changes apply after **Save**, without a restart. The browser, desktop, and terminal pages show settings read-only.
+The **Settings** tab of the herdr app panel edits **General** (`outer.auto_signal_inner`, `outer.grading_model`) and **Ingester** (`ingester.harness`, `ingester.model`, `ingester.schedule`), and displays **Grading instructions**. Individual sources (`github`, `clickup`, and custom skills) with their live status, **Run now** actions, `AGENTS.md` enabled/disabled status, full file paths, declared commands/MCP servers/tools, and any errors are shown as a compact file list in the dedicated **Ingesters** tab, with **Open folder**, **Open AGENTS.md**, and per-source **Open** actions (backed by `mobius ingester open`). Changes apply after **Save**, without a restart. The browser, desktop, and terminal pages show settings read-only (the browser dashboard provides **Copy path** buttons on the **Ingesters** tab).
 
 In a terminal, use `mobius settings set`. One call changes one file (`mobius.toml` or `ingester/setting.toml`), with all its values or none:
 
@@ -170,6 +170,8 @@ The HTTP address, database, API token, `AGENTS.md` checklist, and skill frontmat
 ## Create an ingester
 
 Run `mobius ingester list` to inspect the configured harness, model, schedule, and every source in `AGENTS.md` order (along with any parse or validation errors).
+
+Run `mobius ingester open [name|AGENTS.md]` to safely open the skills folder (`~/.mobius/ingester/`), `AGENTS.md`, or a declared source file (`github`, `clickup`, `github.md`, etc.) in your local OS opener (`xdg-open` on Linux, `open` on macOS). Only `AGENTS.md` and skill files declared in `AGENTS.md` that stay inside `~/.mobius/ingester/` are allowed. Pass `--json` for machine-readable output.
 
 Run `mobius ingester new <name>` to scaffold `~/.mobius/ingester/<name>.md` and append an unchecked `- [ ] [<name>](<name>.md)` entry under `## Sources` in `AGENTS.md`. Edit `<name>.md` to declare at least one `allowed_commands` entry or `mcp_servers` entry in its YAML frontmatter:
 

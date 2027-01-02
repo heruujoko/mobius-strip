@@ -434,12 +434,6 @@ func (m *Model) ingestersLines() []string {
 		}
 		out = append(out, m.wrap(label+": "+value, w)...)
 	}
-	block := func(label, text string) {
-		out = append(out, styled(bold, m.wrap(label, w))...)
-		for _, line := range m.wrap(text, w-2) {
-			out = append(out, "  "+line)
-		}
-	}
 	heading("Ingester status")
 	if len(m.board.Ingesters) == 0 {
 		out = append(out, m.wrap("No ingesters configured.", w)...)
@@ -447,25 +441,37 @@ func (m *Model) ingestersLines() []string {
 		out = append(out, m.statuses(1<<30)...)
 	}
 	if s := m.settings; s != nil {
+		dir := strings.TrimRight(s.Ingester.Dir, "/")
+		if dir == "" {
+			dir = strings.TrimRight(m.configDir(), "/") + "/ingester"
+		}
 		heading("Skills")
-		setting("Skills folder", s.Ingester.Dir)
+		setting("Skills folder", dir)
+		setting("Entry file", dir+"/AGENTS.md · "+sourceName(s.Ingester.AgentsSource))
+		out = append(out, styled(faint, m.wrap(`Run "mobius ingester open <name>" to edit a skill file.`, w))...)
 		for _, in := range s.Ingesters {
-			heading(in.Name)
-			setting("Enabled", yesNo(in.Enabled))
-			setting("File", in.File)
+			status := "Disabled"
+			if in.Enabled {
+				status = "Enabled"
+			}
+			heading(in.Name + " · " + status)
+			filePath := in.File
+			if dir != "" && in.File != "" {
+				filePath = dir + "/" + in.File
+			}
+			setting("File", filePath)
 			if in.Error != "" {
 				out = append(out, styled(failure, m.wrap("Error: "+in.Error, w))...)
 			}
 			if len(in.AllowedCommands) > 0 {
-				block("Allowed commands", strings.Join(in.AllowedCommands, "\n"))
+				setting("Allowed commands", strings.Join(in.AllowedCommands, ", "))
 			}
 			if len(in.MCPServers) > 0 {
-				block("MCP servers", strings.Join(in.MCPServers, "\n"))
+				setting("MCP servers", strings.Join(in.MCPServers, ", "))
 			}
 			if len(in.AllowedTools) > 0 {
-				block("Allowed tools", strings.Join(in.AllowedTools, "\n"))
+				setting("Allowed tools", strings.Join(in.AllowedTools, ", "))
 			}
-			block("Ingester instructions · "+sourceName(in.SkillSource), in.Skill)
 		}
 	}
 	return out
